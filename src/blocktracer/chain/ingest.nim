@@ -92,12 +92,20 @@
 ## actually had. Both are answers about source that nobody measured, so neither
 ## is published.
 
-import std/[json, os, algorithm, strutils, tables, times]
-import ../contract/[model, ids, version, identifier_encoding, chain_profile]
+import std/[json, os, algorithm, sequtils, sha1, strutils, tables, times]
+import ../contract/[model, ids, version, identifier_encoding, chain_profile, trace_record]
 import ../publish/encoding
 import ./refusal_reasons
 import ./snapshot_format
 import ./contract_rules
+import ./source_display
+import ./rebuild_records
+import ./display_decision
+import ./bundle_choice
+# Re-deriving a class from its pinned release, kept in its own module so the reader
+# here spells no anonymous procedure (snapshot-contract-selftest.mjs §8).
+import ./rederive
+export rederive
 
 const MonthNames = ["January", "February", "March", "April", "May", "June",
                     "July", "August", "September", "October", "November",
@@ -152,6 +160,17 @@ proc readableSpan*(firstUnix, lastUnix: int64): string =
     loDay & " " & $lo.year & " to " & hiDay & " " & $hi.year
 
 type
+  BundleConflictPolicy* = enum
+    ## WHAT A CONFLICT BETWEEN THE BUNDLES A RUN OFFERS FOR ONE CLASS DOES
+    ## (`bundle_choice`; Trace-Artifacts.md §2.1a). Either way the run settles one
+    ## bundle per class by the same rule and names every conflict in
+    ## `IngestResult.bundleConflicts`; the policy only says whether the run then
+    ## refuses.
+    bcpRefuse   ## a fixed capture build (CI, demo captures): the capture is
+                ## inconsistent and must be captured again, so nothing is written
+    bcpReport   ## a follower tick: a live chain does not stop on it, the chosen
+                ## bundle is published and the conflict is reported to be counted
+
   IngestScope* = enum
     ## HOW MUCH OF A SNAPSHOT BECOMES PAGES. Not a filter and not a cap: the two
     ## values answer two different questions, and a build has to say which one it
@@ -218,6 +237,20 @@ type
 
   IngestConfig* = object
     outDir*: string       ## the tree being written (shared with the demo generator)
+    rederive*: Rederiver
+      ## How a judged class whose capture offers no bundle is re-derived from its
+      ## pinned release (`ownPointerFromServed`). nil means re-derivation is not
+      ## available, and every such class is withdrawn: the generation fails closed.
+    bundleConflicts*: BundleConflictPolicy
+      ## Whether a conflict between the bundles this run's transactions offer for
+      ## one class refuses the run (`bcpRefuse`, the zero value: a fixed capture
+      ## build) or is reported and the run goes on (`bcpReport`: a follower tick).
+      ## The `blocktracer-chain-ingest` CLI, which the follower runs, reports by
+      ## default.
+    debugDigest*: DebugDigester
+      ## How a source bundle's debug digest is recomputed from the debug information it
+      ## carries (`bundleDigestWhyNot`). nil means it cannot be, and every bundle offered
+      ## for a class the rule judges is withheld: the generation fails closed.
     baseDir*: string
       ## ── DELTA MODE (I1; Publishing-And-Caching §2.5) ──────────────────────────
       ##
@@ -239,6 +272,40 @@ type
       ## a host whose binding resource is disk write bandwidth. The caller merges
       ## `outDir` into `baseDir` after a successful publish.
     snapshotDir*: string  ## a directory holding snapshot.json and ct/
+    renderLayer*: JsonNode
+      ## ── THE ENTRY-PAGE LAYER THIS GENERATION'S ROOT DECLARES ──────────────────
+      ##
+      ## Copied into the root's `render` (`GenerationRoot.render`), the declaration a
+      ## site build makes when it renders this chain's entry pages
+      ## (Rendering-And-Delivery.md §4.2; Static-Site-Architecture.md §2), so a
+      ## validator judges those pages against `/d`. nil (the zero value) declares
+      ## none, which is a data-only generation.
+      ##
+      ## A JSON `null` node asks for none explicitly.
+      ##
+      ## A FULL ingest declares this value. A DELTA ingest (`baseDir`) carries the
+      ## base generation's declaration forward unchanged, the way `sourceDecision`
+      ## is inherited: nil asks for nothing and inherits, and any other value must
+      ## equal the base's (`null` = the base declares none) or the delta is refused.
+      ## The layer a chain's pages are judged by changes with a full generation,
+      ## never with a tick.
+    syntheticSidecars*: bool
+      ## ── A TEST-ONLY SWITCH (SEC-962) ─────────────────────────────────────────
+      ##
+      ## Whether an `artifact-resolution.json` sidecar marked SYNTHETIC
+      ## (`measuredBy.synthetic: true`) is read, in place of the trust table's
+      ## verdict on the runtime revision it names. The committed sidecars under
+      ## `client/fixtures/chain/` carry that mark: they stand in for what a trusted
+      ## runtime would answer, and are not evidence of any real chain capture.
+      ##
+      ## false, the zero value, is the production behaviour: a sidecar that carries
+      ## the mark at all is ignored for EVERY transaction, inside or outside the
+      ## source-display rule's scope, and reported in `sidecarNotices`.
+      ##
+      ## true is honoured only by a build that defines `btSyntheticSidecars`, which
+      ## only the test targets do (`tests/config.nims`, `client/tests/config.nims`);
+      ## any other build refuses the ingest rather than read a synthetic sidecar.
+      ## No production entry point sets it (`tests/tchainsnapshot.nim` checks both).
     generation*: string   ## "" => "1"
     scope*: IngestScope   ## see `IngestScope`; the zero value is `isFull`
     containerEncoding*: ContainerEncoding
@@ -263,12 +330,18 @@ type
       ## sha256). Flipping this before that lands would hand compressed bytes to
       ## every existing consumer with nothing telling them so.
 
+  KeptTrace* = object
+    tx*, reason*: string
+
   IngestResult* = object
     chain*: string
     scope*: IngestScope
     blocks*: int
     transactions*: int
     withTrace*: int        ## transactions that got a container (ready + divergent)
+    tracesKept*: seq[KeptTrace]
+      ## Transactions whose new recording differs from the published one at the same address:
+      ## the published trace and its record stay.
     divergent*: int        ## recorded, but the effects did not reproduce
     pruned*: int           ## visible to the node, no longer replayable
     containerBytes*: int   ## total bytes of published containers
@@ -279,6 +352,10 @@ type
     observedBlocks*: int
     observedTransactions*: int
     windowFrom*, windowTo*: int
+    rebuildRecords*: seq[RebuildRecordCheck]
+      ## The snapshot's `rebuildRecords` entries, each checked against its file's
+      ## sha256 (`chain/rebuild_records`). An entry that fails counts as no record;
+      ## the capture is published either way.
     scopeFellBack*: bool
       ## Whether `isCuratedIfWhole` CHOSE `isFull` because the curated promise
       ## could not be kept over this capture. False both when the scope was
@@ -286,6 +363,33 @@ type
       ## two different things that a caller can tell apart by reading `scope` —
       ## what this field adds is "a decision happened here", which is the part a
       ## build log must not be silent about.
+    unbundledWithdrawn*: seq[tuple[codeHash, why: string]]
+      ## The classes this generation shows from their records, whose capture offers
+      ## no source bundle, and whose served bundle it could not name in its own
+      ## pointer, each with why: each got a withdrawal (`ownPointerFromServed`).
+    withheldForDigest*: seq[tuple[txHash, codeHash, why: string]]
+      ## The source bundles a capture or its sidecar offered for a class the rule
+      ## judges that were withheld because their debug digest, recomputed by the
+      ## shared rule from the debug information they carry, is not every recorded
+      ## one (`bundleDigestWhyNot`), each with why. A bundle that states no debug
+      ## digest is among them ("the bundle records none"), whatever the capture's
+      ## artifact entries or the sidecar state, and so is one whose debug symbols
+      ## carry other than exactly one `debug_infos` entry, its why naming
+      ## `debug-infos-count`.
+    bundleConflicts*: seq[BundleConflict]
+      ## Every class whose transactions offered bundles that differ in more than
+      ## their provenance text, with the one this run published, the other, a
+      ## transaction offering each, and the members that differ
+      ## (`bundle_choice.chooseSourceBundle`). Empty when there is none. Under
+      ## `bcpRefuse` a non-empty list is a refusal instead.
+    sidecarNotices*: seq[string]
+      ## What the ingest did NOT take from the capture's `artifact-resolution.json`
+      ## sidecar, one line each: a sidecar from a runtime revision
+      ## `tools/chain/sidecar-runtimes.json` does not list, a sidecar entry whose
+      ## binding disagrees with the one the capture states (the capture's is kept),
+      ## and a missing binding the sidecar could not supply (the class keeps the
+      ## bytecode-level view). Empty when there is nothing to say. Source-Resolution.md
+      ## §4.4.
 
 const
   # THE SLUG IS DATA, NOT A CONSTANT. It comes out of the snapshot's provenance,
@@ -320,12 +424,59 @@ const
   #
   # THESE TWO ARE NOT CHAIN FACTS, which is why they stay. `profileName` is the
   # recording PROFILE this build asks for — a property of how we record, not of
-  # what we record — and `tsv` is the version of our own TraceSelection overlay
+  # what we record — and the last is the version of our own TraceSelection overlay
   # layer (§2.3b), which is this tree's publication format and not a chain's.
   # Neither names a chain, a VM, a fee token or a language, and neither would be
   # different for a second chain ingested by this same build.
   profileName = "default"
-  tsv = "1"
+  # `firstTraceSelection` is what a full ingest writes. A delta never moves it: a record that
+  # differs from the published one gets a version of its own (`contract/trace_record`).
+  firstTraceSelection = "1"
+
+type
+  TxClassRecords = object
+    ## One transaction's records of each class it executed, as the source-display
+    ## decision reads them, gathered before any transaction is rendered.
+    inScope, sidecarUsable: bool
+    classDoubt: string
+      ## why this transaction binds no class at source level
+      ## (`source_display.executedClassDoubt`), or ""
+    artifactBindings: Table[string, seq[ClassBinding]]
+    bundleBindings: Table[string, ClassBinding]
+    postHocBinding: Table[string, ClassBinding]
+      ## the classes whose binding came from the sidecar; their bundle says
+      ## `measuredPostHoc`
+    inheritedBinding: Table[string, ClassBinding]
+      ## the classes a sidecar-only transaction took from the capture's own
+      ## decision, which its bundle states as the deciding bundle does
+
+  OwnDecision = object
+    ## The capture's decision for a class, from a transaction with entries of its own.
+    txHash: string
+    binding: ClassBinding
+    artifactHash, debugDigest: string
+    postHoc: bool
+      ## whether the deciding transaction's binding was itself supplied by the
+      ## sidecar, so its bundle says `measuredPostHoc`
+    entry: JsonNode
+      ## the deciding transaction's artifact entry for the class, which a bundle
+      ## re-derived from its release takes its attestation from
+
+  TraceAt = object
+    ## Where a run put a transaction's trace, and the recorder its address names.
+    dir, recorder, build: string
+
+  ClassVerdict = object
+    ## What one transaction with entries of its own decided for a class: whether it
+    ## shows the class at source level, and the binding its records state.
+    txHash: string
+    shown: bool
+    stated: ClassBinding
+
+  SideValues = object
+    ## What one sidecar entry of a sidecar-only transaction states.
+    cls, artifactHash, debugDigest: string
+    admitted: bool
 
 proc sameInBase(cfg: IngestConfig, rel, bytes: string): bool =
   ## Delta mode: does the base tree already hold exactly these bytes at `rel`?
@@ -333,6 +484,24 @@ proc sameInBase(cfg: IngestConfig, rel, bytes: string): bool =
   let b = cfg.baseDir / rel
   if not fileExists(b) or getFileSize(b) != bytes.len: return false
   readFile(b) == bytes
+
+proc changesPublished(cfg: IngestConfig, dir: string): seq[string] =
+  ## Delta mode: the objects below `dir` that this run wrote and the base holds with other
+  ## bytes. (`writeBytes` and `writeJson` skip one that is the same.)
+  if cfg.baseDir.len == 0 or not dirExists(cfg.outDir / dir): return
+  for f in walkDirRec(cfg.outDir / dir, relative = true):
+    if fileExists(cfg.baseDir / dir / f): result.add f
+  result.sort()
+
+proc baseTraceRecords(cfg: IngestConfig, chain: string): Table[string, seq[string]] =
+  ## Delta mode: every version of its own a record has in the base, by the record's file name
+  ## (`txStateKey`), those that no generation lists any more included.
+  let dir = cfg.baseDir / traceRecordsDir(chain)
+  if cfg.baseDir.len == 0 or not dirExists(dir): return
+  for kind, p in walkDir(dir, relative = true):
+    if kind != pcDir or not p.startsWith(OwnVersionPrefix): continue
+    for f in walkDirRec(dir / p): result.mgetOrPut(f.splitFile.name, @[]).add p
+  for versions in result.mvalues: versions.sort()
 
 proc isAlwaysWritten(rel: string): bool =
   ## Generation-scoped objects, pointers and the registry are decided by their own
@@ -351,6 +520,14 @@ proc writeBytes(cfg: IngestConfig, rel: string, bytes: string) =
   let p = cfg.outDir / rel
   createDir parentDir(p)
   writeFile(p, bytes)
+
+proc writeAddressSegment(cfg: IngestConfig, chain, address: string, node: JsonNode,
+                         enc: ChainIdentifierEncoding): string =
+  ## Write one segment and return its path, which its own bytes name.
+  let bytes = node.pretty & "\n"
+  result = addressSegmentPath(chain, address, node["fromBlock"].getInt,
+                              node["toBlock"].getInt, bytes, enc)
+  cfg.writeBytes(result, bytes)
 
 proc baseListing*(cfg: IngestConfig, chain: string): Table[string, string] =
   ## Delta mode: generation-relative suffix → the path the BASE generation's root
@@ -372,6 +549,82 @@ proc baseListing*(cfg: IngestConfig, chain: string): Table[string, string] =
     for p in maps{k}.getElems:
       let suf = genScopedSuffix(p.getStr)
       if suf.len > 0: result[suf] = p.getStr
+
+proc baseTraceSelection*(cfg: IngestConfig, chain: string): string =
+  ## Delta mode: the version of the trace records the base's generation of `chain` was
+  ## sealed against. The first version when there is no base, or none of this chain.
+  result = firstTraceSelection
+  if cfg.baseDir.len == 0: return
+  let cur = cfg.baseDir / "d" / chain / "current.json"
+  if fileExists(cur): result = parseJson(readFile(cur)){"traceSelectionVersion"}.getStr(result)
+
+proc baseJson(cfg: IngestConfig, rel: string): JsonNode =
+  ## Delta mode: the object the base holds at `rel`, or nil when it holds none.
+  if cfg.baseDir.len == 0 or not fileExists(cfg.baseDir / rel): return nil
+  try: result = parseJson(readFile(cfg.baseDir / rel))
+  except CatchableError as e:
+    raise newException(ValueError, "delta ingest: the base's " & rel & " does not parse: " & e.msg)
+
+proc baseTraceVersions(cfg: IngestConfig, baseShards: Table[string, string]): Table[string, string] =
+  ## Delta mode: the transactions whose record has a version of its own in the base's
+  ## generation, by state key (`txStateKey`).
+  for _, rel in baseShards:
+    if "/txstate/" notin rel: continue
+    let shard = cfg.baseJson(rel)
+    if shard == nil:
+      raise newException(ValueError, "delta ingest: the base's generation lists " & rel & " and does not hold it")
+    if shard{"states"} != nil:
+      for key in shard["states"].keys:
+        let own = shard["states"][key]{"traceVersion"}
+        if own != nil: result[key] = own.getStr
+    elif shard{"traceVersion"} != nil:
+      result[rel.splitFile.name] = shard["traceVersion"].getStr
+
+proc baseRenderLayer*(cfg: IngestConfig, chain: string): JsonNode =
+  ## Delta mode: the `render` the base tree's current generation of `chain` declares
+  ## in its root, or nil when it declares none. nil, too, when there is no base or the
+  ## base holds no generation of the chain; a base that names a generation and holds
+  ## no root for it has already been refused by `baseListing`.
+  if cfg.baseDir.len == 0: return nil
+  let cur = cfg.baseDir / "d" / chain / "current.json"
+  if not fileExists(cur): return nil
+  let gen = parseJson(readFile(cur)){"generation"}.getStr
+  if gen.len == 0: return nil
+  let rootP = cfg.baseDir / "d" / chain / "g" / gen / "root.json"
+  if not fileExists(rootP): return nil
+  let render = parseJson(readFile(rootP)){"render"}
+  if render == nil or render.kind == JNull: nil else: render
+
+proc effectiveRenderLayer*(cfg: IngestConfig, chain: string): JsonNode =
+  ## The `render` this generation's root declares (`IngestConfig.renderLayer`): the
+  ## configured value for a full ingest, the base's for a delta.
+  let asked = cfg.renderLayer
+  if cfg.baseDir.len == 0:
+    return (if asked == nil or asked.kind == JNull: nil else: asked)
+  let base = baseRenderLayer(cfg, chain)
+  if asked == nil: return base
+  let want = (if asked.kind == JNull: nil else: asked)
+  if want != base:
+    raise newException(ValueError, "delta ingest: chain '" & chain &
+      "' is asked to declare render " & (if want == nil: "none" else: $want) &
+      " but its base declares " &
+      (if base == nil: "none" else: $base) & ". A delta carries the base's render " &
+      "layer forward; a full generation changes it.")
+  base
+
+proc baseStatesSourceDecision*(cfg: IngestConfig, chain: string): bool =
+  ## Delta mode: whether the base tree's current generation of `chain` states, in its
+  ## `summary.json`, that its source pointers were written under the class-decision
+  ## rule (`sourceDecision`, Static-Site-Architecture.md §2.1a). False when the base
+  ## holds no generation of the chain, or no summary for it.
+  if cfg.baseDir.len == 0: return false
+  let cur = cfg.baseDir / "d" / chain / "current.json"
+  if not fileExists(cur): return false
+  let gen = parseJson(readFile(cur)){"generation"}.getStr
+  if gen.len == 0: return false
+  let summary = cfg.baseDir / "d" / chain / "g" / gen / "summary.json"
+  if not fileExists(summary): return false
+  parseJson(readFile(summary)){"sourceDecision"}.getStr == SourceDecisionRule
 
 proc writeGenShard(cfg: IngestConfig, listing: Table[string, string],
                    rel: string, node: JsonNode): string =
@@ -404,11 +657,51 @@ proc shortHash(s: string): string =
   ## A short, stable label for a hash-like string — used in prose, never as an id.
   if s.len <= 12: s else: s[0 .. 9] & "…"
 
-proc writeSourceBundle(cfg: IngestConfig, chain, codeHash, provider, language: string,
-                       files: seq[tuple[path, content: string]],
-                       attestation: JsonNode): string =
-  ## Publish one content-addressed source bundle plus its `current.json` pointer
-  ## (Source-Resolution.md §5) and return its `sourceBundleId`.
+proc readStated(snapPath, txHash, path, member: string, stated: JsonNode,
+                statesContainer: bool, present: var bool, mayBeAbsent = true): string =
+  ## S5-CONTAINER-BYTES, THE STRONGER CHECK: read the file at `path` ONCE and return the bytes this
+  ## reader then uses, refused unless they are the ones the row names. A row stating `member`
+  ## (`containerSha256`, `sourcesSha256`) names its file's exact bytes; a row stating
+  ## `containerSha256` and no `sourcesSha256` was decided with no sources file, so finding one is
+  ## the same refusal (`stated` is the row's `member`, `statesContainer` whether it states
+  ## `containerSha256`; both read at the call, where the contract census sees them). Every byte used is checked against the row THIS reader holds, so a producer
+  ## replacing a trace (lib/held-containers.mjs moves a replaced block's replay in after saving the
+  ## row that names it) is never read as a mix of two blocks, in any order. A row with neither
+  ## member is read as before: by size only (`containerBytes`, below).
+  ## `present` says whether the file was there. A file that is absent and may not be
+  ## (`mayBeAbsent = false`, a container) raises as reading it always did, unless the row
+  ## states its digest, which is then the refusal.
+  present = fileExists(path)
+  let bytes = if present: readFile(path) else: ""
+  var problem = ""
+  if stated != nil and stated.kind == JString:
+    if not present:
+      problem = "states " & member & " " & stated.getStr & " and there is no file at " & path
+    else:
+      let got = sha256Hex(bytes)
+      if got != stated.getStr:
+        problem = "states " & member & " " & stated.getStr & " and the file at " & path &
+                  " has sha256 " & got
+  elif member == "sourcesSha256" and statesContainer and present:
+    problem = "states its container's digest and no sources digest (it was decided with no " &
+              "sources file), and there is a sources file at " & path
+  if problem.len == 0 and not present and not mayBeAbsent:
+    discard readFile(path)   # the error reading it always gave
+  if problem.len > 0:
+    raise newException(ValueError,
+      RuleContainerBytes &
+      "transaction " & shortHash(txHash) & " of " & snapPath & " " & problem &
+      ". The follower is replacing this trace, the next run should pass; the same " &
+      "transaction refused in three runs in a row is not that, and is an error. " &
+      ruleStatement("S5-CONTAINER-BYTES"))
+  bytes
+
+proc sourceBundleObject(chain, codeHash, provider, language: string,
+                        files: seq[tuple[path, content: string]],
+                        attestation: JsonNode): JsonNode =
+  ## The source bundle object `writeSourceBundleObject` publishes, built by itself so a
+  ## bundle re-derived from a release (`ownPointerFromServed`) is built by the same
+  ## code and can be compared with a served one byte for byte.
   ##
   ## THE SAME OBJECT SHAPE AS `demo/generator.nim`'s `writeSourceBundle`, and it
   ## is DUPLICATED rather than imported, deliberately. The demo generator is the
@@ -470,22 +763,247 @@ proc writeSourceBundle(cfg: IngestConfig, chain, codeHash, provider, language: s
     "language": language,
     "sources": srcs,
     "debug": attestation}
+  bundle
+
+proc writeSourceBundleObject(cfg: IngestConfig, chain, codeHash: string,
+                             bundle: JsonNode): string =
+  ## Publish a bundle object already built (by `sourceBundleObject`, or joined from
+  ## several of them by `bundle_choice.joinSourceBundles`) and its pointer, and return
+  ## its `sourceBundleId`.
   # `writeJson` emits exactly `pretty & "\n"`, so hashing that string content-
   # addresses the bytes actually published.
-  let bundleId = contentHashSha1(bundle.pretty & "\n")
+  let bundleId = sourceBundleId(bundle)
   # The filename must be the id with ONLY its algorithm tag stripped. A consumer
   # reaching the bundle through a manifest's `sourceBundles` has no pointer to
   # read, so it reconstructs this path from the id alone and may not assume any
   # further shortening (blocktracer_client/paths.nim `shortBundleHash`).
-  let short = bundleId[bundleId.find(':') + 1 .. ^1]
-  let dir = "src" / chain / codeHash
-  let rel = dir / short & ".json"
+  # The pointer names the bundle by its id AND by this path, and a reader admits it
+  # only when the two are one bundle (`source_display.readSourcePointer`), so both
+  # are built by the function that reader checks them with.
+  let rel = sourceBundleObjectPath(chain, codeHash, bundleId)
   cfg.writeJson(rel, bundle)
   # Only `current.json` ever moves; bundle objects are immutable (§5).
-  cfg.writeJson(dir / "current.json",
+  cfg.writeJson(sourcePointerPath(chain, codeHash),
     %*{"chain": chain, "codeHash": codeHash, "sourceBundleId": bundleId,
        "bundle": rel})
   bundleId
+
+proc bundleDigestWhyNot(cfg: IngestConfig, bundle: JsonNode,
+                        recorded: openArray[tuple[where, digest: string]]): string =
+  ## THE DEBUG DIGEST OF A BUNDLE THE CAPTURE OR ITS SIDECAR OFFERS, RECOMPUTED
+  ## (SEC-962; Source-Resolution.md §4.4). `""` when the digest the shared rule gives
+  ## over the bundle's own `debugSymbols.public_dispatch` and `fileMap`, with its
+  ## `files` exactly the file map's (`cfg.debugDigest`), is non-empty and equals every
+  ## digest the capture and the sidecar record for the class (`recorded`, each with
+  ## where it is recorded); otherwise why the bundle is withheld. No stored digest is
+  ## trusted: a bundle whose files or debug symbols were altered after the runtime
+  ## digested them recomputes to another value, and a digest recorded over other
+  ## inputs is a mismatch. A record that states no digest (`digest` empty) never
+  ## matches, so a bundle with no digest of its own is withheld. Debug symbols that
+  ## carry other than exactly one `debug_infos` entry do not recompute: the tool
+  ## refuses them as `debug-infos-count`, as the runtime does.
+  if cfg.debugDigest == nil:
+    return "its debug digest cannot be recomputed here (no digest tool is configured)"
+  let d = cfg.debugDigest(bundle)
+  if not d.ok: return "its debug digest cannot be recomputed: " & d.why
+  if d.debugDigest.len == 0: return "its debug digest recomputes to nothing"
+  for r in recorded:
+    if r.digest != d.debugDigest:
+      return "its debug digest recomputes to " & d.debugDigest & ", and " & r.where &
+        " records " & (if r.digest.len == 0: "none" else: r.digest)
+  ""
+
+proc writeSourceWithdrawal(cfg: IngestConfig, chain, codeHash: string) =
+  ## Publish the pointer that withdraws a class this run shows at the bytecode level
+  ## (`source_display.withdrawalPointer`; docs/data-contract.md, "A source pointer").
+  ##
+  ## A published object is never deleted, so a pointer an earlier run wrote for the
+  ## class, in a delta's base or in an older full generation, stays in the store and
+  ## would go on admitting it. Writing this pointer is what replaces it: every reader
+  ## takes it as "not admitted" (`source_display.admissionOf`). It is written for
+  ## every class the run withholds, not only for one an older pointer is known to
+  ## admit, because a full generation cannot see what the store already holds.
+  cfg.writeJson(sourcePointerPath(chain, codeHash), withdrawalPointer(chain, codeHash))
+
+type
+  BundleWorkKind = enum
+    bwAdmitted        ## the bundle may be published for its class
+    bwWithheld        ## the class may not be shown, or no record admits a file
+    bwWithheldDigest  ## its debug digest does not recompute to every recorded one
+  BundleWorkItem = object
+    ## One bundle a transaction's capture carries, as the bundle pre-pass read it.
+    kind: BundleWorkKind
+    codeHash: string
+    why: string                                   ## why it was withheld
+    bundleId: string                              ## bwAdmitted: the id of this offer
+    provider, language: string                    ## bwAdmitted only, and below
+    files: seq[tuple[path, content: string]]
+    attestation: JsonNode
+
+proc servedBundleId(cfg: IngestConfig, chain, codeHash: string): string =
+  ## The bundle the class's pointer names before this run writes it: the tree's own
+  ## pointer (a follower's tree keeps the previous tick's), else a delta's base. ""
+  ## for no pointer, a withdrawal, or one that cannot be read; `chooseSourceBundle`
+  ## then gives no bundle the preference of being published.
+  for root in [cfg.outDir, cfg.baseDir]:
+    if root.len == 0: continue
+    let p = root / sourcePointerPath(chain, codeHash)
+    if fileExists(p):
+      try:
+        return parseJson(readFile(p)){"sourceBundleId"}.getStr
+      except CatchableError:
+        return ""
+  ""
+
+type
+  BundleConflictError* = object of ValueError
+    ## A fixed capture build refused the conflicts between the bundles its
+    ## transactions offer for one class (`IngestConfig.bundleConflicts`).
+    conflicts*: seq[BundleConflict]
+
+proc newBundleConflictError(conflicts: seq[BundleConflict], msg: string):
+    ref BundleConflictError =
+  result = newException(BundleConflictError, msg)
+  result.conflicts = conflicts
+
+type
+  ServedReuse = object
+    ## What a generation writes for a class it judges and shows whose capture offers
+    ## no bundle (`ownPointerFromServed`).
+    reuse: bool               ## write an admitted pointer naming the served bundle
+    sourceBundleId, bundle: string
+    why: string               ## otherwise, why a withdrawal is written
+
+proc ownPointerFromServed(cfg: IngestConfig, chain, codeHash: string,
+                          decision: OwnDecision): ServedReuse =
+  ## THE POINTER A GENERATION WRITES FOR A JUDGED CLASS ITS CAPTURE OFFERS NO BUNDLE
+  ## FOR (Static-Site-Architecture.md §2.1a). It never reuses the served pointer and
+  ## trusts no digest stored anywhere, in the served store or beside it. It writes its
+  ## own pointer naming the bundle the served pointer (a delta's base) names only
+  ## when it can re-derive that bundle from first principles, and otherwise a
+  ## withdrawal:
+  ##
+  ## * the decision's binding is `pinned-package`, its pin is EXACTLY a release
+  ##   `tools/chain/source-display.json` lists, and its origin names that release and
+  ##   the contract artifact;
+  ## * the release is fetched and checked against the list's `integrity`, and the
+  ##   class's debug digest and every per-file source digest are recomputed from its
+  ##   bytes with the shared digest rule (`cfg.rederive`);
+  ## * the recomputed debug digest is this generation's decision's (its capture's own
+  ##   records);
+  ## * the current list admits the served bundle through the one admission function;
+  ## * every source file of the served bundle hashes to the recomputed digest for its
+  ##   path, and no path is missing or extra (`bundleSourceDigestFindings`);
+  ## * the served bundle equals, byte for byte, the bundle this generation builds from
+  ##   the re-derived files and its own records (`sourceBundleObject`), binding, pin
+  ##   and admission included.
+  ##
+  ## A full generation has no served pointer to read, and withdraws. A served pointer
+  ## that is malformed, or present and unreadable, refuses the capture by name: what
+  ## it means cannot be known, so neither pointer may be written.
+  if cfg.baseDir.len == 0:
+    return ServedReuse(why: "a full generation has no served pointer to read")
+  let rel = sourcePointerPath(chain, codeHash)
+  let read = fileReader([cfg.baseDir])
+  let pr = read(rel)
+  if pr.found and pr.error.len > 0:
+    raise newException(ValueError, "the served source pointer " & rel &
+      " cannot be read: " & pr.error & " (Static-Site-Architecture.md §2.1a)")
+  let p = readSourcePointer((if pr.found: pr.node else: nil), chain, codeHash)
+  case p.kind
+  of pkAbsent: return ServedReuse(why: "no pointer is served for the class")
+  of pkWithheld: return ServedReuse(why: "the served pointer withdraws the class")
+  of pkRefused:
+    raise newException(ValueError, "the served source pointer " & rel &
+      " cannot be acted on: " & p.why & " (Static-Site-Architecture.md §2.1a)")
+  of pkNames: discard
+  # ONLY A `pinned-package` BUNDLE CAN BE RE-DERIVED, from a release the list pins.
+  let d = decision.binding
+  if d.binding != PinnedPackageBinding or not d.hasPin:
+    return ServedReuse(why: "only a pinned-package class can be re-derived, and this " &
+                       "generation decided " & describe(d))
+  var release: AllowedRelease
+  var listed = false
+  for r in allowedReleases():
+    if r.name == d.pin.name and r.version == d.pin.version and
+       r.integrity == d.pin.integrity:
+      release = r
+      listed = true
+  if not listed:
+    return ServedReuse(why: "the decision's pin is not a release the list pins")
+  let origin = d.origin
+  let prefix = "npm:" & release.name & "@" & release.version & " "
+  let contract = (if origin.startsWith(prefix): origin[prefix.len .. ^1] else: "")
+  if contract.len == 0 or not contract.allCharsInSet(IdentChars):
+    return ServedReuse(why: "the decision's origin '" & origin & "' does not name " &
+                       "the pinned release and one contract artifact")
+  if cfg.rederive == nil:
+    return ServedReuse(why: "re-derivation from the pinned release is not available")
+  # The release, fetched and checked against the list's integrity.
+  let r = cfg.rederive(release, contract)
+  if not r.ok:
+    return ServedReuse(why: "the class cannot be re-derived: " & r.why)
+  # The recomputed debug digest is this generation's own decision's.
+  if r.debugDigest.len == 0 or r.debugDigest != decision.debugDigest:
+    return ServedReuse(why: "the debug digest recomputed from the release (" &
+                       r.debugDigest & ") is not this generation's decision's (" &
+                       decision.debugDigest & ")")
+  # The current list admits the served bundle, through the one admission function.
+  let a = admissionOf(chain, codeHash, true, false, read)
+  if a.error.len > 0:
+    raise newException(ValueError, "the served source pointer " & rel &
+      " cannot be acted on: " & a.error & " (Static-Site-Architecture.md §2.1a)")
+  if not a.admitted or a.sourceBundleId != p.sourceBundleId:
+    return ServedReuse(why: "the current source-display list does not admit the " &
+                       "served bundle: " & a.why)
+  let bundlePath = cfg.baseDir / p.bundle
+  let served = readFile(bundlePath)
+  var servedNode: JsonNode
+  try: servedNode = parseJson(served)
+  except CatchableError:
+    return ServedReuse(why: "the served bundle " & p.bundle & " is not JSON")
+  # Every served source file against the digest recomputed for its path.
+  let fileFindings = bundleSourceDigestFindings(servedNode, r.fileDigests)
+  if fileFindings.len > 0:
+    return ServedReuse(why: "the served bundle's source files differ from the " &
+                       "release's: " & fileFindings.join("; "))
+  # The served bundle, byte for byte, against the one re-derived here.
+  let e = (if decision.entry == nil: newJObject() else: decision.entry)
+  let distributors = e{"agreeingDistributors"}
+  var attestation = %*{
+    "artifactHash": orNull(e{"artifactHash"}),
+    "debugDigest": r.debugDigest,
+    "shape": orNull(e{"shape"}),
+    "corroboration": orNull(e{"corroboration"}),
+    "agreeingDistributors": (if distributors != nil and distributors.kind == JArray:
+                               distributors else: newJArray())}
+  attestation["binding"] = %d.binding
+  attestation["pin"] = %*{"name": d.pin.name, "version": d.pin.version,
+                          "integrity": d.pin.integrity}
+  if decision.postHoc: attestation["measuredPostHoc"] = %true
+  let rederived = sourceBundleObject(chain, codeHash, origin, r.language, r.files,
+                                     attestation).pretty & "\n"
+  if rederived != served:
+    return ServedReuse(why: "the served bundle is not byte for byte the bundle " &
+                       "re-derived from the release")
+  ServedReuse(reuse: true, sourceBundleId: p.sourceBundleId, bundle: p.bundle)
+
+proc publishedDecisionId(cfg: IngestConfig, chain: string,
+                         edges: openArray[CodeEdge], judged: bool): string =
+  ## `displayDecisionId` (Trace-Artifacts.md §2.1a) for a transaction whose code
+  ## edges are `edges`, from the `/src` pointers as the tree will serve them (this
+  ## run's output, then a delta's base), through the function the client derives
+  ## the address with (`display_decision.decisionFromPointers`). A pointer this
+  ## run cannot read is refused: the trace's address would be a guess.
+  var hashes: seq[string]
+  for e in edges: hashes.add e.codeHash
+  let d = decisionFromPointers(chain, hashes, judged, false,
+                               fileReader([cfg.outDir, cfg.baseDir]))
+  if d.error.len > 0:
+    raise newException(ValueError,
+      "cannot derive the display decision of a trace in chain '" & chain & "': " &
+      d.error & " (Trace-Artifacts.md §2.1a)")
+  d.id
 
 proc publishedProvenanceKind*(outDir, slug: string): string =
   ## What has already been published under `slug` in this tree, or "" for nothing.
@@ -754,6 +1272,13 @@ proc extendOverStatedRefusals*(w: CurationWindow; blockHeights: seq[int];
       "was refused with a stated reason, so each of those says why it has no " &
       "trace instead of being left out."
 
+proc objectAt(nodes: seq[JsonNode], i: int): JsonNode =
+  ## The `i`th of `nodes` when it is a JSON object, else JSON null: a per-entry record kept beside
+  ## a sidecar's entries (`classSource`), read back by the entry's position. A helper rather than
+  ## an index expression, so the member census reads no wildcard member here.
+  if i >= 0 and i < nodes.len and nodes[i] != nil and nodes[i].kind == JObject: nodes[i]
+  else: newJNull()
+
 proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   ## Read the snapshot and write the real chain's whole generation.
   let snapPath = cfg.snapshotDir / "snapshot.json"
@@ -791,8 +1316,39 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       "; this build reads " & readableSnapshotFormatList() &
       ". Refused by name rather than read in part — a snapshot half-read against " &
       "the wrong schema publishes a chain that never existed. An older tree is " &
-      "brought forward with tools/chain/migrate-refusal-reasons.mjs.")
+      "brought forward with tools/chain/migrate-refusal-reasons.mjs, then " &
+      "tools/chain/migrate-chain-facts.mjs, then " &
+      "tools/chain/migrate-retired-values.mjs.")
   let requireRefusalReason = snapshotRequiresRefusalReason(snapFormat)
+
+  # ── §5.3's FACTS: WHAT THE TOKEN PROMISES, AND WHAT THE READER DOES ────────
+  #
+  # From `@3` on the facts are MANDATORY members (Data-Contract.md §5.2a,
+  # CPC-7), so a snapshot short of one broke a promise its own token made, and
+  # the refusal says so. On `@1`/`@2` the same absence is refused too — the
+  # behaviour this reader has had since the facts were lifted out of it — and
+  # that is a decision rather than an oversight (operator ruling 2026-12-19,
+  # q-20261219T015711-97a463): the published contract has no "not stated" form
+  # for any of the four. A trace address is derived from the recorder and the
+  # execution selector, a manifest must carry a `prestateStrategy` from §1.4's
+  # closed set, and a transaction's `cost` and `executions` are required
+  # published members — so reading an older snapshot without them would mean
+  # this reader choosing a value or inventing a published shape, and §5.3
+  # forbids the first while §3's additive rule makes the second its own design.
+  #
+  # So the TOKEN decides only the sentence. Both refusals cite the member and
+  # the rule; the `@3` one says the token required it.
+  let factsPromised = snapshotRequiresStatedFacts(snapFormat)
+  let factClause =
+    if factsPromised:
+      " " & snapFormat & " requires it (Data-Contract.md §5.2a), so this " &
+      "snapshot broke a promise its own token makes."
+    else:
+      " This snapshot is " & snapFormat & ", which does not require it, and it " &
+      "is refused all the same: the published tree has no \"not stated\" form " &
+      "for this fact, so nothing could be published in its place without this " &
+      "reader choosing a value. A producer that states it should write " &
+      currentSnapshotFormat() & "."
 
   # ── §5.2's REQUIRED MEMBERS, CHECKED BY NAME BEFORE ANYTHING READS THEM ─────
   #
@@ -935,6 +1491,22 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
           " after block " & $prev & ", so `blocks` is not newest first. " &
           ruleStatement("S5-BLOCKS-ORDER"))
       prev = n
+  # ── `replaces`: THE BLOCK A PRODUCER SWAPPED OUT AT THIS HEIGHT ──────────────
+  #
+  # A producer that adopted a reorg names the block it recorded here before; the archive
+  # takes another block at a height it holds only under that name, and a rebuild from the
+  # archive picks, per height, the block no other replaces. Not published. A block naming
+  # itself, or naming something that is not an identifier, would make that choice wrong.
+  block blockReplaces:
+    for b in snap["blocks"]:
+      let rep = b{"replaces"}
+      if rep == nil: continue
+      if rep.kind != JString or rep.getStr.len == 0 or rep.getStr == b["hash"].getStr:
+        raise newException(ValueError,
+          RuleBlockReplaces &
+          "block " & b["hash"].getStr & " (number " & $b["number"].getInt & ") in " & snapPath &
+          " states `replaces` as " & $rep & ", which is not the identifier of another block. " &
+          ruleStatement("S5-BLOCK-REPLACES"))
   for t in snap["transactions"]:
     # ── THE OUTCOME IS A CLOSED SET, AND THE FOURTH BUCKET IS WHY ────────────
     #
@@ -965,6 +1537,44 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         "population's token, or add the token to " &
         "tools/chain/snapshot-format.json's `outcomes` deliberately, in the " &
         "population it belongs to, and say in Data-Contract.md §5.2 what it means.")
+    # ── A VALUE THIS TOKEN RETIRED (`@4`, Data-Contract.md §5.2a) ──────────────
+    #
+    # `@4` is `@3` plus one prohibition: no row carries `outcome` or
+    # `refusalReason` `not-first-in-block`. The member was retired because the
+    # runtime now replays a transaction at any index of its block, so a `@4`
+    # producer that wrote it skipped a transaction it could have replayed and
+    # published a durability claim nothing supports. This is the enforcement
+    # §3.2 asks of a version: refused, naming the row and the rule. `@1`–`@3`
+    # prohibit nothing, so their rows carrying it are read whole and graded by
+    # the member's own durability, now `repairable`.
+    #
+    # Checked here, beside the closed-set test and before anything acts on the
+    # row, for that test's reason: a pass that has already decided what the row
+    # is has read it.
+    # Each member is read by its own literal, so the member census sees both.
+    # The policy names one rule for both (S5-NOT-FIRST-IN-BLOCK-RETIRED); a
+    # policy naming another would be a rule this reader has no citation for, so
+    # `snapshot_format.nim` refuses it at compile time.
+    let retiredOutcome = t{"outcome"}.getStr
+    let retiredMember = t{"refusalReason"}.getStr
+    for (member, field, v) in [("transactions[].outcome", "outcome", retiredOutcome),
+                               ("transactions[].refusalReason", "refusalReason",
+                                retiredMember)]:
+      if v.len == 0: continue
+      let retiredBy = snapshotRetiredRule(snapFormat, member, v)
+      if retiredBy.len > 0:
+        raise newException(ValueError,
+          RuleNotFirstInBlockRetired &
+          "transaction " &
+          (if t{"txHash"} != nil: shortHash(t{"txHash"}.getStr) else: "(no txHash)") &
+          (if t{"blockNumber"} != nil: " in block " & $t{"blockNumber"}.getInt else: "") &
+          (if t{"txIndexInBlock"} != nil: " at index " & $t{"txIndexInBlock"}.getInt else: "") &
+          " of " & snapPath & " carries " & field & " '" & v & "', and this snapshot is " &
+          snapFormat & ", which retired it. " &
+          ruleStatement("S5-NOT-FIRST-IN-BLOCK-RETIRED") &
+          " A producer writing " & snapFormat & " replays the transaction, as it does " &
+          "one at index 0, and records the trace or the member the replay names; a " &
+          "capture whose rows were written under an older token keeps that token.")
     let traced = isTracedSnapshotOutcome(outcomeToken)
     let missing = missingBracketMember(t, TransactionRequired, traced)
     if missing.len > 0:
@@ -1152,7 +1762,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       ruleStatement("S5-RECORDER-STATED") &
       " Both are inputs to every published trace address, so one supplied here " &
       "would attribute this chain's containers to whatever recorder this build " &
-      "happened to be compiled with.")
+      "happened to be compiled with." & factClause)
 
   # ── HOW THE PRESTATE WAS OBTAINED, FROM A CLOSED SET ────────────────────────
   #
@@ -1170,7 +1780,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       "the snapshot for chain '" & chain & "' at " & snapPath &
       " states no `provenance.prestateStrategy`. " &
       ruleStatement("S5-PRESTATE-STATED") &
-      " The accepted set is " & prestateStrategyList() & ".")
+      " The accepted set is " & prestateStrategyList() & "." & factClause)
   if not isPrestateStrategy(prestateStrategy):
     raise newException(ValueError,
       RulePrestateClosed &
@@ -1433,6 +2043,23 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # declaration and the row it becomes cannot be understood two ways. That is
   # `identifierEncoding`'s arrangement above and for its reason.
   let declaredVm = parseVmIdentity(prov{"vm"})
+  # ── WHETHER THE SOURCE-DISPLAY RULE JUDGES THIS CAPTURE (`chain/source_display`) ──
+  #
+  # Decided from the data table and nothing named here: the chain slug, the declared
+  # instruction set and the recorder. ANY ONE puts the capture in scope, so a capture
+  # of a judged chain from a recorder the table does not know is judged too — and
+  # refused below, because only the recorders the table lists write the binding
+  # records the rule reads. A listing's own `isa` can bring one transaction into
+  # scope as well; that is checked per row (`txInScope`).
+  let captureInScope = sourceDisplayInScope(chain, recorderId,
+    (if declaredVm.stated: @[declaredVm.instructionSet] else: @[]))
+  if captureInScope and not sourceDisplayRecorderKnown(recorderId):
+    raise newException(ValueError,
+      RuleSourceRecorderKnown &
+      "the snapshot for chain '" & chain & "' at " & snapPath & " was recorded by '" &
+      recorderId & "', and tools/chain/source-display.json judges this capture's " &
+      "source display without listing that recorder. " &
+      ruleStatement("S5-SOURCE-RECORDER-KNOWN"))
   # WHAT THE CHAIN IS — its CAIP-2 id, name, family, currency, block time and
   # finality rule (`contract/chain_identity.nim`) — by `vm`'s route, with one
   # difference: a malformed member is REFUSED rather than read as silence.
@@ -1500,8 +2127,22 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   #     believe a capture recorded something it did not.
   var postHoc = initTable[string, JsonNode]()
   var postHocPositions = initTable[string, JsonNode]()
+  var postHocExecutedFrom = initTable[string, seq[PostHocClass]]()
+  # Each post-hoc entry's `classSource`, or nil: how a class the node no longer served was
+  # recomputed from a pinned artifact (Source-Resolution §4.4). Republished verbatim, per entry.
+  var postHocClassSource = initTable[string, seq[JsonNode]]()
   var postHocMeasuredAt = ""
   var postHocResolver = ""
+  # ── AND ONLY FROM A RUNTIME THIS REPOSITORY NAMES (Source-Resolution §4.4) ──
+  #
+  # The sidecar names the runtime revision whose resolver answered. Where the
+  # source-display rule judges a transaction, the sidecar is read only when that
+  # revision is one `tools/chain/sidecar-runtimes.json` lists; otherwise it is
+  # ignored for that transaction, and reported. Outside the rule's scope it is read
+  # as before.
+  var sidecarAccepted = true
+  var sidecarNotices: seq[string]
+  var withheldForDigest: seq[tuple[txHash, codeHash, why: string]]
   # ── NAMED BY THE SNAPSHOT, WITH THE OLD PATH AS THE CONTRACT'S OWN DEFAULT ──
   #
   # This was `cfg.snapshotDir / "artifact-resolution.json"`, i.e. a SECOND path read by
@@ -1511,6 +2152,30 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # not about one transaction), so it is the SNAPSHOT that names it; the default below is
   # stated in §5.1 rather than known only here, which is the difference between a default
   # and a convention.
+  # ── REBUILD RECORDS, ONLY THROUGH THE LIST THAT NAMES THEM (Source-Resolution §4.0) ──
+  #
+  # Optional. Each listed file is checked against its sha256 here, once; a file that is
+  # missing, outside the snapshot or altered counts as no record and withholds only what
+  # it would have licensed. No record file is ever found by walking a directory.
+  var rebuildChecks: seq[RebuildRecordCheck]
+  let rebuildList = snap{"rebuildRecords"}
+  if rebuildList != nil and rebuildList.kind == JArray:
+    for e in rebuildList:
+      let check = checkRebuildRecord(cfg.snapshotDir, e{"unit"}.getStr,
+                                     e{"path"}.getStr, e{"sha256"}.getStr,
+                                     e{"artifacts"})
+      if check.artifactsDisagree.len > 0:
+        raise newException(ValueError,
+          RuleRebuildArtifactsAgree &
+          "the rebuildRecords entry for unit '" & check.unit & "' in " & snapPath &
+          " disagrees with its record: " & check.artifactsDisagree & ". " &
+          ruleStatement("S5-REBUILD-ARTIFACTS-AGREE"))
+      rebuildChecks.add check
+  # A CAPTURE THAT CARRIES THE LIST HAS EVERY SOURCE FILE AND EVERY POSITION JUDGED
+  # AGAINST IT, per artifact (`rebuild_records.recordAdmitsText` and
+  # `recordAdmitsPositions`). A capture with no list is judged as before.
+  let recordsApply = rebuildList != nil and rebuildList.kind == JArray and
+                     rebuildList.len > 0
   var sidecarRel = snap{"artifactResolution"}.getStr
   if sidecarRel.len == 0: sidecarRel = DefaultArtifactResolutionPath
   let sidecarPath = cfg.snapshotDir / sidecarRel
@@ -1531,6 +2196,45 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         chain & "'; refusing to attach one chain's resolution to another's transactions")
     postHocMeasuredAt = side{"measuredAt"}.getStr
     postHocResolver = side{"measuredBy"}{"runtimeCommit"}.getStr
+    # A sidecar MAY name the flake input whose runtime wrote it; one that does is read
+    # only when the table lists the revision under that input. A member that is
+    # present and is not a name is a statement nobody can check, and is not accepted.
+    let inputNode = side{"measuredBy"}{"flakeInput"}
+    let inputStated = inputNode != nil and inputNode.kind != JNull
+    let resolverInput = (if inputStated: inputNode.getStr else: "")
+    # ── A SYNTHETIC SIDECAR IS A TEST FIXTURE, NEVER EVIDENCE (SEC-962) ──
+    #
+    # A sidecar that carries `measuredBy.synthetic` at all — whatever its value —
+    # claims to be a stand-in rather than a resolver's answer, so production reads
+    # nothing from it: not for a judged transaction, not for one outside the rule's
+    # scope, and not its positions. Only a test build, asked by its caller, reads one
+    # marked exactly `true`, as if a listed runtime had written it.
+    let syntheticNode = side{"measuredBy"}{"synthetic"}
+    let syntheticMarked = syntheticNode != nil and syntheticNode.kind != JNull
+    when not defined(btSyntheticSidecars):
+      if cfg.syntheticSidecars:
+        raise newException(ValueError,
+          "IngestConfig.syntheticSidecars is set, and this build does not define " &
+          "btSyntheticSidecars: only a test build reads a synthetic sidecar")
+    let syntheticRead = syntheticMarked and cfg.syntheticSidecars and
+                        syntheticNode.kind == JBool and syntheticNode.getBool
+    if syntheticMarked:
+      sidecarAccepted = syntheticRead
+    else:
+      sidecarAccepted = sidecarRuntimeAccepted(postHocResolver, resolverInput) and
+                        (not inputStated or resolverInput.len > 0)
+    if syntheticMarked and not syntheticRead:
+      sidecarNotices.add sidecarPath & ": marked synthetic (measuredBy.synthetic = " &
+        $syntheticNode & "), a test fixture rather than a resolver's answer; ignored " &
+        "for every transaction"
+    elif not sidecarAccepted:
+      let input = (if not inputStated: ""
+                   elif inputNode.kind == JString: " of flake input '" & resolverInput & "'"
+                   else: " of flake input " & $inputNode)
+      sidecarNotices.add sidecarPath & ": written by runtime '" &
+        (if postHocResolver.len == 0: "(none named)" else: postHocResolver) & "'" &
+        input & ", which tools/chain/sidecar-runtimes.json does not list; ignored " &
+        "for every transaction the source-display rule judges"
     # ── THE ROWS IT ANSWERS ABOUT, WHICH §5.2b MARKS OPTIONAL ────────────────
     #
     # GUARDED, BECAUSE ITERATING A NIL `JsonNode` SEGFAULTS. This was
@@ -1543,7 +2247,9 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # after `provenance.l1ChainId` (a `KeyError`), `execSelectors[-1]` (an
     # `IndexDefect`, which is not even catchable) and the position stream's
     # `positioned`/`paths` (a nil stored into `%*` and dereferenced by `toPretty`).
-    let answered = side{"transactions"}
+    # A synthetic sidecar production may not read contributes no answer at all.
+    var answered: JsonNode = nil
+    if not syntheticMarked or syntheticRead: answered = side{"transactions"}
     for e in (if answered != nil and answered.kind == JArray: answered
               else: newJArray()):
       let h = e{"txHash"}.getStr
@@ -1552,6 +2258,16 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # which lands the row on `Not checked` — the same honest outcome as no sidecar at all.
       if h.len > 0 and arts != nil and arts.kind == JArray:
         postHoc[h] = arts
+        # Each entry's `executedClassFrom`, read HERE where the sidecar's entries are walked,
+        # for the transaction's executed-class doubt (`source_display.executedClassDoubt`).
+        var entries: seq[PostHocClass]
+        var classSources: seq[JsonNode]
+        for a in arts:
+          entries.add (address: a{"address"}.getStr, classId: a{"contractClassId"}.getStr,
+                       source: a{"executedClassFrom"}.getStr)
+          classSources.add a{"classSource"}
+        postHocExecutedFrom[h] = entries
+        postHocClassSource[h] = classSources
       # POSITIONS ARE SEPARATE FROM THE RESOLUTION AND ARRIVE SEPARATELY. A resolution can
       # succeed and position nothing (the artifact keys no pc this execution walked), and the
       # tool writes `positions: null` or an `unavailable` reason for that. Only a column set
@@ -1775,11 +2491,39 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # transactions the curated window drops. Those are two different sets, and only
   # one of them is checkable against the tree it describes.
   var recorderInventory = initTable[string, RecorderRef]()
+  # THE DISPLAY DECISION EACH PUBLISHED TRACE WAS ADDRESSED UNDER, with the code
+  # edges it was computed from, so the decision can be checked again once every
+  # transaction's pointers are written (after the loop below).
+  var decisionOfTrace: seq[tuple[tx: string, edges: seq[CodeEdge], id: string]]
+  # THE CLASSES THIS RUN HAS PUBLISHED AN ADMITTING POINTER FOR. A later transaction
+  # that withholds one of them does not withdraw it: the class has one pointer, and
+  # the check after the loop refuses a trace addressed under a decision the final
+  # pointers no longer give.
+  var admittedThisRun = initTable[string, bool]()
+  # THE CLASSES THIS RUN HAS ALREADY WITHDRAWN, so a class withheld by several
+  # transactions gets its withdrawal once.
+  var withdrawnThisRun = initTable[string, bool]()
+  # Withdraw `cls` unless this run admitted it or already withdrew it. Every class
+  # the run withholds goes through here, whichever transaction withholds it and
+  # whether or not that transaction has a trace (Static-Site-Architecture.md §2.1a:
+  # a pointer for every class the pipeline judges).
+  proc withdrawClass(cls: string) =
+    if cls.len == 0 or admittedThisRun.hasKey(cls) or withdrawnThisRun.hasKey(cls):
+      return
+    cfg.writeSourceWithdrawal(chain, cls)
+    withdrawnThisRun[cls] = true
   # Delta mode's view of what the base generation lists, and the per-epoch
   # transaction states the loop below collects (M1/M2; see `IngestConfig.baseDir`).
   let baseShards = cfg.baseListing(chain)
+  var traceRecords: seq[tuple[tx: string, node: JsonNode, edges: seq[CodeEdge],
+                              factsBlock, nowIn: string, trace: TraceAt]]   # written at the end
+  var traceRecordAt: Table[string, int]
+  # The render layer the root will declare, settled while the base is first read so a
+  # delta asked to change it is refused before it writes (`IngestConfig.renderLayer`).
+  let renderLayer = effectiveRenderLayer(cfg, chain)
   var txStateByEpoch = initTable[int, JsonNode]()
-  var txStateLegacy: seq[string]
+  var txStateLegacy = initOrderedTable[string, JsonNode]()   # path -> object
+  var stateOfTx = initTable[string, JsonNode]()              # hash -> its entry in either form
 
   # ---- blocks --------------------------------------------------------------
   # Every enumerated block is published, including the empty ones. A block list
@@ -1979,12 +2723,6 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   byHeight.clear()
   for b in blockRows: byHeight[b.height] = b.hash
 
-  for b in blockRows:
-    let bd = BlockDetail(chain: chain, hash: b.hash, height: b.height,
-                         parentHash: b.parent, transactions: b.txs,
-                         systemTransactions: b.sys)
-    cfg.writeJson(blockPath(chain, b.hash, identifierEncoding), bd.toJson)
-
   # ---- transactions --------------------------------------------------------
   var txCount, withTrace, divergentCount, prunedCount, totalContainerBytes = 0
   # HOW MANY OF THE TRACED ROWS STEP AT SOURCE LEVEL — §1.2's T2 — counted from
@@ -2027,6 +2765,737 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     if txHash notin bh[height]: bh[height].add txHash
     addrTxsByHeight[address] = bh
 
+  # ── PASS 1: EVERY TRANSACTION'S CLASS RECORDS, BEFORE ANY IS RENDERED ──────
+  #
+  # A class's source-display decision is published once, as its `/src` pointer,
+  # and that pointer enters the trace address of every transaction that executed
+  # the class (Trace-Artifacts.md §2.1a). So the records of every transaction are
+  # gathered, checked and supplemented here first, and the capture's own decision
+  # for each class is known before any transaction is rendered. A transaction known
+  # only through the sidecar then inherits that decision (pass 2), and the render
+  # loop below reads the result.
+  var txRecords = initTable[string, TxClassRecords]()
+  var ownDecision = initTable[string, OwnDecision]()
+  # Every judged transaction's decision for each class it has records of, the first
+  # one seen per class; any later one that differs refuses the capture.
+  var classVerdict = initTable[string, ClassVerdict]()
+  var sideOnlyValues = initTable[string, seq[SideValues]]()
+  for t in snap["transactions"]:
+    let txHash = t["txHash"].getStr
+    let height = t["blockNumber"].getInt
+    if height < window.lo or height > window.hi: continue
+    # THE CAPTURE'S OWN RECORD FIRST, the sidecar only where there is none. `artifactsOf` is
+    # the one place that choice is made, so the code edges and the published summary below
+    # cannot come to disagree about which array they were built from.
+    # ONE SUBSCRIPT, for the reason `capturedLabel` gives below: `t{"artifacts"} != nil`
+    # and `t["artifacts"]` in one expression is a safe bracket that reads as a required
+    # member, and the member is genuinely optional — a capture taken before the runtime
+    # could resolve artifacts carries no such key at all, and telling that from "looked,
+    # found nothing" is the whole point of the three-state rule below.
+    let artifactsNode = t{"artifacts"}
+    let capturedArtifacts =
+      if artifactsNode != nil and artifactsNode.kind == JArray: artifactsNode
+      else: nil
+
+    # ── ONE SOURCE-DISPLAY DECISION PER CLASS, MADE HERE AND READ EVERYWHERE ──
+    #
+    # Whether a class's source and debug information may be shown is decided ONCE,
+    # from the class's own records, by `source_display.classDecision`, and every
+    # surface below reads that answer: the bundle and its `/src` pointer (which ARE
+    # the published decision, Static-Site-Architecture.md §2.1a), the position
+    # stream, the call frames and the manifest's `sourceLevel`. The transaction
+    # object carries none of it. Two surfaces asking two different fields is how a
+    # badge came to say one thing while the bundle gate did another.
+    #
+    # THE RECORDS ARE THE ARTIFACT ENTRIES (`artifactsOf`) AND THE CAPTURE'S SOURCE
+    # BUNDLES, and inside the rule's scope they must agree: each states the same
+    # binding, pin and origin for its class, or the capture is refused rather than
+    # published under either record (`S5-SOURCE-BINDING-AGREE`).
+    #
+    # IN SCOPE BY THE CAPTURE, OR BY THIS ROW'S OWN LISTING: an instruction listing
+    # that states a judged instruction set brings its transaction into scope even
+    # when the snapshot declared none.
+    var rowListingIsa: seq[string]
+    block:
+      var insRel0 = t{"instructions"}.getStr
+      if insRel0.len == 0: insRel0 = DefaultInstructionsDir / (txHash & ".json")
+      let insFile0 = cfg.snapshotDir / insRel0
+      if fileExists(insFile0):
+        let ins0 = parseJson(readFile(insFile0))
+        if ins0 != nil and ins0.kind == JObject and ins0{"isa"}.getStr.len > 0:
+          rowListingIsa.add ins0{"isa"}.getStr
+    let txInScope = captureInScope or
+                    sourceDisplayInScope(chain, recorderId, rowListingIsa)
+    # The sidecar is read for this transaction only from a listed runtime revision,
+    # where the rule judges it (`sidecarAccepted` above).
+    let sidecarUsable = sidecarAccepted or not txInScope
+    let postHocAnswer =
+      if capturedArtifacts == nil and txHash in postHoc: postHoc[txHash]
+      else: nil
+    # A statement rather than an expression, so that the member census does not
+    # read the scope test as a view onto the sidecar.
+    var postHocArtifacts: JsonNode = nil
+    if sidecarUsable: postHocArtifacts = postHocAnswer
+    let artifactsOf =
+      if capturedArtifacts != nil: capturedArtifacts else: postHocArtifacts
+    # ── WHETHER THIS TRANSACTION MAY BIND ANY CLASS AT ALL (Source-Resolution §4.4) ──
+    #
+    # Decided from the row and the sidecar entries this reader read, never from a
+    # producer's verdict (`source_display.executedClassDoubt`). A doubted transaction
+    # makes no class decision: it is left out of the comparison below and of the
+    # capture's own decision, inherits nothing in pass 2 and withdraws nothing, because
+    # the class its records name may not be the class it ran. The render loop then
+    # shows none of its classes at source level, and its txstate says why.
+    var ownClasses: seq[RecordedClass]
+    if capturedArtifacts != nil:
+      for a in capturedArtifacts:
+        ownClasses.add (address: a{"address"}.getStr, classId: a{"contractClassId"}.getStr)
+    let classDoubt = executedClassDoubt(txInScope, t{"executedClassUnpinned"}.getBool,
+      t{"contractReferenceBlock"}, t{"blockNumber"}, capturedArtifacts != nil,
+      ownClasses,
+      (if sidecarUsable: postHocExecutedFrom.getOrDefault(txHash) else: @[]),
+      sidecarUsable and txHash in postHocPositions)
+    if txInScope and not sourceDisplayRecorderKnown(recorderId):
+      raise newException(ValueError,
+        RuleSourceRecorderKnown &
+        "transaction " & txHash & " of the snapshot for chain '" & chain & "' at " &
+        snapPath & " states an instruction set tools/chain/source-display.json " &
+        "judges, and was recorded by '" & recorderId & "', which that table does " &
+        "not list. " & ruleStatement("S5-SOURCE-RECORDER-KNOWN"))
+    var srcRel = t{"sourceBundles"}.getStr
+    if srcRel.len == 0: srcRel = DefaultSourcesDir / (txHash & ".json")
+    let srcPath = cfg.snapshotDir / srcRel
+    var artifactBindings = initTable[string, seq[ClassBinding]]()
+    var bundleBindings = initTable[string, ClassBinding]()
+    # The artifact hash and debug digest each captured bundle states, for the
+    # sidecar comparison below.
+    var bundleArtifactHash = initTable[string, string]()
+    var bundleDebugDigest = initTable[string, string]()
+    # The classes whose missing binding the sidecar supplied, with the record they
+    # are judged by; their published bundle says `measuredPostHoc`.
+    var postHocBinding = initTable[string, ClassBinding]()
+    if txInScope:
+      if artifactsOf != nil:
+        for a in artifactsOf:
+          let cls = a{"contractClassId"}.getStr
+          if cls.len == 0: continue
+          # EVERY MEMBER SPELLED HERE, so the member census sees each subscript.
+          let aPin = a{"pin"}
+          let aPinIsObject = aPin != nil and aPin.kind == JObject
+          artifactBindings.mgetOrPut(cls, @[]).add bindingFromMembers(
+            a{"binding"}, a{"bindingRefusal"}, a{"origin"}, a{"resolved"}, aPin,
+            (if aPinIsObject: aPin{"name"} else: nil),
+            (if aPinIsObject: aPin{"version"} else: nil),
+            (if aPinIsObject: aPin{"integrity"} else: nil))
+      # A row stating `sourcesSha256` with no file is refused by `readStated`, so it is read then too.
+      if fileExists(srcPath) or t{"sourcesSha256"}.getStr.len > 0:
+        var srcPresent = false
+        let capturedDoc = parseJson(readStated(snapPath, txHash, srcPath, "sourcesSha256", t{"sourcesSha256"}, t{"containerSha256"}.getStr.len > 0, srcPresent))
+        let capturedBundles = capturedDoc{"bundles"}
+        if capturedBundles != nil and capturedBundles.kind == JArray:
+          for b in capturedBundles:
+            let cls = b{"codeHash"}.getStr
+            if cls.len == 0: continue
+            let bPin = b{"pin"}
+            let bPinIsObject = bPin != nil and bPin.kind == JObject
+            let bb = bindingFromMembers(
+              b{"binding"}, b{"bindingRefusal"}, b{"origin"}, nil, bPin,
+              (if bPinIsObject: bPin{"name"} else: nil),
+              (if bPinIsObject: bPin{"version"} else: nil),
+              (if bPinIsObject: bPin{"integrity"} else: nil))
+            if cls in bundleBindings and not sameBinding(bundleBindings[cls], bb):
+              raise newException(ValueError,
+                RuleSourceBindingAgree &
+                "two source bundles for class " & cls & " of " & txHash & " in " &
+                srcPath & " disagree: " & describe(bundleBindings[cls]) & " against " &
+                describe(bb) & ". " & ruleStatement("S5-SOURCE-BINDING-AGREE"))
+            bundleBindings[cls] = bb
+            if b{"artifactHash"}.getStr.len > 0:
+              bundleArtifactHash[cls] = b{"artifactHash"}.getStr
+            if b{"debugDigest"}.getStr.len > 0:
+              bundleDebugDigest[cls] = b{"debugDigest"}.getStr
+      for cls, entries in artifactBindings:
+        for e in entries:
+          if e.malformed.len > 0 or not sameBinding(e, entries[0]):
+            raise newException(ValueError,
+              RuleSourceBindingAgree &
+              "the artifact entries for class " & cls & " of " & txHash & " in " &
+              snapPath & (if e.malformed.len > 0: " are malformed: " & e.malformed
+                          else: " disagree: " & describe(entries[0]) & " against " &
+                                describe(e)) &
+              ". " & ruleStatement("S5-SOURCE-BINDING-AGREE"))
+        if cls in bundleBindings and not sameBinding(bundleBindings[cls], entries[0]):
+          raise newException(ValueError,
+            RuleSourceBindingAgree &
+            "the artifact entry and the source bundle for class " & cls & " of " &
+            txHash & " disagree: the entry in " & snapPath & " states " &
+            describe(entries[0]) & " and the bundle in " & srcPath & " states " &
+            describe(bundleBindings[cls]) & ". " &
+            ruleStatement("S5-SOURCE-BINDING-AGREE"))
+      for cls, bb in bundleBindings:
+        if bb.malformed.len > 0:
+          raise newException(ValueError,
+            RuleSourceBindingAgree &
+            "the source bundle for class " & cls & " of " & txHash & " in " &
+            srcPath & " is malformed: " & bb.malformed & ". " &
+            ruleStatement("S5-SOURCE-BINDING-AGREE"))
+      # ── A MISSING BINDING, SUPPLIED BY THE SIDECAR (Source-Resolution §4.4) ──
+      #
+      # A resolution measured after the capture may fill a binding the capture did
+      # not state, and never replace one it did (`sidecarSupplement` states every
+      # condition). The capture is the answer recorded as the transaction executed.
+      #
+      # WHERE THE TRANSACTION'S ENTRIES ARE THE SIDECAR'S OWN (the capture recorded
+      # no `artifacts`), there is no capture entry to compare a sidecar entry with:
+      # the class can only inherit the decision the capture made from its own entries
+      # elsewhere (pass 2).
+      if postHocArtifacts != nil:
+        # Decided in the inheritance pass below, once every transaction's own
+        # records are known: the values each sidecar entry states, in the order of
+        # `artifactBindings`' entries.
+        var vals: seq[SideValues]
+        # The sidecar's own record of this transaction, named directly so the member
+        # census reads these subscripts as the sidecar's alone.
+        for se in postHoc[txHash]:
+          if se == nil or se.kind != JObject: continue
+          let cls = se{"contractClassId"}.getStr
+          if cls.len == 0: continue
+          let sAdm = se{"admitted"}
+          vals.add SideValues(cls: cls, artifactHash: se{"artifactHash"}.getStr,
+                              debugDigest: se{"debugDigest"}.getStr,
+                              admitted: sAdm != nil and sAdm.kind == JBool and sAdm.getBool)
+        sideOnlyValues[txHash] = vals
+      elif capturedArtifacts != nil and sidecarUsable and txHash in postHoc:
+        # Each capture entry meets the sidecar entry for the SAME ADDRESS, so the
+        # class id is compared rather than used to find the entry. The sidecar's
+        # entries are walked directly (not through a lookup table) so that the
+        # member census attributes every subscript below to the sidecar.
+        var nth = initTable[string, int]()
+        for a in capturedArtifacts:
+          let cls = a{"contractClassId"}.getStr
+          if cls.len == 0: continue
+          let i = nth.getOrDefault(cls)
+          nth[cls] = i + 1
+          let addr0 = a{"address"}.getStr.toLowerAscii
+          for se in postHoc[txHash]:
+            if se == nil or se.kind != JObject or
+               se{"address"}.getStr.toLowerAscii != addr0: continue
+            # EVERY MEMBER SPELLED HERE, so the member census sees each subscript.
+            let sPin = se{"pin"}
+            let sPinIsObject = sPin != nil and sPin.kind == JObject
+            let side = bindingFromMembers(
+              se{"binding"}, se{"bindingRefusal"}, se{"origin"}, se{"resolved"}, sPin,
+              (if sPinIsObject: sPin{"name"} else: nil),
+              (if sPinIsObject: sPin{"version"} else: nil),
+              (if sPinIsObject: sPin{"integrity"} else: nil))
+            # The values the capture states for the class: its entry's, and its
+            # bundle's. An absent one is left out; none at all fills nothing.
+            var hashes, digests: seq[string]
+            if a{"artifactHash"}.getStr.len > 0: hashes.add a{"artifactHash"}.getStr
+            if cls in bundleArtifactHash: hashes.add bundleArtifactHash[cls]
+            if a{"debugDigest"}.getStr.len > 0: digests.add a{"debugDigest"}.getStr
+            if cls in bundleDebugDigest: digests.add bundleDebugDigest[cls]
+            # `admitted` is the runtime's own record; an entry without it is a
+            # runtime that recorded no admission, and reads as not admitted.
+            let sAdmitted = se{"admitted"}
+            let sup = sidecarSupplement(
+              artifactBindings[cls][i], cls, hashes, digests, side,
+              se{"contractClassId"}.getStr, se{"artifactHash"}.getStr,
+              se{"debugDigest"}.getStr,
+              sAdmitted != nil and sAdmitted.kind == JBool and sAdmitted.getBool)
+            case sup.outcome
+            of soFilled:
+              artifactBindings[cls][i] = sup.binding
+              if cls notin postHocBinding: postHocBinding[cls] = sup.binding
+            of soWithheld:
+              sidecarNotices.add txHash & " class " & cls & ": binding not supplied: " &
+                sup.why
+            of soIgnored:
+              sidecarNotices.add txHash & " class " & cls & ": sidecar entry ignored: " &
+                sup.why
+            of soNone: discard
+            break
+        # THE BUNDLE IS JUDGED BY THE SAME SUPPLIED RECORD, with its own origin.
+        for cls, filled in postHocBinding:
+          if cls in bundleBindings and statesNoBinding(bundleBindings[cls]):
+            var bb = filled
+            bb.origin = bundleBindings[cls].origin
+            bb.resolved = bundleBindings[cls].resolved
+            bundleBindings[cls] = bb
+    # ── ONE DECISION PER CLASS PER CAPTURE, FROM THE CAPTURE'S OWN ENTRIES ──
+    #
+    # Source-Resolution.md §4.4. A class's source pointer is one per class and enters
+    # the trace address of every transaction that executed it, so two transactions
+    # that decide a class differently (one shows it and another withholds it, or they
+    # state different bindings or pins) cannot both be published. The capture is
+    # refused by name, whichever transaction comes first; the ingest never picks one.
+    # The classes judged are those of the transaction's artifact entries and of its
+    # source bundles. Records that withhold a class for the same stated binding are
+    # one decision. `origin` is descriptive and is not compared. A binding the sidecar
+    # filled into one of this transaction's own entries (above) is its own decision
+    # and is compared here; a transaction known only through the sidecar makes none
+    # (`capturedArtifacts` is nil) and inherits in pass 2.
+    if txInScope and capturedArtifacts != nil and classDoubt.len == 0:
+      var judged: seq[string]
+      for cls in artifactBindings.keys: judged.add cls
+      for cls in bundleBindings.keys:
+        if cls notin artifactBindings: judged.add cls
+      for cls in judged:
+        let entries = artifactBindings.getOrDefault(cls)
+        let v = ClassVerdict(
+          txHash: txHash,
+          shown: classDecision(true, entries, bundleBindings.getOrDefault(cls),
+                               cls in bundleBindings),
+          stated: (if entries.len > 0: entries[0] else: bundleBindings[cls]))
+        if cls notin classVerdict:
+          classVerdict[cls] = v
+          continue
+        let first = classVerdict[cls]
+        if first.shown != v.shown or not sameBindingWords(first.stated, v.stated):
+          proc says(x: ClassVerdict): string =
+            "transaction " & x.txHash &
+              (if x.shown: " shows it at source level" else: " withholds it") &
+              " with " & describe(x.stated)
+          raise newException(ValueError,
+            RuleClassDecisionsDisagree &
+            "two transactions of the snapshot at " & snapPath & " decide class " &
+            cls & " differently: " & says(first) & ", and " & says(v) & ". " &
+            ruleStatement("S5-CLASS-DECISIONS-DISAGREE"))
+    # THE CAPTURE'S OWN DECISION FOR EACH CLASS, from transactions with entries of
+    # their own: the first that shows a class decides it, with the artifact hash and
+    # debug digest of its bundle (or of its entry, where it carries no bundle).
+    if txInScope and capturedArtifacts != nil and classDoubt.len == 0:
+      var entryArtifactHash = initTable[string, string]()
+      var entryDebugDigest = initTable[string, string]()
+      for a in capturedArtifacts:
+        let cls = a{"contractClassId"}.getStr
+        if cls.len == 0: continue
+        if a{"artifactHash"}.getStr.len > 0: entryArtifactHash[cls] = a{"artifactHash"}.getStr
+        if a{"debugDigest"}.getStr.len > 0: entryDebugDigest[cls] = a{"debugDigest"}.getStr
+      for cls, entries in artifactBindings:
+        if cls in ownDecision: continue
+        if not classDecision(true, entries, bundleBindings.getOrDefault(cls),
+                             cls in bundleBindings):
+          continue
+        ownDecision[cls] = OwnDecision(
+          txHash: txHash, binding: entries[0],
+          artifactHash: bundleArtifactHash.getOrDefault(cls,
+                                                        entryArtifactHash.getOrDefault(cls)),
+          debugDigest: bundleDebugDigest.getOrDefault(cls,
+                                                      entryDebugDigest.getOrDefault(cls)),
+          postHoc: cls in postHocBinding,
+          entry: (block:
+            var found: JsonNode = nil
+            for a in capturedArtifacts:
+              if found == nil and a.kind == JObject and
+                 a{"contractClassId"}.getStr == cls: found = a
+            found))
+    txRecords[txHash] = TxClassRecords(
+      inScope: txInScope, sidecarUsable: sidecarUsable, classDoubt: classDoubt,
+      artifactBindings: artifactBindings, bundleBindings: bundleBindings,
+      postHocBinding: postHocBinding)
+
+  # ── PASS 2: A TRANSACTION KNOWN ONLY THROUGH THE SIDECAR INHERITS THE DECISION ──
+  #
+  # Source-Resolution.md §4.4, "One decision per class per capture". Its entries are
+  # the sidecar's own, so there is no capture entry to compare them with. A class the
+  # capture decided from its own entries elsewhere is taken with THAT decision's
+  # binding and pin, when the sidecar entry's artifact hash and debug digest equal
+  # the decision's bundle, the entry carries the runtime's `admitted: true` and its
+  # binding agrees; otherwise the capture is refused, because one transaction cannot
+  # withhold a class whose pointer the capture publishes. A class the capture has not
+  # decided takes nothing from the sidecar and stays at the bytecode level.
+  for txHash, vals in sideOnlyValues:
+    var rec = txRecords[txHash]
+    # A doubted transaction takes no decision from the capture: it binds nothing.
+    if rec.classDoubt.len > 0: continue
+    var nth = initTable[string, int]()
+    var inherited = initTable[string, ClassBinding]()
+    for v in vals:
+      let i = nth.getOrDefault(v.cls)
+      nth[v.cls] = i + 1
+      if v.cls notin rec.artifactBindings or i >= rec.artifactBindings[v.cls].len:
+        continue
+      let e = rec.artifactBindings[v.cls][i]
+      if v.cls notin ownDecision:
+        if not statesNoBinding(e):
+          sidecarNotices.add txHash & " class " & v.cls & ": binding not supplied: " &
+            "the capture decided no source display for this class from its own " &
+            "entries, and a transaction known only through the sidecar cannot decide it"
+        rec.artifactBindings[v.cls][i] = unboundCopy(e)
+        continue
+      let d = ownDecision[v.cls]
+      let whyNot = inheritWhyNot(d.binding, d.artifactHash, d.debugDigest, e,
+                                 v.artifactHash, v.debugDigest, v.admitted)
+      if whyNot.len > 0:
+        raise newException(ValueError,
+          RuleSidecarDecidedClass &
+          "transaction " & txHash & " is known only through the sidecar " &
+          sidecarPath & ", and its entry for class " & v.cls & " cannot take the " &
+          "decision the capture made for that class at transaction " & d.txHash &
+          ": " & whyNot & ". " & ruleStatement("S5-SIDECAR-DECIDED-CLASS"))
+      var b = d.binding
+      b.origin = e.origin
+      b.resolved = e.resolved
+      rec.artifactBindings[v.cls][i] = b
+      if v.cls notin inherited: inherited[v.cls] = b
+    for cls, b in inherited:
+      # THE BUNDLE IS THE DECIDING ONE, BYTE FOR BYTE: a bundle is content-addressed
+      # and the class has one pointer, so this transaction's copy states exactly what
+      # the deciding transaction's states, `measuredPostHoc` included.
+      if ownDecision[cls].postHoc: rec.postHocBinding[cls] = b
+      else: rec.inheritedBinding[cls] = b
+      if cls in rec.bundleBindings and statesNoBinding(rec.bundleBindings[cls]):
+        var bb = b
+        bb.origin = rec.bundleBindings[cls].origin
+        bb.resolved = rec.bundleBindings[cls].resolved
+        rec.bundleBindings[cls] = bb
+    txRecords[txHash] = rec
+
+  # THE CLASS DECISION FOR ONE TRANSACTION, as one function over its records.
+  # Outside the rule's scope every class is shown, as it was before the rule existed.
+  proc classShownIn(rec: TxClassRecords, cls: string): bool =
+    rec.classDoubt.len == 0 and
+      classDecision(rec.inScope, rec.artifactBindings.getOrDefault(cls),
+                    rec.bundleBindings.getOrDefault(cls), cls in rec.bundleBindings)
+
+
+  # ── ONE BUNDLE PER CLASS, CHOSEN BEFORE ANY TRACE IS ADDRESSED ──────────────
+  # (Trace-Artifacts.md §2.1a, "One bundle per class")
+  #
+  # A class has one pointer, and every trace that ran the class is addressed under
+  # the bundle it names. The render loop used to write each transaction's own bundle
+  # and pointer in turn, so two transactions offering the same class's bundle with
+  # different bytes (an Aptos capture states the read version per transaction in the
+  # bundle's provenance) moved the pointer under the trace addressed first, and the
+  # check after the loop refused the run. So every transaction is read here first,
+  # each class's bundle is chosen out of everything offered for it by a rule that
+  # does not depend on the order of the transactions (`chooseSourceBundle`: the
+  # stronger attestation, then the bundle already published, then the smaller id),
+  # and only the chosen bundle is written, once.
+  #
+  # A CONFLICT (bundles that differ in more than their provenance text) is named in
+  # `IngestResult.bundleConflicts`. A fixed capture build refuses it before anything
+  # is published (`bcpRefuse`); a follower tick publishes the chosen bundle and goes
+  # on (`bcpReport`), because a live chain must not stop on one resolution's answer.
+  var offersOf = initTable[string, seq[BundleOffer]]()
+  var bundleOf = initTable[string, JsonNode]()        # by bundle id
+  # THE TRANSACTIONS THAT WITHHELD THEIR BUNDLE FOR A CLASS, and why, by class.
+  var withheldOf = initTable[string, seq[tuple[txHash, why: string]]]()
+  # WHAT EACH TRANSACTION OFFERS, as the render loop publishes it: per bundle its class
+  # and whether it was admitted or withheld (and why). The files of an admitted bundle
+  # are kept once per distinct bundle (`bundleOf`), not per transaction.
+  var offersOfTx = initTable[string, seq[BundleWorkItem]]()
+  for t in snap["transactions"]:
+    let txHash = t["txHash"].getStr
+    let height = t["blockNumber"].getInt
+    if height < window.lo or height > window.hi: continue
+    let outcome = t["outcome"].getStr
+    let replayed = outcome == "replayed" or outcome == "divergent"
+    if not replayed: continue
+    # The same reading as the render loop's, which publishes what is chosen here.
+    let measuredSourceLevel = replayed and t{"recording"}{"sourceLevel"}.getBool
+    let artifactsNode = t{"artifacts"}
+    let capturedArtifacts =
+      if artifactsNode != nil and artifactsNode.kind == JArray: artifactsNode
+      else: nil
+    let rec = txRecords[txHash]
+    let txInScope = rec.inScope
+    let sidecarUsable = rec.sidecarUsable
+    let postHocAnswer =
+      if capturedArtifacts == nil and txHash in postHoc: postHoc[txHash]
+      else: nil
+    var postHocArtifacts: JsonNode = nil
+    if sidecarUsable: postHocArtifacts = postHocAnswer
+    let artifactsOf =
+      if capturedArtifacts != nil: capturedArtifacts else: postHocArtifacts
+    var srcRel = t{"sourceBundles"}.getStr
+    if srcRel.len == 0: srcRel = DefaultSourcesDir / (txHash & ".json")
+    let srcPath = cfg.snapshotDir / srcRel
+    let txWithheld = rec.classDoubt
+    let postHocBinding = rec.postHocBinding
+    let inheritedBinding = rec.inheritedBinding
+    let shownClass = proc (cls: string): bool = classShownIn(rec, cls)
+    var work: seq[BundleWorkItem]
+    # WHETHER THE TRANSACTION HAS POSITIONS TO PUT TEXT BEHIND, decided exactly as the
+    # render loop decides it (see the comments there, at the same three names): the
+    # sidecar's positions for an undoubted transaction, or the capture's own stream file
+    # beside a recording that positioned steps. Only whether a stream exists matters
+    # here; the render loop reads and checks it.
+    let hasPostHocPositions = sidecarUsable and txWithheld.len == 0 and
+                              txHash in postHocPositions
+    var posRel = t{"positions"}.getStr
+    if posRel.len == 0: posRel = DefaultPositionsDir / (txHash & ".json")
+    let capturedPosPath = cfg.snapshotDir / posRel
+    let capturedPositions = t{"recording"}{"stepsPositioned"}.getInt(0) > 0 and
+                            (fileExists(capturedPosPath) or hasPostHocPositions)
+    # A DOUBTED TRANSACTION READS NO BUNDLE: it shows none of its classes, so there is
+    # no text to publish and no missing text to refuse.
+    if txWithheld.len == 0 and (measuredSourceLevel or hasPostHocPositions or
+       (capturedPositions and fileExists(srcPath))):
+      # THE REASON IS NAMED, because there are now two ways to get here and they are
+      # different facts. A capture that MEASURED source level and shipped no bundle is a
+      # broken capture; a post-hoc positioning with no text is a tool that computed
+      # coordinates into files it did not carry. Both are refusals and neither is the
+      # other's diagnosis.
+      let why =
+        if measuredSourceLevel:
+          "the capture measured " & txHash & " as source level"
+        elif capturedPositions:
+          "the capture positioned " &
+          $t{"recording"}{"stepsPositioned"}.getInt(0) & " step(s) of " & txHash
+        else:
+          "source positions were computed for " & txHash
+      if not fileExists(srcPath):
+        raise newException(ValueError,
+          RuleBundleRequired &
+          why & " and this snapshot carries no source bundle for it (looked for " &
+          srcPath & "); refusing to publish positions with no text to put behind " &
+          "them, which would put the debugger's source pane on a file it cannot fetch")
+      var srcPresent = false
+      let srcDoc = parseJson(readStated(snapPath, txHash, srcPath, "sourcesSha256", t{"sourcesSha256"}, t{"containerSha256"}.getStr.len > 0, srcPresent))
+      let bundleList = srcDoc{"bundles"}
+      if bundleList == nil or bundleList.kind != JArray or bundleList.len == 0:
+        raise newException(ValueError,
+          RuleBundleRequired &
+          why & " and its source bundle file " & srcPath & " carries no bundle; " &
+          "refusing to publish positions with no text to put behind them, which " &
+          "would put the debugger's source pane on a file it cannot fetch")
+      for b in bundleList:
+        let codeHash = b{"codeHash"}.getStr
+        if codeHash.len == 0:
+          raise newException(ValueError,
+            RuleBundleKeyed &
+            "a source bundle for " & txHash & " in " & srcPath & " names no " &
+            "codeHash; a bundle is keyed by contract class id and one " &
+            "without a key cannot be reached from a manifest")
+        # THE KEYS ARE THE DRIVER'S, BYTE FOR BYTE. They are the absolute
+        # upstream CI build paths the .ct container interned, and the whole
+        # value of the bundle is that they match what the container asks for.
+        # Prettifying them would be a cosmetic change that breaks the only
+        # thing the file is for.
+        var files: seq[tuple[path, content: string]]
+        let fs = b{"files"}
+        if fs != nil and fs.kind == JObject:
+          for p, c in fs: files.add (path: p, content: c.getStr)
+        if files.len == 0:
+          raise newException(ValueError,
+            RuleBundleNonEmpty &
+            "the source bundle for code hash " & codeHash & " of " & txHash &
+            " in " & srcPath & " carries no files; refusing to publish an " &
+            "empty bundle a manifest would then recommend")
+        # WHAT THE CHAIN PROVED AND WHAT IT DID NOT, published beside the
+        # text. `artifactHash` is the chain's commitment to the artifact and
+        # does NOT cover `debug_symbols` or `file_map`, so `corroboration`
+        # names how many independent distributors served the same symbols and
+        # map — `corroborated` for two, `single-distributor` for one. A reader
+        # who wants to know how much of the source below is attested by the
+        # chain and how much by a package registry has it here.
+        # ONE SUBSCRIPT, for `capturedLabel`'s reason: `b{"…"} != nil and b["…"].kind`
+        # is a safe bracket that reads as a required member to every reader that does
+        # not re-derive the guard three tokens to its left, and this member is
+        # genuinely optional.
+        let distributors = b{"agreeingDistributors"}
+        var agreeing = newJArray()
+        if distributors != nil and distributors.kind == JArray:
+          agreeing = distributors
+        let attestation = %*{
+          "artifactHash": orNull(b{"artifactHash"}),
+          "debugDigest": orNull(b{"debugDigest"}),
+          "shape": orNull(b{"shape"}),
+          "corroboration": orNull(b{"corroboration"}),
+          "agreeingDistributors": agreeing}
+        # THE CLASS DECISION (`shownClass`, made once above from the class's
+        # records). A class that may not be shown publishes no bundle: it keeps its
+        # bytecode-level view, and its `/src` pointer is a withdrawal that names no
+        # bundle (written before the display decision below). Checked after the
+        # refusals above, so a malformed bundle is still refused by name, and
+        # before its language is collected, so the manifest names only the
+        # languages of the bundles it points at.
+        if not shownClass(codeHash):
+          work.add BundleWorkItem(kind: bwWithheld, codeHash: codeHash,
+            why: "the class's records do not let this transaction show it")
+          continue
+        # THE DEBUG DIGEST IS RECOMPUTED, WHERE THE RULE JUDGES THE CLASS. The
+        # bundle is shown only when the shared rule over the debug information it
+        # carries gives the digest it records, the capture's artifact entries record and,
+        # where the sidecar supplied the class's binding, the sidecar's entries record.
+        # Otherwise it is withheld like a bundle whose files no record admits, and its
+        # class is withdrawn below.
+        #
+        # THE BUNDLE'S OWN DIGEST IS ALWAYS ONE OF THE RECORDS. An absent or `null`
+        # `debugDigest` on the bundle compares as "" and so never matches: the class is
+        # withheld, and the reason says the bundle records none. A digest that only the
+        # capture's artifact entries or only the sidecar state does not stand in for it,
+        # so neither can show a class on its own, even where it matches the recomputation.
+        if txInScope:
+          var recorded = @[(where: "the bundle", digest: b{"debugDigest"}.getStr)]
+          if artifactsOf != nil:
+            for a in artifactsOf:
+              if a.kind == JObject and a{"contractClassId"}.getStr == codeHash and
+                 a{"debugDigest"} != nil and a{"debugDigest"}.kind != JNull:
+                recorded.add (where: (if capturedArtifacts != nil: "the capture's artifact entry"
+                                      else: "the sidecar's artifact entry"),
+                              digest: a{"debugDigest"}.getStr)
+          if codeHash in postHocBinding and txHash in postHoc:
+            for se in postHoc[txHash]:
+              if se != nil and se.kind == JObject and
+                 se{"contractClassId"}.getStr == codeHash:
+                recorded.add (where: "the sidecar's artifact entry",
+                              digest: se{"debugDigest"}.getStr)
+          let why = bundleDigestWhyNot(cfg, b, recorded)
+          if why.len > 0:
+            work.add BundleWorkItem(kind: bwWithheldDigest,
+                                             codeHash: codeHash, why: why)
+            continue
+        # PER FILE, WHERE THE CAPTURE CARRIES REBUILD RECORDS: a text file is published
+        # only when a record states its digest; a bundle left with none is withheld. The
+        # disassembly of a module's own bytes is not source text and no record speaks of
+        # it, so a listing (`isModuleListing`) needs none, where the source-display rule
+        # does not judge the transaction.
+        if recordsApply:
+          let shape = b{"shape"}.getStr
+          var admitted: seq[tuple[path, content: string]]
+          for f in files:
+            if (not txInScope and
+                isModuleListing(shape, b{"language"}.getStr, f.path, f.content)) or
+               recordAdmitsText(rebuildChecks, f.path, f.content): admitted.add f
+          files = admitted
+          if files.len == 0:
+            work.add BundleWorkItem(kind: bwWithheld, codeHash: codeHash,
+              why: "no rebuild record admits any of its files")
+            continue
+        # THE BINDING AND PIN THIS BUNDLE WAS ADMITTED ON, published with it so the
+        # validator judges the published object on its own terms (§4.4 "The
+        # validator enforces the generic rule"). `null` where the capture states
+        # none, which is every bundle outside the rule's scope.
+        if txInScope and codeHash in postHocBinding:
+          # SUPPLIED BY THE SIDECAR, and the bundle says so.
+          let filled = postHocBinding[codeHash]
+          attestation["binding"] = %filled.binding
+          attestation["pin"] = %*{"name": filled.pin.name,
+                                  "version": filled.pin.version,
+                                  "integrity": filled.pin.integrity}
+          attestation["measuredPostHoc"] = %true
+        elif txInScope and codeHash in inheritedBinding:
+          # INHERITED FROM THE CAPTURE'S OWN DECISION for the class (pass 2), and
+          # stated as the deciding bundle states it.
+          let inh = inheritedBinding[codeHash]
+          attestation["binding"] = %inh.binding
+          attestation["pin"] = %*{"name": inh.pin.name, "version": inh.pin.version,
+                                  "integrity": inh.pin.integrity}
+        elif txInScope:
+          attestation["binding"] = orNull(b{"binding"})
+          attestation["pin"] = orNull(b{"pin"})
+        # ADMITTED: offered for the choice (`chooseSourceBundle`), not written.
+        work.add BundleWorkItem(kind: bwAdmitted, codeHash: codeHash,
+          provider: b{"origin"}.getStr, language: b{"language"}.getStr,
+          files: files, attestation: attestation)
+    var kept: seq[BundleWorkItem]
+    for o in work:
+      var k = BundleWorkItem(kind: o.kind, codeHash: o.codeHash, why: o.why)
+      if o.kind != bwAdmitted:
+        withheldOf.mgetOrPut(o.codeHash, @[]).add (txHash: txHash, why: o.why)
+      else:
+        let bundle = sourceBundleObject(chain, o.codeHash, o.provider, o.language,
+                                        o.files, o.attestation)
+        let id = contentHashSha1(bundle.pretty & "\n")
+        k.bundleId = id
+        # ONE OBJECT AND ONE COPY OF THE FILES PER DISTINCT BUNDLE, however many
+        # transactions offer it: a framework class can be offered by thousands.
+        if id notin bundleOf: bundleOf[id] = bundle
+        offersOf.mgetOrPut(o.codeHash, @[]).add BundleOffer(txHash: txHash,
+                                                            bundleId: id, bundle: bundleOf[id])
+      kept.add k
+    offersOfTx[txHash] = kept
+  var chosenBundle = initTable[string, tuple[bundleId, language: string,
+                                             files: seq[tuple[path, content: string]]]]()
+  var bundleConflicts: seq[BundleConflict]
+  var offeredClasses: seq[string]
+  for cls in offersOf.keys: offeredClasses.add cls
+  offeredClasses.sort()
+  # WHICH TRANSACTIONS PUBLISH, FOR A CLASS, A BUNDLE THAT DOES NOT CARRY ALL OF THEIR
+  # OWN FILES WITH THEIR OWN TEXT, by "txHash class": their positions were written
+  # against files the published bundle may lack, so the render loop judges them.
+  var substituted = initTable[string, bool]()
+  var chosenObject = initTable[string, JsonNode]()
+  for cls in offeredClasses:
+    # PARTIAL VIEWS OF THE CLASS ARE JOINED FIRST (`joinSourceBundles`), then one
+    # bundle is chosen out of what is left, by the rule that does not look at order.
+    let offers = joinSourceBundles(offersOf[cls])
+    let choice = chooseSourceBundle(cls, offers, cfg.servedBundleId(chain, cls))
+    bundleConflicts.add choice.conflicts
+    if cls in withheldOf:
+      bundleConflicts.add withheldConflict(choice, cls, offers, withheldOf[cls])
+    let o = offers[choice.chosen]
+    let chosenSrcs = o.bundle["sources"]
+    var files: seq[tuple[path, content: string]]
+    for path in chosenSrcs.keys: files.add (path: path, content: chosenSrcs[path]{"content"}.getStr)
+    chosenBundle[cls] = (bundleId: o.bundleId, language: o.bundle{"language"}.getStr,
+                         files: files)
+    chosenObject[cls] = o.bundle
+    for raw in offersOf[cls]:
+      if raw.bundleId == o.bundleId: continue
+      let rawSrcs = raw.bundle["sources"]
+      for path in rawSrcs.keys:
+        if chosenSrcs{path} != rawSrcs[path]:
+          substituted[raw.txHash & " " & cls] = true
+          break
+  if bundleConflicts.len > 0 and cfg.bundleConflicts == bcpRefuse:
+    # THE MESSAGE IS BOUNDED (`conflictRefusal`), AND THE WHOLE LIST TRAVELS WITH THE
+    # EXCEPTION, which the ingest CLI and the site build print in full.
+    let msg = conflictRefusal(chain, bundleConflicts)
+    raise newBundleConflictError(bundleConflicts, msg)
+  # THE BLOCKS ARE WRITTEN ONLY NOW, after both passes above, so a capture they
+  # refuse (its records disagree, or its transactions decide a class differently)
+  # publishes nothing at all.
+  for b in blockRows:
+    let bd = BlockDetail(chain: chain, hash: b.hash, height: b.height,
+                         parentHash: b.parent, transactions: b.txs,
+                         systemTransactions: b.sys)
+    cfg.writeJson(blockPath(chain, b.hash, identifierEncoding), bd.toJson)
+
+  # ── A SHOWN CLASS ITS CAPTURE OFFERS NO BUNDLE FOR GETS THIS GENERATION'S OWN
+  # POINTER, BEFORE ANY TRACE IS ADDRESSED (Static-Site-Architecture.md §2.1a) ──
+  #
+  # Every class the generation judges gets a pointer it wrote itself. A class the
+  # capture shows from its records but offers no source bundle for would otherwise
+  # be served whatever pointer an earlier generation left, so it is decided here,
+  # once, from the served pointer and the three conditions `ownPointerFromServed`
+  # states: an admitted pointer naming the same served bundle, or a withdrawal. It
+  # is decided before the render loop, because every trace that ran the class is
+  # addressed under the pointer this writes.
+  var offeredBundle = initTable[string, bool]()
+  for _, rec in txRecords:
+    if rec.inScope and rec.classDoubt.len == 0:
+      for cls in rec.bundleBindings.keys: offeredBundle[cls] = true
+  var unbundledShown: seq[string]
+  var unbundledWithdrawn: seq[tuple[codeHash, why: string]]
+  for cls in ownDecision.keys:
+    if cls notin offeredBundle: unbundledShown.add cls
+  unbundledShown.sort()
+  for cls in unbundledShown:
+    let r = cfg.ownPointerFromServed(chain, cls, ownDecision[cls])
+    if r.reuse:
+      cfg.writeJson(sourcePointerPath(chain, cls),
+        %*{"chain": chain, "codeHash": cls, "sourceBundleId": r.sourceBundleId,
+           "bundle": r.bundle})
+      admittedThisRun[cls] = true
+    else:
+      unbundledWithdrawn.add (cls, r.why)
+      withdrawClass(cls)
+
+  # THE CHOSEN BUNDLES ARE WRITTEN NOW, once each, before any trace is addressed
+  # (the choice above, made before the blocks were written).
+  for cls in offeredClasses:
+    let c = chosenBundle[cls]
+    let written = cfg.writeSourceBundleObject(chain, cls, chosenObject[cls])
+    if written != c.bundleId:
+      raise newException(ValueError, "the chosen source bundle of " & cls & " (" &
+        c.bundleId & ") was published as " & written & "; refusing to address traces " &
+        "under a bundle id the tree does not carry")
+    admittedThisRun[cls] = true
+
   for t in snap["transactions"]:
     let txHash = t["txHash"].getStr
     let height = t["blockNumber"].getInt
@@ -2043,6 +3512,10 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # and those two are different sentences that the page keeps apart.
     let replayed = outcome == "replayed" or outcome == "divergent"
     let reproduced = outcome == "replayed"
+    # The replay is done and its container has not arrived (Data-Contract.md §5.2). The row
+    # publishes as absent, with the replay's figures: the transaction object is immutable, so it
+    # must already read as it will when the trace is there.
+    let traceOnItsWay = outcome == "trace-pending"
     let blockHash = byHeight.getOrDefault(height, "")
     inc txCount
 
@@ -2115,7 +3588,18 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # or no figure is REFUSED rather than completed here: a cost dimension
     # nothing can name is a number on a page with nothing to read it as.
     var costs: seq[Cost]
-    let costNode = t["cost"]
+    # A SAFE READ WITH THE REFUSAL IN FRONT (CPC-7). This was `t["cost"]`, so an
+    # absent vector was refused by the GENERATED row-member pass
+    # (S5-ROW-MEMBERS-REQUIRED) and never by the rule that is about it. §5.2a
+    # asks for the member and ITS rule to be named, so the census now records
+    # `cost` as required-and-safely-read, enforced by S5-COST-VECTOR, and the
+    # refusal is here.
+    let costNode = t{"cost"}
+    if costNode == nil:
+      raise newException(ValueError,
+        RuleCostVector &
+        "transaction " & shortHash(txHash) & " in block " & $height & " of " & snapPath &
+        " states no `cost`. " & ruleStatement("S5-COST-VECTOR") & factClause)
     if costNode.kind != JArray:
       raise newException(ValueError,
         RuleCostVector &
@@ -2171,21 +3655,64 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # before — the seq was declared and left empty.
     # THE CAPTURE'S OWN RECORD FIRST, the sidecar only where there is none. `artifactsOf` is
     # the one place that choice is made, so the code edges and the published summary below
-    # cannot come to disagree about which array they were built from.
-    # ONE SUBSCRIPT, for the reason `capturedLabel` gives below: `t{"artifacts"} != nil`
-    # and `t["artifacts"]` in one expression is a safe bracket that reads as a required
-    # member, and the member is genuinely optional — a capture taken before the runtime
-    # could resolve artifacts carries no such key at all, and telling that from "looked,
-    # found nothing" is the whole point of the three-state rule below.
+    # cannot come to disagree about which array they were built from. The class records
+    # themselves were gathered and decided for every transaction before this loop (passes
+    # 1 and 2 above).
     let artifactsNode = t{"artifacts"}
     let capturedArtifacts =
       if artifactsNode != nil and artifactsNode.kind == JArray: artifactsNode
       else: nil
-    let postHocArtifacts =
+    let rec = txRecords[txHash]
+    let txInScope = rec.inScope
+    let sidecarUsable = rec.sidecarUsable
+    let postHocAnswer =
       if capturedArtifacts == nil and txHash in postHoc: postHoc[txHash]
       else: nil
+    var postHocArtifacts: JsonNode = nil
+    if sidecarUsable: postHocArtifacts = postHocAnswer
     let artifactsOf =
       if capturedArtifacts != nil: capturedArtifacts else: postHocArtifacts
+    var srcRel = t{"sourceBundles"}.getStr
+    if srcRel.len == 0: srcRel = DefaultSourcesDir / (txHash & ".json")
+    let srcPath = cfg.snapshotDir / srcRel
+    let artifactBindings = rec.artifactBindings
+    let bundleBindings = rec.bundleBindings
+    let postHocBinding = rec.postHocBinding
+    let inheritedBinding = rec.inheritedBinding
+    # THE DECISION ITSELF, as one closure over the records above. Outside the
+    # rule's scope every class is shown, as it was before the rule existed.
+    #
+    # PER TRANSACTION AND PER CLASS. A transaction whose executed classes are not
+    # pinned (`rec.classDoubt`, Source-Resolution §4.4) shows NO class at source level,
+    # whatever each class's own decision is: no bundle, no position, no frame name,
+    # path or line, and no admitted pair in its display decision. The class keeps its
+    # own decision, and its `/src` pointer, for every other transaction.
+    let txWithheld = rec.classDoubt
+    let shownClass = proc (cls: string): bool = classShownIn(rec, cls)
+    # THE CLASS EACH EXECUTED ADDRESS RAN, for the call frames, which name an
+    # address and not a class.
+    var classOfAddress = initTable[string, string]()
+    var severalClasses = initTable[string, bool]()
+    if artifactsOf != nil:
+      for a in artifactsOf:
+        let addr0 = a{"address"}.getStr.toLowerAscii
+        let cls = a{"contractClassId"}.getStr
+        if addr0.len > 0 and cls.len > 0:
+          if classOfAddress.getOrDefault(addr0, cls) != cls: severalClasses[addr0] = true
+          classOfAddress[addr0] = cls
+    # AN ADDRESS CAN HOLD SEVERAL CLASSES: a Move account holds many modules, each its
+    # own code. A frame's address then does not say which class ran, so it places no
+    # step, and the step is judged as one no frame places. In the source-display rule's
+    # scope a contract address has one class, and this changes nothing there.
+    var stepClassOfAddress = classOfAddress
+    if not txInScope:
+      for a in severalClasses.keys: stepClassOfAddress.del a
+    # WHETHER ANY CLASS THE TRANSACTION EXECUTED IS SHOWN AT THE BYTECODE LEVEL, which
+    # keeps the manifest from claiming `sourceLevel` and keeps an unattributed step
+    # from keeping a position.
+    var anyClassWithheld = false
+    for _, cls in classOfAddress:
+      if not shownClass(cls): anyClassWithheld = true
 
     var codeEdges: seq[CodeEdge]
     if artifactsOf != nil:
@@ -2194,6 +3721,24 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         let cls = a{"contractClassId"}.getStr
         if addr0.len == 0 and cls.len == 0: continue
         codeEdges.add CodeEdge(address: addr0, codeHash: cls, boundAt: blockHash)
+    # ── EVERY CLASS THIS TRANSACTION WITHHOLDS IS WITHDRAWN HERE, TRACE OR NOT ──
+    #
+    # The class decision above is made for every transaction the rule judges,
+    # including one with no trace (not replayed, replay failed, or no container), and
+    # a class may appear only in such transactions. Its contract page and class view
+    # read the class's `/src` pointer all the same, so a class this transaction
+    # shows at the bytecode level is withdrawn here, before any trace's display
+    # decision below reads the pointers: the classes its artifact entries name and
+    # the classes of the source bundles its capture offers. A class this run has
+    # admitted keeps its admitting pointer (`withdrawClass`). A class whose bundle is
+    # withheld for its files is known only where the bundle is read, and is
+    # withdrawn there.
+    # A doubted transaction decides nothing about its classes, so it withdraws none.
+    if txInScope and txWithheld.len == 0:
+      for e in codeEdges:
+        if not shownClass(e.codeHash): withdrawClass(e.codeHash)
+      for cls in bundleBindings.keys:
+        if not shownClass(cls): withdrawClass(cls)
     # A PER-CONTRACT SUMMARY OF THE RESOLUTION, for republication under
     # `native.replay`. Five fields out of the capture's much larger entries: the
     # rejected candidates and the file lists belong in the capture and in the
@@ -2221,15 +3766,32 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     var artifactSummary = newJNull()
     if artifactsOf != nil:
       let isPostHoc = postHocArtifacts != nil
+      let classSources =
+        if isPostHoc: postHocClassSource.getOrDefault(txHash) else: @[]
       artifactSummary = newJArray()
+      var entryIndex = -1
       for a in artifactsOf:
-        artifactSummary.add %*{
+        inc entryIndex
+        let entry = %*{
           "address": orNull(a{"address"}),
           "contractClassId": orNull(a{"contractClassId"}),
           "resolved": a{"resolved"}.getBool,
           "origin": orNull(a{"origin"}),
           "corroboration": orNull(a{"corroboration"}),
+          # NO DISPLAY DECISION HERE. Whether this class's source may be shown is
+          # interpretation, and lives in the class's `/src` pointer and the bundle it
+          # names (Static-Site-Architecture.md §2.1a): a transaction object is
+          # immutable, so it must read the same whatever is later decided about the
+          # class, and it stays byte-identical to what it was before the rule existed.
           "measuredPostHoc": %isPostHoc}
+        # A CLASS THE NODE NO LONGER SERVED, recomputed from a pinned artifact: the
+        # recomputation's own record (release, artifact, tarball hashes, the read-only
+        # install), verbatim. How the class was obtained is a fact of the resolution, not a
+        # display decision. The member is written only where there is one, so every other
+        # transaction object stays byte-identical to what it was.
+        let classSource = objectAt(classSources, entryIndex)
+        if classSource.kind == JObject: entry["classSource"] = classSource
+        artifactSummary.add entry
 
     # THE MEASUREMENT, AND IT DEFAULTS TO FALSE.
     #
@@ -2262,7 +3824,15 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     var executions: seq[Execution]
     var execSelectors: seq[string]
     var execReasons: seq[string]
-    let execNode = t["executions"]
+    # A SAFE READ WITH THE REFUSAL IN FRONT, for `cost`'s reason above: the
+    # absence is refused by S5-EXECUTIONS-NAMED, naming the member, rather than by
+    # the generated row-member pass.
+    let execNode = t{"executions"}
+    if execNode == nil:
+      raise newException(ValueError,
+        RuleExecutionsNamed &
+        "transaction " & shortHash(txHash) & " in block " & $height & " of " & snapPath &
+        " states no `executions`. " & ruleStatement("S5-EXECUTIONS-NAMED") & factClause)
     if execNode.kind != JArray or execNode.len == 0:
       raise newException(ValueError,
         RuleExecutionsNamed &
@@ -2310,7 +3880,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       "revertCode": t["revertCode"],
       "bodyRetainedAtCapture": orNull(t{"bodyRetained"}),
       "effectVisibleAtCapture": orNull(t{"effectVisible"})}
-    if replayed:
+    if replayed or traceOnItsWay:
       # The replay's own measurements, republished verbatim under `native`. They
       # are chain-native truth about this execution and the contract keeps such
       # payloads whole rather than flattening them.
@@ -2380,7 +3950,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         # unverified word. That difference has to be legible in the published
         # tree and not only inside the container, because the tree is what a
         # page, a check or a reader can look at.
-        "sourceLevel": %measuredSourceLevel,
+        "sourceLevel": %t{"recording"}{"sourceLevel"}.getBool,
         "contractRungs": orNull(t["recording"]{"contractRungs"}),
         "artifacts": artifactSummary,
         # WHEN THE RESOLUTION WAS MEASURED, AND BY WHAT. Present only where the answer came
@@ -2426,7 +3996,13 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # from the same binding, so the declaration and the published rows cannot
     # come to disagree.
     orderKinds.incl facts.order.kind
-    cfg.writeJson(txFactsPath(chain, txHash, identifierEncoding), facts.toJson)
+    # FACTS THAT ARE SERVED ARE NEVER WRITTEN AGAIN: the publisher keeps the stored object, so
+    # a tree with other bytes would describe a transaction nobody can read. What a later replay
+    # established goes into the trace record instead, further down.
+    let factsNode = facts.toJson
+    let servedFacts = cfg.baseJson(txFactsPath(chain, txHash, identifierEncoding))
+    if servedFacts == nil:
+      cfg.writeJson(txFactsPath(chain, txHash, identifierEncoding), factsNode)
 
     # -- mutable per-generation state ---------------------------------------
     # ONE SHARD PER EPOCH for a chain ordered by block height, so a generation
@@ -2435,18 +4011,34 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # ordered otherwise keeps the per-transaction object.
     let stateNode = %*{"canonical": true,
          "finality": (if height <= finalizedAt: "finalized" else: "pending")}
+    # WHETHER THIS TRANSACTION BINDS ANY CLASS AT SOURCE LEVEL, in this generation
+    # (Source-Resolution §4.4). It is display state, so it lives here and not in the
+    # immutable facts above: a later generation that withholds what an earlier one
+    # showed supersedes this object, where a transaction object, once served, is never
+    # rewritten. Written for every transaction the rule judges: the reason, or null.
+    # A reader in a judged chain takes an absent member as withheld.
+    if txInScope:
+      stateNode["sourceWithheld"] =
+        if txWithheld.len > 0: %txWithheld else: newJNull()
     if facts.order.kind == tokBlockIndex:
+      # WHERE THIS GENERATION HOLDS IT. The facts are never rewritten once served, so a
+      # transaction that a reorganisation moved to another block would go on naming the
+      # first one. The state is where that can change, and a reader takes it from here.
+      stateNode["inclusion"] = %*{"block": facts.order.obBlock,
+        "height": facts.order.obHeight, "index": facts.order.obIndex}
       let e = epochOf(height)
       if e notin txStateByEpoch: txStateByEpoch[e] = newJObject()
       txStateByEpoch[e][txStateKey(identifierEncoding, txHash)] = stateNode
+      stateOfTx[txHash] = stateNode
     else:
-      var legacy = %*{"chain": chain, "tx": txHash}
+      let legacy = %*{"chain": chain, "tx": txHash}
       for k, v in stateNode: legacy[k] = v
-      cfg.writeJson(txStatePath(chain, gen, txHash, identifierEncoding), legacy)
-      txStateLegacy.add txStatePath(chain, gen, txHash, identifierEncoding)
+      txStateLegacy[txStatePath(chain, gen, txHash, identifierEncoding)] = legacy
+      stateOfTx[txHash] = legacy
 
     # -- the §7.0 overlay ----------------------------------------------------
     var et: ExecTrace
+    var traceAt: TraceAt     # where this run put the transaction's trace; `dir` "" when it has none
     # THE ROW'S OWN CLOSED-SET MEMBER, HOISTED TO THE SCOPE THAT PUBLISHES THE
     # OVERLAY. `rr` is bound inside the not-replayed branch, beside the rules
     # that validate it, and that is where it belongs; the overlay rows are built
@@ -2494,16 +4086,16 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         # derived id is unchanged, so publishing it re-addresses nothing.
         hasRecorder: true, recorder: txRRef)
       inc withTrace
-      if measuredSourceLevel: inc withSourceLevel
       if not reproduced: inc divergentCount
       inc totalContainerBytes, t["containerBytes"].getInt
 
       # ---- the artifact: manifest + the real container --------------------
-      let tid = deriveTraceArtifactId(execInputId, txRRef.id, txRRef.build,
-                                      pRef.hash, traceSchema)
-      let shards = traceShards(tid)
-      let dir = "t" / shards.a / shards.b / tid
-      let ctBytes = readFile(cfg.snapshotDir / t["container"].getStr)
+      # Its address is derived below, after the source bundles: the display
+      # decision is one of its inputs (Trace-Artifacts.md §2.1a).
+      var ctPresent = false
+      let ctBytes = readStated(snapPath, txHash, cfg.snapshotDir / t["container"].getStr,
+                               "containerSha256", t{"containerSha256"}, true, ctPresent,
+                               mayBeAbsent = false)
       if ctBytes.len == 0:
         raise newException(ValueError,
           RuleContainerNonEmpty &
@@ -2570,7 +4162,6 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         raise newException(ValueError,
           "cannot publish the container for " & shortHash(txHash) & ": " & encoded.why)
       let storedCt = encoded.data
-      cfg.writeBytes(dir / "trace.ct", storedCt)
 
       # ---- the source bundles, when the recording measured itself as source
       # level ---------------------------------------------------------------
@@ -2579,7 +4170,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       #
       #   * `recording.sourceLevel` FALSE — every step in this container is a
       #     bare program counter, or at least one contract's was. `sourceBundles`
-      #     stays empty, nothing is written under `/src`, and the debugger's
+      #     stays empty, no bundle is written under `/src` (where the rule judges
+      #     the transaction, each class it withholds gets a withdrawal), and the debugger's
       #     source pane stays on `srcUnverified`, "Stepping continues at
       #     instruction level". That is still the answer for every contract with
       #     no published or provable artifact, which is most of them.
@@ -2599,6 +4191,26 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # So both halves of the disagreement raise, in the same style as the
       # zero-byte-container refusal above.
       var bundles = newJObject()
+      # HOW MANY BUNDLES THE CAPTURE OFFERED AND THIS READER WITHHELD, because a
+      # position stream points into the files of the bundles beside it: when every
+      # bundle offered was withheld, the positions are not published either, and the
+      # recording is shown at the bytecode level.
+      var withheldBundles = 0
+      # …and the classes whose bundle that was, for the withdrawal below.
+      var withheldBundleClasses: seq[string]
+      # THE TEXT OF EVERY FILE OF EVERY BUNDLE ACTUALLY PUBLISHED, by path. A step of
+      # the position stream keeps its position only when it names one of these files
+      # and lies inside it; every other step is published unpositioned, so no
+      # published coordinate names a file the tree does not carry or a line the file
+      # does not have (Source-Resolution.md §4: refused, never clamped).
+      var publishedFiles = initTable[string, string]()
+      # …AND THE SAME FILES BY THE CLASS THEY WERE PUBLISHED FOR, because a step keeps
+      # its position only in a file published for the class it ran in: two classes
+      # can carry a file under one path (a standard-library file, say), and a
+      # withheld class's step must not borrow a shown class's text.
+      var filesOfClass = initTable[string, Table[string, string]]()
+      # …AND WHICH OF THEM ARE A MODULE'S DISASSEMBLY, which no source map positions.
+      var listings = initTable[string, bool]()
       # THE LANGUAGES THIS ROW'S BUNDLES STATE, collected as they are published.
       # The manifest used to name one constant language for every source-level
       # recording of every chain; it now names exactly the distinct languages the
@@ -2620,7 +4232,10 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # and is still read from the capture and nowhere else. This decides whether there is
       # TEXT to put behind the positions, and the answer is yes exactly when some step has
       # a position to put in it.
-      let hasPostHocPositions = txHash in postHocPositions
+      # A doubted transaction takes no positions from the sidecar (Source-Resolution §4.4):
+      # they place steps in a class it may not have run.
+      let hasPostHocPositions = sidecarUsable and txWithheld.len == 0 and
+                                txHash in postHocPositions
       # …AND A THIRD WAY IN, which is the one a LIVE capture takes. The two arms
       # above are "the capture measured every step positioned" and "a post-hoc
       # tool computed positions for a container that recorded none". Neither
@@ -2644,9 +4259,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # reader spells none of them false, and nothing could see it because the two
       # resolve identically. `snapshot-contract-selftest.mjs` §8 now refuses any of
       # the five defaults appearing as a path literal in this file.
-      var srcRel = t{"sourceBundles"}.getStr
-      if srcRel.len == 0: srcRel = DefaultSourcesDir / (txHash & ".json")
-      let srcPath = cfg.snapshotDir / srcRel
+      # `srcRel` / `srcPath` were resolved above, beside the class decisions, which
+      # read the same file's binding records.
       # …AND A THIRD WAY IN, which is the one a LIVE capture takes. The two arms
       # above are "the capture measured every step positioned" and "a post-hoc
       # tool computed positions for a container that recorded none". Neither
@@ -2704,7 +4318,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         posSource = parseJson(readFile(capturedPosPath))
         posIsPostHoc = posSource{"measuredPostHoc"}.getBool
         posPath = capturedPosPath
-      elif txHash in postHocPositions:
+      elif hasPostHocPositions:
         posSource = postHocPositions[txHash]
         posPath = sidecarPath
 
@@ -2718,84 +4332,76 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # the mirror of the refusal ten lines down, and just as wrong.
       let capturedPositions = t{"recording"}{"stepsPositioned"}.getInt(0) > 0 and
                               posSource != nil
-      if measuredSourceLevel or hasPostHocPositions or
-         (capturedPositions and fileExists(srcPath)):
-        # THE REASON IS NAMED, because there are now two ways to get here and they are
-        # different facts. A capture that MEASURED source level and shipped no bundle is a
-        # broken capture; a post-hoc positioning with no text is a tool that computed
-        # coordinates into files it did not carry. Both are refusals and neither is the
-        # other's diagnosis.
-        let why =
-          if measuredSourceLevel:
-            "the capture measured " & txHash & " as source level"
-          elif capturedPositions:
-            "the capture positioned " &
-            $t{"recording"}{"stepsPositioned"}.getInt(0) & " step(s) of " & txHash
-          else:
-            "source positions were computed for " & txHash
-        if not fileExists(srcPath):
-          raise newException(ValueError,
-            RuleBundleRequired &
-            why & " and this snapshot carries no source bundle for it (looked for " &
-            srcPath & "); refusing to publish positions with no text to put behind " &
-            "them, which would put the debugger's source pane on a file it cannot fetch")
-        let srcDoc = parseJson(readFile(srcPath))
-        let bundleList = srcDoc{"bundles"}
-        if bundleList == nil or bundleList.kind != JArray or bundleList.len == 0:
-          raise newException(ValueError,
-            RuleBundleRequired &
-            why & " and its source bundle file " & srcPath & " carries no bundle; " &
-            "refusing to publish positions with no text to put behind them, which " &
-            "would put the debugger's source pane on a file it cannot fetch")
-        for b in bundleList:
-          let codeHash = b{"codeHash"}.getStr
-          if codeHash.len == 0:
-            raise newException(ValueError,
-              RuleBundleKeyed &
-              "a source bundle for " & txHash & " in " & srcPath & " names no " &
-              "codeHash; a bundle is keyed by contract class id and one " &
-              "without a key cannot be reached from a manifest")
-          # THE KEYS ARE THE DRIVER'S, BYTE FOR BYTE. They are the absolute
-          # upstream CI build paths the .ct container interned, and the whole
-          # value of the bundle is that they match what the container asks for.
-          # Prettifying them would be a cosmetic change that breaks the only
-          # thing the file is for.
-          var files: seq[tuple[path, content: string]]
-          let fs = b{"files"}
-          if fs != nil and fs.kind == JObject:
-            for p, c in fs: files.add (path: p, content: c.getStr)
-          if files.len == 0:
-            raise newException(ValueError,
-              RuleBundleNonEmpty &
-              "the source bundle for code hash " & codeHash & " of " & txHash &
-              " in " & srcPath & " carries no files; refusing to publish an " &
-              "empty bundle a manifest would then recommend")
-          # WHAT THE CHAIN PROVED AND WHAT IT DID NOT, published beside the
-          # text. `artifactHash` is the chain's commitment to the artifact and
-          # does NOT cover `debug_symbols` or `file_map`, so `corroboration`
-          # names how many independent distributors served the same symbols and
-          # map — `corroborated` for two, `single-distributor` for one. A reader
-          # who wants to know how much of the source below is attested by the
-          # chain and how much by a package registry has it here.
-          # ONE SUBSCRIPT, for `capturedLabel`'s reason: `b{"…"} != nil and b["…"].kind`
-          # is a safe bracket that reads as a required member to every reader that does
-          # not re-derive the guard three tokens to its left, and this member is
-          # genuinely optional.
-          let distributors = b{"agreeingDistributors"}
-          var agreeing = newJArray()
-          if distributors != nil and distributors.kind == JArray:
-            agreeing = distributors
-          let attestation = %*{
-            "artifactHash": orNull(b{"artifactHash"}),
-            "debugDigest": orNull(b{"debugDigest"}),
-            "shape": orNull(b{"shape"}),
-            "corroboration": orNull(b{"corroboration"}),
-            "agreeingDistributors": agreeing}
-          let bundleLang = b{"language"}.getStr
-          if bundleLang.len > 0 and bundleLang notin bundleLanguages:
-            bundleLanguages.add bundleLang
-          bundles[codeHash] = %cfg.writeSourceBundle(
-            chain, codeHash, b{"origin"}.getStr, bundleLang, files, attestation)
+      # THE TRANSACTION'S BUNDLES, AS THE PRE-PASS READ THEM (`offersOfTx`), the one
+      # reading each class's bundle was chosen from. Nothing is written here: every admitted class's bundle and pointer were written once,
+      # before the first trace was addressed, and this transaction publishes the
+      # class's CHOSEN bundle, whichever transaction offered it (Trace-Artifacts.md
+      # §2.1a, "One bundle per class"). Its positions point into the chosen files,
+      # which are the files the tree carries.
+      # WHETHER THIS TRANSACTION PUBLISHES, FOR SOME CLASS, A BUNDLE OTHER THAN ITS
+      # OWN (a conflict the run reported): its positions were written against its own
+      # files, so they are then judged against the published ones, in or out of scope.
+      var bundleSubstituted = false
+      for o in offersOfTx.getOrDefault(txHash):
+        case o.kind
+        of bwWithheld, bwWithheldDigest:
+          inc withheldBundles
+          withheldBundleClasses.add o.codeHash
+          if o.kind == bwWithheldDigest:
+            withheldForDigest.add (txHash: txHash, codeHash: o.codeHash, why: o.why)
+        of bwAdmitted:
+          let c = chosenBundle[o.codeHash]
+          if substituted.hasKey(txHash & " " & o.codeHash): bundleSubstituted = true
+          for f in c.files:
+            publishedFiles[f.path] = f.content
+            filesOfClass.mgetOrPut(o.codeHash, initTable[string, string]())[f.path] = f.content
+            listings[f.path] = not txInScope and
+              isModuleListing(chosenObject[o.codeHash]{"debug"}{"shape"}.getStr, c.language, f.path, f.content)
+          if c.language.len > 0 and c.language notin bundleLanguages:
+            bundleLanguages.add c.language
+          bundles[o.codeHash] = %c.bundleId
+
+      # ---- THE DISPLAY DECISION, AND FROM IT THE ARTIFACT'S ADDRESS ----------
+      #
+      # The position stream, the call trace and the manifest written below depend
+      # on which classes' source may be shown, and every object under `/t/` is
+      # immutable, so the decision is an input of `traceArtifactId`
+      # (Trace-Artifacts.md §2.1a): a changed decision is a new address, and the
+      # objects at the old one are never rewritten.
+      #
+      # IT IS READ FROM THE PUBLISHED POINTERS, as the client reads it. The client
+      # derives the address from the `/src` pointers of the code hashes the
+      # transaction object lists, so the producer asks the same question of the
+      # same objects (`publishedDecisionId`), now that this transaction's bundles
+      # and pointers are written. The publisher uploads every `/t/` object before
+      # any `/src` pointer (`publisher.rankOf`), so a pointer never names a
+      # decision whose trace objects are not yet there.
+      #
+      # A CLASS THIS TRANSACTION WITHHOLDS IS WITHDRAWN FIRST, so the decision read
+      # below, and every reader's, does not take an older run's pointer for it. A
+      # class that is not shown (`shownClass`) was already withdrawn where the
+      # transaction's classes were listed, trace or not; what is left here is a class
+      # whose bundle was withheld above for its files, and for which this run
+      # published no admitting pointer.
+      # A class that is shown and whose bundle the capture does not carry got this
+      # generation's own pointer before the render loop (`ownPointerFromServed`).
+      if txInScope and txWithheld.len == 0:
+        for cls in withheldBundleClasses:
+          if not bundles.hasKey(cls): withdrawClass(cls)
+      # A DOUBTED TRANSACTION ADMITS NO PAIR, so its decision is the empty set's
+      # (Trace-Artifacts §2.1a): the client, reading the same txstate, derives the same
+      # address and never one computed from a class pointer.
+      let decisionEdges =
+        if txWithheld.len > 0: newSeq[CodeEdge]() else: codeEdges
+      let displayDecisionId = cfg.publishedDecisionId(chain, decisionEdges,
+                                                      captureInScope)
+      decisionOfTrace.add (tx: txHash, edges: decisionEdges, id: displayDecisionId)
+      let tid = deriveTraceArtifactId(execInputId, txRRef.id, txRRef.build,
+                                      pRef.hash, traceSchema, displayDecisionId)
+      let shards = traceShards(tid)
+      let dir = "t" / shards.a / shards.b / tid
+      traceAt = TraceAt(dir: dir, recorder: txRRef.id, build: txRRef.build)
+      cfg.writeBytes(dir / "trace.ct", storedCt)
 
 
       # ---- the recording's own program counters -----------------------------
@@ -2874,6 +4480,24 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # proved against the chain's commitment to the class — `resolve-frozen-artifacts.mjs`
       # does the join with the recorder's own `ContractSourceMap`. `sourceLevel` is
       # untouched by it and stays what the capture measured.
+      # THE STREAM IS CHECKED EITHER WAY, so a malformed one is refused by name, and
+      # PUBLISHED only when it has text to point into. In the source-display rule's
+      # scope that means a published bundle: a capture whose bundles were all
+      # withheld, or that carried none, is shown at the bytecode level and publishes
+      # no position at all.
+      let positionsJudged = txInScope or recordsApply or bundleSubstituted
+      # A CLASS IS SHOWN ONLY WHEN ITS BUNDLE WENT OUT ABOVE, because the bundle and
+      # its pointer ARE the published decision: one the decision admits whose bundle
+      # was not published is as withheld, to a reader, as one it refused.
+      var anyClassUnpublished = anyClassWithheld
+      if txInScope:
+        for _, cls in classOfAddress:
+          if not bundles.hasKey(cls): anyClassUnpublished = true
+      let positionsWithheld =
+        (withheldBundles > 0 and bundles.len == 0) or (positionsJudged and bundles.len == 0)
+      # HOW MANY STEPS THE FILTER BELOW TOOK A POSITION FROM, which decides whether the
+      # manifest may still claim that every step is at source level.
+      var positionsDropped = 0
       if posSource != nil:
         let pos = posSource
         # THE STREAM'S OWN SCHEMA TOKEN, REPUBLISHED RATHER THAN CHOSEN. This was
@@ -2911,7 +4535,68 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
               "' column of " & (if a == nil: "nothing" else: $a.len) &
               " against " & $declared & " steps; a partial column would mark " &
               "rows it was never measured for")
-        cfg.writeJson(dir / "positions.json", %*{
+        # IN THE RULE'S SCOPE, A STEP KEEPS ITS POSITION ONLY INSIDE A PUBLISHED FILE
+        # (`keepPublishedPositions`): its path must be a file of a bundle published
+        # above, and its line and column must lie inside that file. Every other step
+        # is published unpositioned, and the `paths` table is rebuilt from the paths a
+        # kept step names, so a withheld file's path is not published either. Outside
+        # the scope the stream is published as the capture wrote it.
+        # `{}`, not `[]`: §5 records the three columns as optional reads, and the loop
+        # above has already refused a stream where any of them is absent or short.
+        var pathIdCol = pos{"pathId"}
+        var lineCol = pos{"line"}
+        var columnCol = pos{"column"}
+        var pathsCol = orNull(pos{"paths"})
+        var positionedCount = orNull(pos{"positioned"})
+        if positionsJudged and not positionsWithheld:
+          # WITH REBUILD RECORDS, a step keeps its position only in a file whose unit's
+          # source map the record names and the tree carries (rule 2), or in a module's
+          # disassembly, which no source map positions.
+          var positionFiles = publishedFiles
+          if recordsApply:
+            positionFiles = initTable[string, string]()
+            for path, content in publishedFiles:
+              if listings.getOrDefault(path) or recordAdmitsPositions(rebuildChecks, path, content):
+                positionFiles[path] = content
+          # THE CLASS EACH STEP RAN IN, from the recording's own call frames: the
+          # deepest frame that names a contract address and spans the step
+          # (`source_display.stepClasses`). A step no frame places is judged against
+          # every published file only while no executed class is withheld, since
+          # then a path cannot belong to a class that may not be shown.
+          var spans: seq[FrameSpan]
+          var spanRel = t{"callTrace"}.getStr
+          if spanRel.len == 0: spanRel = DefaultCallTraceDir / (txHash & ".json")
+          let spanFile = cfg.snapshotDir / spanRel
+          if fileExists(spanFile):
+            let spanDoc = parseJson(readFile(spanFile))
+            let spanFrames = spanDoc{"frame"}
+            if spanFrames != nil and spanFrames.kind == JArray:
+              for fr in spanFrames:
+                if fr.kind != JObject: continue
+                let fEnd = fr{"endStep"}
+                spans.add FrameSpan(step: fr{"step"}.getInt(0),
+                  endStep: (if fEnd != nil and fEnd.kind == JInt: fEnd.getInt else: -1),
+                  depth: fr{"depth"}.getInt(0),
+                  address: fr{"contractAddress"}.getStr)
+          let stepClass = stepClasses(spans, declared, stepClassOfAddress)
+          var classFiles = initTable[string, Table[string, string]]()
+          for cls, files in filesOfClass:
+            var admitted = initTable[string, string]()
+            for path, content in files:
+              if path in positionFiles: admitted[path] = content
+            classFiles[cls] = admitted
+          let kept = keepClassPositions(pathIdCol, lineCol, columnCol, pos{"paths"},
+            classFiles, stepClass,
+            (if anyClassUnpublished or withheldBundles > 0: initTable[string, string]()
+             else: positionFiles))
+          pathIdCol = kept.pathId
+          lineCol = kept.line
+          columnCol = kept.column
+          pathsCol = kept.paths
+          positionsDropped = kept.dropped
+          if positionedCount.kind == JInt or kept.dropped > 0:
+            positionedCount = %kept.kept
+        if not positionsWithheld: cfg.writeJson(dir / "positions.json", %*{
           "schema": posSchema,
           "tx": txHash,
           "steps": carried,
@@ -2925,7 +4610,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
           # two were `provenance.l1ChainId` (a `KeyError`) and `execSelectors[-1]`
           # (an `IndexDefect`, which is not even catchable). The three required
           # columns below are checked for nil directly above, so they cannot be one.
-          "positioned": orNull(pos{"positioned"}),
+          "positioned": positionedCount,
           # THE ARTIFACT'S RUNG BESIDE THE RECORDING'S, because they differ here and the
           # difference is the whole finding: the artifact maps every pc it keys, and this
           # recording walks 22 the artifact does not key.
@@ -2933,18 +4618,16 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
           "measuredPostHoc": posIsPostHoc,
           "measuredAt": (if posIsPostHoc and postHocMeasuredAt.len > 0:
                            %postHocMeasuredAt else: newJNull()),
-          "paths": orNull(pos{"paths"}),
-          # `orNull` ON THE THREE REQUIRED COLUMNS TOO, and not because they can be
-          # nil here — the loop 30 lines above RAISES when any of the three is absent,
-          # not an array, or the wrong length, so a nil cannot reach this construction
-          # and `orNull` of a non-nil node is the node. It is the uniform form because
-          # the rule is a SHAPE rule: a bare `{}` in a `%*` value position is the
-          # nil-access family, `tools/chain/lib/reader-contract.mjs` bans it over
-          # `src/**/*.nim`, and a ban with three sites reading "this one is fine, we
-          # checked" is a ban with three places to be wrong about that later.
-          "pathId": orNull(pos{"pathId"}),
-          "line": orNull(pos{"line"}),
-          "column": orNull(pos{"column"})})
+          "paths": pathsCol,
+          # THE THREE REQUIRED COLUMNS, as read above with `[]` (the loop above RAISES
+          # when any of the three is absent, not an array, or the wrong length, so none
+          # is nil here) and, in the rule's scope, with every step outside a published
+          # file nulled.
+          # No bare `{}` reaches this `%*` value position, which is the nil-access
+          # shape `tools/chain/lib/reader-contract.mjs` bans over `src/**/*.nim`.
+          "pathId": pathIdCol,
+          "line": lineCol,
+          "column": columnCol})
 
       # ---- CALL FRAMES: what called what ------------------------------------
       #
@@ -3034,8 +4717,71 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
             RuleCallTraceFoldBound &
             "the call trace for " & txHash & " at " & ctFile & " folds " & $markedSteps &
             " step(s) out of a recording that has " & $recSteps)
+        # IN THE RULE'S SCOPE, A FRAME OF A CLASS THAT MAY NOT BE SHOWN keeps only
+        # what the recording measured (`source_display.stripDebugFromFrame`). Checked after the
+        # refusals above, which judge the capture as it was written. A frame naming
+        # an address no artifact entry resolves to a class is treated as such a
+        # class: an unknown class is not a shown one.
+        #
+        # WHAT A STRIPPED FRAME KEEPS is what the recording itself measured: its depth,
+        # its step range and its contract address. Its name becomes
+        # `BytecodeFrameName`, its path and line `null`, its arguments empty, and its
+        # fold marks are cleared, because which frames are folded is decided from their
+        # paths; `foldedFrames` / `foldedSteps` are then recomputed from the marks that
+        # remain, so the summary and the rows still agree (`S5-CALLTRACE-FOLD-TALLY`). A
+        # frame that names no path, no line and no arguments, under a name the recorder
+        # writes itself (`recorderFrameNames` in `tools/chain/source-display.json`: the
+        # top-level, enqueued-call and context frames), carries nothing from debug
+        # information and is left alone.
+        #
+        # `add` REPLACES an object member in `std/json`; it is used rather than `[]=`
+        # because a `[]` on the left reads, to the member census, as a required read.
+        if txInScope:
+          var strippedFrames = 0
+          for f in arr:
+            if f.kind != JObject: continue
+            # FROM DEBUG INFORMATION when the frame names a path, a line or
+            # arguments, or a NAME the recorder does not write itself: a function
+            # name with no path or line still came from the class's debug symbols
+            # (`source_display.frameFromDebug`).
+            if not frameFromDebug(f{"name"}, f{"path"}, f{"line"}, f{"args"}): continue
+            # SHOWN means PUBLISHED: the class's bundle, and so its pointer, went
+            # out above. A class the decision admits whose bundle was not published
+            # (no sources file, or every file withheld by its rebuild record) has no
+            # pointer, and a reader shows it at the bytecode level.
+            let frameClass =
+              classOfAddress.getOrDefault(f{"contractAddress"}.getStr.toLowerAscii)
+            if frameClass.len > 0 and shownClass(frameClass) and
+               bundles.hasKey(frameClass): continue
+            # The same reduction as `source_display.stripDebugFromFrame`, which the
+            # client applies to an older tree; spelled out here so the member census
+            # sees each member this reader touches.
+            f.add("name", %BytecodeFrameName)
+            f.add("path", newJNull())
+            f.add("line", newJNull())
+            if f{"args"} != nil: f.add("args", newJArray())
+            if f{"foldedBy"} != nil: f.add("foldedBy", newJNull())
+            if f{"foldWhy"} != nil: f.add("foldWhy", newJNull())
+            if f{"hiddenDescendants"} != nil: f.add("hiddenDescendants", %0)
+            if f{"hiddenSteps"} != nil: f.add("hiddenSteps", %0)
+            inc strippedFrames
+          if strippedFrames > 0: retallyFolds(cf)
         cfg.writeJson(dir / "calltrace.json", cf)
 
+      # THE MANIFEST'S CLAIM IS THE CAPTURE'S MEASUREMENT, LESS WHAT WAS WITHHELD. In
+      # the source-display rule's scope a recording is published at source level only
+      # when the capture measured it so, no bundle was withheld, at least one was
+      # published, and no step lost its position to the filter above: a manifest that
+      # said `sourceLevel: true` beside a withheld bundle would send the source pane
+      # to text the tree does not carry.
+      let publishedSourceLevel =
+        measuredSourceLevel and
+        (not txInScope or
+         (bundles.len > 0 and withheldBundles == 0 and positionsDropped == 0 and
+          not anyClassUnpublished)) and
+        (not recordsApply or
+         (bundles.len > 0 and withheldBundles == 0 and positionsDropped == 0))
+      if publishedSourceLevel: inc withSourceLevel
       let manifest = TraceManifest(
         schema: ContractVersion, traceArtifactId: tid,
         executionInputId: execInputId, chain: chain, tx: txHash,
@@ -3073,7 +4819,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
           # exactly when every contract the transaction executed reached rung 1,
           # and the source pane is held on the instruction-level floor in every
           # other case.
-          sourceLevel: measuredSourceLevel,
+          sourceLevel: publishedSourceLevel,
           # THE LANGUAGES THE BUNDLES THIS MANIFEST POINTS AT CARRY — exactly
           # that set, which is what `Data-Contract.md` §5.3 requires of the
           # field, and nothing else.
@@ -3318,8 +5064,15 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       else:
         TraceSelection(chain: chain, tx: txHash, executions: etRows,
                        hasSingle: false)
-    cfg.writeJson(traceSelectionPath(chain, tsv, txHash, identifierEncoding),
-                  overlay.toJson)
+    let recordNode = overlay.toJson
+    if servedFacts != nil: recordNode.addReplay(servedFacts, factsNode)
+    let record = (tx: txHash, node: recordNode,
+                  edges: (if txWithheld.len > 0: newSeq[CodeEdge]() else: codeEdges),
+                  factsBlock: servedBlock(servedFacts), nowIn: blockHash, trace: traceAt)
+    if txHash in traceRecordAt: traceRecords[traceRecordAt[txHash]] = record  # the last row wins
+    else:
+      traceRecordAt[txHash] = traceRecords.len
+      traceRecords.add record
 
     for r in roles: participate(r.address, height, txHash)
     # THE TARGET PARTICIPATES TOO. The transactions table links `To / target` to
@@ -3465,9 +5218,126 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     profile.vm = declaredVm
   elif isaTokens.len == 1:
     profile.vm = ChainVmIdentity(stated: true, instructionSet: isaTokens[0])
+
+  # EVERY TRACE IS AT THE ADDRESS ITS POINTERS GIVE, as a reader will derive it. A
+  # trace is addressed under the display decision its transaction's `/src` pointers
+  # stated when it was written. Two things can move that answer before the tree is
+  # read: a later transaction of the same capture publishing a different bundle for
+  # one of its classes, and the registry row this ingest now writes, whose recorder
+  # and instruction set decide whether the source-display rule judges the chain for
+  # every reader. So every decision is computed again here, from the final pointers
+  # and under the published row's scope, and a trace whose address would not be
+  # found is refused before the chain's pointer moves (Trace-Artifacts.md §2.1a).
+  let publishedJudged = sourceDisplayInScope(chain, rRef.id,
+    (if profile.vm.stated: @[profile.vm.instructionSet] else: @[]))
+  for d in decisionOfTrace:
+    let now = cfg.publishedDecisionId(chain, d.edges, publishedJudged)
+    if now != d.id:
+      raise newException(ValueError,
+        "the trace of transaction " & d.tx & " in " & snapPath & " was addressed " &
+        "under display decision " & d.id & ", and the published source pointers " &
+        "and registry row now give " & now & ": either a later transaction of this " &
+        "capture published a different source bundle for one of its classes, or " &
+        "the chain's published instruction set brings it under the source-display " &
+        "rule the capture did not declare. Its trace would not be found at the " &
+        "address a reader derives (Trace-Artifacts.md §2.1a).")
   row.mergeChainProfile(profile)
   reg["chains"][chain] = row
   cfg.writeJson(regRel, reg)
+
+  # ---- the trace records ---------------------------------------------------
+  # Written here, after the last source pointer and before the state entries, which name the
+  # version of a record that has one of its own (Static-Site-Architecture §2.3b).
+  #
+  # `sourceDecision` IS THE DECISION THE TRANSACTION'S PAGES WERE RENDERED UNDER, so a class
+  # that gets another bundle, or loses its own, changes the record of every transaction that
+  # ran it, and those pages are written again. No reader decides by it: they read the pointers.
+  let tsv = cfg.baseTraceSelection(chain)
+  let noClass = deriveDisplayDecisionId(newSeq[DisplayDecisionPair]())
+  let ownVersions = cfg.baseTraceVersions(baseShards)
+  var decisions = initTable[string, string]()
+  var tracesKept: seq[KeptTrace]
+  var ownInBase: Table[string, seq[string]]
+  var ownInBaseRead = false
+  proc sourceDecisionOf(edges: seq[CodeEdge]): string =
+    ## As a record states it: "" when no source is admitted.
+    var key = ""
+    for e in edges: key.add e.codeHash & "\n"
+    if key.len == 0: return ""
+    if key notin decisions:
+      decisions[key] = cfg.publishedDecisionId(chain, edges, publishedJudged)
+    if decisions[key] != noClass: result = decisions[key]
+  proc publishedRecord(tx: string, trace: TraceAt, decision: string): tuple[version: string, node: JsonNode] =
+    ## The base's record of the trace it holds at `trace`; `node` is nil when none fits. The
+    ## one its generation reads comes first, then every other: a transaction that left the
+    ## chain and came back is in no list, and a source decision can go back to an older one.
+    let key = txStateKey(identifierEncoding, tx)
+    let withheld = tx in stateOfTx and stateOfTx[tx]{"sourceWithheld"}.getStr.len > 0
+    proc at(version: string): JsonNode =
+      ## The record at `version` when it fits, and when a reader, who takes the contracts from
+      ## that record, comes to the same source decision and so to the same address.
+      let node = cfg.baseJson(traceSelectionPath(chain, version, tx, identifierEncoding))
+      if not fitsTrace(node, trace.recorder, trace.build, decision): return nil
+      var edges: seq[CodeEdge]
+      if not withheld:
+        let facts = cfg.baseJson(txFactsPath(chain, tx, identifierEncoding)).withReplay(node)
+        for e in facts{"codeEdges"}.getElems: edges.add CodeEdge(codeHash: e{"codeHash"}.getStr)
+      if sourceDecisionOf(edges) == decision: result = node
+    for version in deduplicate(@[ownVersions.getOrDefault(key, tsv), tsv]):
+      result = (version, at(version))
+      if result.node != nil: return
+    if not ownInBaseRead:
+      ownInBase = cfg.baseTraceRecords(chain)
+      ownInBaseRead = true
+    for version in ownInBase.getOrDefault(key):
+      result = (version, at(version))
+      if result.node != nil: return
+  for r in traceRecords:
+    let decision = sourceDecisionOf(r.edges)
+    if decision.len > 0: r.node["sourceDecision"] = %decision
+    # A TRANSACTION CAN BE RECORDED AGAIN WITH OTHER BYTES, in another block after a
+    # reorganisation above all. The address of a trace names the transaction, its recorder and
+    # the source decision, not the block, and a published object is never rewritten: the
+    # publisher would refuse this run and every later one. So for each such transaction, for
+    # whatever reason, the published trace stays, with the record that belongs to it
+    # (Static-Site-Architecture §2.3b), and the result names it. Where the base holds no
+    # record that fits, nothing is kept: the publisher refuses, as it does without a base.
+    var recordedIn = r.nowIn
+    if r.trace.dir.len > 0 and cfg.baseDir.len > 0 and dirExists(cfg.baseDir / r.trace.dir):
+      let published = publishedRecord(r.tx, r.trace, decision)
+      if published.node != nil:
+        let was = recordedBlock(published.node, r.factsBlock)
+        let changed = cfg.changesPublished(r.trace.dir)
+        if changed.len > 0:
+          if r.tx notin stateOfTx:
+            raise newException(ValueError, "transaction " & r.tx & " has a published trace and no state " &
+              "entry that could name its record")
+          removeDir(cfg.outDir / r.trace.dir)
+          if published.version != tsv: stateOfTx[r.tx]["traceVersion"] = %published.version
+          tracesKept.add KeptTrace(tx: r.tx, reason: (
+            if "trace.ct" notin changed: "the same recording, with other files beside it: " & changed.join(", ")
+            elif was.len == 0: "recorded again with other bytes, in a block the facts do not name"
+            elif was != r.nowIn: "recorded again in another block, with other bytes"
+            else: "recorded again in the same block, with other bytes"))
+          continue
+        recordedIn = was           # the same bytes: the published recording
+    r.node.addRecordedBlock(r.factsBlock, recordedIn)
+    let bytes = r.node.pretty & "\n"
+    let state = stateOfTx.getOrDefault(r.tx)
+    var version = ownVersions.getOrDefault(txStateKey(identifierEncoding, r.tx), tsv)
+    let rel = traceSelectionPath(chain, version, r.tx, identifierEncoding)
+    # A PUBLISHED RECORD IS NEVER REWRITTEN. The base holds every record it ever published,
+    # those of transactions a reorganisation has taken away in the meantime included. And a
+    # record that adds to the facts always has its own version, so a reader of the state
+    # entries alone knows which facts are not the whole of it (`ownTraceVersions`).
+    let changed = cfg.baseDir.len > 0 and fileExists(cfg.baseDir / rel) and not cfg.sameInBase(rel, bytes)
+    if changed or (version == tsv and addsReplay(r.node)): version = ownVersionOf(bytes)
+    if version != tsv:
+      if state == nil:
+        raise newException(ValueError, "transaction " & r.tx & " has a trace record and no state " &
+          "entry that could name its version")
+      state["traceVersion"] = %version
+    cfg.writeBytes(traceSelectionPath(chain, version, r.tx, identifierEncoding), bytes)
 
   # ---- address history -----------------------------------------------------
   addrOrder.sort()
@@ -3478,12 +5348,9 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     heights.sort(SortOrder.Descending)
     var segRels: seq[string]
     for h in heights:
-      let rel = addressSegmentPath(chain, address, $h & "-" & $h,
-                                   identifierEncoding)
-      cfg.writeJson(rel, %*{"chain": chain, "address": address,
-        "fromBlock": h, "toBlock": h,
-        "transactions": addrTxsByHeight[address][h]})
-      segRels.add rel
+      segRels.add cfg.writeAddressSegment(chain, address,
+        %*{"chain": chain, "address": address, "fromBlock": h, "toBlock": h,
+           "transactions": addrTxsByHeight[address][h]}, identifierEncoding)
     # THE CHAIN'S OWN HISTORY BELOW THE WINDOW, when the producer carried it
     # (`addressHistory`, §5.3). One segment, listed LAST because it is the
     # oldest, holding no `transactions` — none of these has a container here —
@@ -3491,12 +5358,9 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     # than render them as rows that open nothing. Absent: nothing changes.
     if address in historyByAddress:
       let seg = historyByAddress[address]
-      let rel = addressSegmentPath(chain, address,
-        $seg["fromBlock"].getInt & "-" & $seg["toBlock"].getInt, identifierEncoding)
       var obj = %*{"chain": chain, "address": address}
       for k, v in seg: obj[k] = v
-      cfg.writeJson(rel, obj)
-      segRels.add rel
+      segRels.add cfg.writeAddressSegment(chain, address, obj, identifierEncoding)
     let rel = addressIndexPath(chain, gen, address, identifierEncoding)
     var segArray = newJArray()
     for s in segRels: segArray.add %s
@@ -3528,7 +5392,10 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # transaction loop skipped is a root that points at nothing. The loop filled
   # `txStateByEpoch` only for rows inside the window, so every shard written here
   # holds exactly the rows it wrote.
-  var txstateRels = txStateLegacy
+  var txstateRels: seq[string]
+  for rel, node in txStateLegacy:
+    cfg.writeJson(rel, node)
+    txstateRels.add rel
   var stateEpochs: seq[int]
   for e in txStateByEpoch.keys: stateEpochs.add e
   stateEpochs.sort()
@@ -3692,7 +5559,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       "Blocks and transactions taken from the live network. This is a " &
       "preliminary export."
 
-  cfg.writeJson(summaryRel, %*{
+  var summaryNode = %*{
     "chain": chain, "generation": gen,
     "counters": {"blocks": blockRows.len, "transactions": txCount},
     "coverageMode": "selective",
@@ -3742,7 +5609,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       #
       # Reproduced 2026-09-12 against the snapshot the real follower wrote
       # against Aztec MAINNET (`blocktracer-follow-chain`, node 5.2.0, 403
-      # blocks, `/build/bt-ingest/accidental-400block`):
+      # blocks, `<build-dir>/bt-ingest/accidental-400block`):
       #
       #     blocktracer-chain-ingest --snapshot … --out …
       #     { "ok": false, "error": "key not found: l1ChainId",
@@ -3771,7 +5638,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # turns absence into an explicit JSON `null`, which is the honest answer:
       # the capture did not record it. The safe-subscript idiom itself is the
       # file's own — `prov{"label"}`, `prov{"runtimeCommit"}`, `snap{"format"}`.
-      "endpoint": provOrNull("endpoint"),
+      # NO "endpoint": the node URL is never published (Chain-Data-Ingestion §4.9); a capture
+      # may still carry one, and it stops here. The node is published as `replayNode` on rows.
       "capturedAt": provOrNull("capturedAt"),
       "nodeVersion": provOrNull("nodeVersion"),
       "l1ChainId": provOrNull("l1ChainId"),
@@ -3827,12 +5695,25 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # named siblings, deduplicated. OURS is the closed set above; this is
       # THEIRS, kept as evidence so a reader can tell which of eighty-four
       # classes produced a row without opening the snapshot.
-      "runtimeClassesSeen": %refusalNames}})
+      "runtimeClassesSeen": %refusalNames}}
+  # ── WHICH RULE WROTE THIS GENERATION'S SOURCE POINTERS (Static-Site-Architecture
+  # §2.1a) ──
+  #
+  # Every pointer this run wrote under `/src` was written under the class-decision
+  # rule, so a full generation says so. A delta carries the base's pointers forward
+  # unread, and those may predate the rule, so a delta says so only when its base
+  # generation does: the first generation of a chain written under the rule is a
+  # full one.
+  if cfg.baseDir.len == 0 or baseStatesSourceDecision(cfg, chain):
+    summaryNode["sourceDecision"] = %SourceDecisionRule
+  cfg.writeJson(summaryRel, summaryNode)
 
   let root = GenerationRoot(contractVersion: ContractVersion, chain: chain,
-    generation: gen, traceSelectionVersion: tsv, summaryPath: summaryRel,
+    generation: gen, traceSelectionVersion: tsv,
+    artifactSchemaVersion: ArtifactSchemaVersion, summaryPath: summaryRel,
     heightPaths: heightRels, blockIndexPaths: blocksRels,
-    addrPaths: addrRels, txstatePaths: txstateRels, idx: nil, render: nil)
+    addrPaths: addrRels, txstatePaths: txstateRels, idx: nil,
+    render: renderLayer)
   cfg.writeJson("d" / chain / "g" / gen / "root.json", root.toJson)
 
   # The one mutable object. `finalized` is the node's own finalized tip at
@@ -3868,8 +5749,13 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
 
   IngestResult(chain: chain, scope: scope, scopeFellBack: scopeFellBack,
                blocks: blockRows.len, transactions: txCount,
-               withTrace: withTrace, divergent: divergentCount,
+               withTrace: withTrace, tracesKept: tracesKept, divergent: divergentCount,
                pruned: prunedCount, containerBytes: totalContainerBytes,
                observedBlocks: observedBlocks,
                observedTransactions: observedTransactions,
-               windowFrom: window.lo, windowTo: window.hi)
+               windowFrom: window.lo, windowTo: window.hi,
+               rebuildRecords: rebuildChecks,
+               sidecarNotices: sidecarNotices,
+               unbundledWithdrawn: unbundledWithdrawn,
+               withheldForDigest: withheldForDigest,
+               bundleConflicts: bundleConflicts)

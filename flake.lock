@@ -37,17 +37,17 @@
     "aztec-avm-runtime": {
       "flake": false,
       "locked": {
-        "lastModified": 1795723481,
-        "narHash": "sha256-YhPMs3thIT8Iqq6MnwMg/533gyZegC2R0nMKZSNCetI=",
+        "lastModified": 1797796916,
+        "narHash": "sha256-gO5WwiWSSG4emejUnvW9B3HN6L7MNUS1NFFBIN/SC/A=",
         "owner": "metacraft-labs",
         "repo": "aztec-avm-runtime",
-        "rev": "abd5aadee533f80e4589f7887b1b10eeb9c6dda3",
+        "rev": "44341aef94c6822ddf298ab9ab5eb399b05c7210",
         "type": "github"
       },
       "original": {
         "owner": "metacraft-labs",
         "repo": "aztec-avm-runtime",
-        "rev": "abd5aadee533f80e4589f7887b1b10eeb9c6dda3",
+        "rev": "44341aef94c6822ddf298ab9ab5eb399b05c7210",
         "type": "github"
       }
     },
@@ -339,11 +339,11 @@
     },
     "metacraft-github-actions": {
       "locked": {
-        "lastModified": 1796847771,
-        "narHash": "sha256-zKmChJC95kK9MTgDBIlQCCw3ytZJz0OqiD7tRibJnhU=",
+        "lastModified": 1798362931,
+        "narHash": "sha256-Sr21JfODbS8XEFIborN0ll4kcdtNTEWPva58jT1mm3I=",
         "owner": "metacraft-labs",
         "repo": "metacraft-github-actions",
-        "rev": "29dc3a6529af61e8526954e49c758341f1d1cfc7",
+        "rev": "f0b715bb779a776024a2dc0401bb44d98ebd4036",
         "type": "github"
       },
       "original": {

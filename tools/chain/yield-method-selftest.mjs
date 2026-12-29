@@ -37,6 +37,13 @@
 //   §7  `ledger.replay.attempted` is per-pass. The corpus holds both passes over one
 //       window, so this is a measurement rather than a caution
 //   §8  the classification is NOT restated here — the outcome partition is imported
+//   §9  ONE CHAIN PER READING. Sui and Aptos are both Move and are reported apart: every
+//       committed reading is keyed by one chain, Aptos is reported as having no figure
+//       rather than inheriting Sui's, and a Move figure pooled from an accepted Sui reading
+//       and an accepted Aptos reading is refused by `Y-ONE-CHAIN` alone, under `move` and
+//       under an invented key no producer declares. The Aptos reading
+//       is a STAND-IN derived from Sui's over Aptos's pinned windows, because Aptos has no
+//       committed reading yet; it is justified where it is built
 //
 // OFFLINE AND TOOLCHAIN-FREE, which is what qualifies it for `chain-selftest`: it reads
 // files already in this repository and runs `node`. It reaches no network and spawns
@@ -50,7 +57,8 @@ import { fileURLToPath } from 'node:url';
 import {
   yieldMethod, yieldRuleIds, pinnedFor, checkReading, compareReadings, normaliseReading,
   readingFromSnapshot, denominatorsOf, populationOf, sameWindows,
-  YIELD_METHOD_FORMAT,
+  chainKeyFindings, familyYieldReport, NOT_A_CHAIN, FAMILY_MEMBERS, DECLARED_CHAIN_KEYS,
+  YIELD_METHOD_FORMAT, READING_FORMAT,
 } from './lib/yield.mjs';
 import { SNAPSHOT_OUTCOMES } from './lib/snapshot-format.mjs';
 
@@ -585,9 +593,168 @@ test('§8 the outcome partition is imported, so there is one of it');
      && populationOf(undefined) === 'unclassified');
 }
 
+// ═══ §9 one chain per reading: Sui and Aptos are reported separately ═══════════════════
+test('§9 a yield figure is one chain\'s: Sui and Aptos apart, and no Move figure');
+{
+  // THE TOKENS COME FROM THE PRODUCERS. Anti-vacuity first: an empty set would refuse
+  // nothing and every arm below that expects a refusal of `move` would be the only red.
+  ck(`the producers declare the non-chain tokens — ${NOT_A_CHAIN.join(', ')}`,
+     NOT_A_CHAIN.includes('move') && NOT_A_CHAIN.includes('sui-move')
+     && NOT_A_CHAIN.includes('aptos-move') && NOT_A_CHAIN.length >= 8);
+  ck(`…and the Move family is exactly Sui and Aptos, from their own facts — `
+     + `[${(FAMILY_MEMBERS.move ?? []).join(', ')}]`,
+     JSON.stringify(FAMILY_MEMBERS.move) === JSON.stringify(['aptos-mainnet', 'sui']));
+  // The declared chain keys come from the producers too. Anti-vacuity: every key the method
+  // pins and Aptos's slug are in it, and none of it is a family, VM or recorder token.
+  ck(`the producers declare the chain keys — ${DECLARED_CHAIN_KEYS.join(', ')}`,
+     [...Object.keys(METHOD.pinned), 'aptos-mainnet'].every((k) => DECLARED_CHAIN_KEYS.includes(k))
+     && DECLARED_CHAIN_KEYS.every((k) => !NOT_A_CHAIN.includes(k)));
+  const pinnedKeys = Object.keys(METHOD.pinned);
+  const badKeys = pinnedKeys.filter((k) => chainKeyFindings({ chain: k }).length > 0);
+  ck(`every pinned entry in the method is keyed by one chain — ${pinnedKeys.length} `
+     + `key(s)${badKeys.length ? `, not chains: ${badKeys}` : ''}`,
+     pinnedKeys.length >= 6 && badKeys.length === 0);
+
+  // EVERY COMMITTED READING, not only the two this section is about. `git ls-files` for the
+  // reason §4 gives: a walk would also read an uncommitted reading on a developer's disk.
+  const ls = spawnSync('git', ['-C', ROOT, 'ls-files', 'tools/chain/measurements/*.json'],
+                       { encoding: 'utf8' });
+  const readings = `${ls.stdout}`.split('\n').map((s) => s.trim()).filter(Boolean)
+    .map((p) => ({ path: p, doc: readJson(p) }))
+    .filter((r) => r.doc?.format === READING_FORMAT);
+  const keyedWrong = readings.filter((r) => fires(r.doc, 'Y-ONE-CHAIN'));
+  ck(`every committed yield reading is keyed by one chain — ${readings.length} reading(s): `
+     + `${readings.map((r) => r.doc.chain).join(', ')}`
+     + `${keyedWrong.length ? `; refused: ${keyedWrong.map((r) => r.path)}` : ''}`,
+     ls.status === 0 && readings.length >= 6 && keyedWrong.length === 0);
+
+  // THE PER-CHAIN REPORT FOR MOVE. Sui's figure comes from Sui's reading. Aptos has no
+  // reading yet, and the report says so: it does not take Sui's figure, and it does not
+  // take a family figure.
+  const report = familyYieldReport('move', readings);
+  for (const r of report) console.error(`        ${r.statement}`);
+  const sui = report.find((r) => r.chain === 'sui');
+  const aptos = report.find((r) => r.chain === 'aptos-mainnet');
+  ck(`Sui's figure is its own reading's — ${sui?.figure}% from ${sui?.path}`,
+     sui?.status === 'figure' && sui.path === 'tools/chain/measurements/sui-replay-yield.json'
+     && sui.figure === readJson(sui.path).yield.tracedOverAllTransactions);
+  ck(`Aptos is reported as having NO figure rather than given Sui's — ${aptos?.statement}`,
+     aptos?.status === 'no-figure' && aptos.figure === null && aptos.path === null);
+
+  // ── an Aptos figure, and the two kept apart ─────────────────────────────────────────
+  //
+  // A STAND-IN, and the one constructed reading in this section. Aptos has pinned windows
+  // (block heights, `pinned['aptos-mainnet']`) and no committed reading yet: replaying them
+  // is a later step of the Aptos milestone. So the Aptos reading is Sui's reading rekeyed
+  // to `aptos-mainnet` and moved onto Aptos's pinned windows, with two transactions of one
+  // window moved from replayed to refused so that its figure differs from Sui's; and Sui's
+  // pinned entry, carrying those windows, is planted in a copy of the method, because the
+  // real Aptos entry declares no replay provenance until a reading exists. Nothing here claims an Aptos yield. The arm checks that two
+  // well-formed chains' readings are each accepted, and the control after it pools the
+  // same two.
+  const SUI = readJson('tools/chain/measurements/sui-replay-yield.json');
+  const suiPinned = pinnedFor('sui', METHOD);
+  const APTOS_WINDOWS = clone(pinnedFor('aptos-mainnet', METHOD)?.windows ?? []);
+  const reyield = (doc) => {
+    for (const k of Object.keys(doc.totals)) {
+      doc.totals[k] = doc.windows.reduce((s, w) => s + (w[k] ?? 0), 0);
+    }
+    const p = (a, b) => (b === 0 ? 0 : Math.round((1000 * a) / b) / 10);
+    doc.yield = { tracedOverAllTransactions: p(doc.totals.traced, doc.totals.transactions),
+                  tracedOverObservable: p(doc.totals.traced, doc.totals.observable),
+                  replayedOverAllTransactions: p(doc.totals.replayed, doc.totals.transactions) };
+    return doc;
+  };
+  const APTOS = clone(SUI);
+  APTOS.chain = 'aptos-mainnet';
+  APTOS.chainTipAtRun = APTOS.finalizedAtRun = 8557043062;
+  APTOS.windows.forEach((w, i) => { [w.from, w.to] = APTOS_WINDOWS[i]; });
+  APTOS.windows[1].replayed -= 2; APTOS.windows[1].traced -= 2; APTOS.windows[1].refused += 2;
+  reyield(APTOS);
+  const withAptos = clone(METHOD);
+  withAptos.pinned['aptos-mainnet'] = { ...clone(suiPinned), windows: APTOS_WINDOWS,
+                                        historicRange: { from: 0, to: 8557043062 } };
+
+  ck(`a Sui reading is accepted — ${SUI.yield.tracedOverAllTransactions}% of `
+     + `${SUI.totals.transactions}`, raised(SUI, withAptos).length === 0);
+  ck(`an Aptos reading is accepted — ${APTOS.yield.tracedOverAllTransactions}% of `
+     + `${APTOS.totals.transactions}`, raised(APTOS, withAptos).length === 0);
+  const two = familyYieldReport('move', [...readings, { path: '(stand-in)', doc: APTOS }]);
+  ck(`…and they stay two figures, each under its own chain — `
+     + `${two.map((r) => `${r.chain} ${r.figure}%`).join(', ')}`,
+     two.length === 2 && two.every((r) => r.status === 'figure')
+     && two.find((r) => r.chain === 'sui').figure === SUI.yield.tracedOverAllTransactions
+     && two.find((r) => r.chain === 'aptos-mainnet').figure
+        === APTOS.yield.tracedOverAllTransactions
+     && SUI.yield.tracedOverAllTransactions !== APTOS.yield.tracedOverAllTransactions);
+
+  // ── CONTROL: the same two readings pooled into one Move figure ──────────────────────
+  //
+  // Built from exactly the inputs accepted above, and given every advantage: the method
+  // copy pins a `move` entry over the union of both window sets, so the pinned lookup,
+  // the window identity, the bounded range and every arithmetic rule are satisfied. The
+  // pooled reading is then refused by Y-ONE-CHAIN and by nothing else, so it is that rule
+  // that keeps the figures apart.
+  const MOVE = reyield({ ...clone(SUI), chain: 'move', chainTipAtRun: 8557043062,
+                         finalizedAtRun: 8557043062,
+                         windows: [...clone(SUI.windows), ...clone(APTOS.windows)] });
+  const withMove = clone(withAptos);
+  withMove.pinned.move = { ...clone(suiPinned),
+    windows: MOVE.windows.map((w) => [w.from, w.to]),
+    historicRange: { from: 0, to: 8557043062 },
+    provenanceCoverage: { windowsWithRecordedReplayLedger: 10, windowsWithout: [] } };
+  ck(`the control is the two accepted readings pooled — ${MOVE.totals.traced} of `
+     + `${MOVE.totals.transactions} = ${MOVE.yield.tracedOverAllTransactions}%, which is `
+     + `neither chain's figure`,
+     MOVE.totals.transactions === SUI.totals.transactions + APTOS.totals.transactions
+     && MOVE.totals.traced === SUI.totals.traced + APTOS.totals.traced
+     && MOVE.yield.tracedOverAllTransactions !== SUI.yield.tracedOverAllTransactions
+     && MOVE.yield.tracedOverAllTransactions !== APTOS.yield.tracedOverAllTransactions);
+  const moveRaised = raised(MOVE, withMove);
+  bite(`control: a combined Move figure is refused, by Y-ONE-CHAIN alone, even with a `
+       + `\`move\` entry pinned — raised [${moveRaised.join(', ')}]`,
+       moveRaised.length === 1 && moveRaised[0] === 'Y-ONE-CHAIN');
+  bite('control: …and without that planted entry it is still refused by Y-ONE-CHAIN, so '
+       + 'the refusal does not depend on `move` being unpinned', fires(MOVE, 'Y-ONE-CHAIN'));
+  bite('control: the same pooled figure keyed by a dialect, `sui-move`, is refused',
+       fires({ ...MOVE, chain: 'sui-move' }, 'Y-ONE-CHAIN', withMove));
+  bite('control: …keyed `sui-move+aptos`, a key joining two names, is refused',
+       fires({ ...MOVE, chain: 'sui-move+aptos' }, 'Y-ONE-CHAIN', withMove));
+  bite('control: …keyed `sui` but carrying `chains: [sui, aptos-mainnet]` is refused',
+       fires({ ...MOVE, chain: 'sui', chains: ['sui', 'aptos-mainnet'] }, 'Y-ONE-CHAIN',
+             withMove));
+  // THE INVENTED KEY. Shaped like one chain, naming no family or VM, and given its own
+  // planted pinned entry over the pooled windows: everything but the producers' declaration
+  // is satisfied, so this arm reddens only on that clause.
+  const withInvented = clone(withMove);
+  withInvented.pinned.suiaptos = clone(withMove.pinned.move);
+  const invRaised = raised({ ...MOVE, chain: 'suiaptos' }, withInvented);
+  bite(`control: …keyed by an invented slug, \`suiaptos\`, with its own planted pinned entry, `
+       + `it is refused by Y-ONE-CHAIN alone — raised [${invRaised.join(', ')}]`,
+       invRaised.length === 1 && invRaised[0] === 'Y-ONE-CHAIN');
+  const tagged = clone(SUI);
+  tagged.windows[0].chain = 'aptos-mainnet';
+  bite('control: a Sui reading with one window naming Aptos is refused — it pools two '
+       + 'chains\' windows', fires(tagged, 'Y-ONE-CHAIN'));
+
+  // ── a figure with no chain ──────────────────────────────────────────────────────────
+  const noChain = clone(SUI);
+  delete noChain.chain;
+  bite('control: a reading with no chain is refused by Y-ONE-CHAIN — its figure belongs '
+       + 'to nothing', fires(noChain, 'Y-ONE-CHAIN'));
+  bite('control: …and so is one whose chain is the empty string',
+       fires({ ...clone(SUI), chain: '' }, 'Y-ONE-CHAIN'));
+
+  // ── and the report cannot be fed a family figure through the back door ──────────────
+  const viaFamily = familyYieldReport('move', [...readings, { path: '(pooled)', doc: MOVE }]);
+  bite('control: a pooled `move` reading among the inputs gives Aptos no figure — the '
+       + 'report reads a chain\'s own key and nothing else',
+       viaFamily.find((r) => r.chain === 'aptos-mainnet')?.status === 'no-figure');
+}
+
 console.error('');
-if (asserted !== 83) {
-  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 83 — a case was added, removed or skipped.`);
+if (asserted !== 104) {
+  console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED 104 — a case was added, removed or skipped.`);
   failed++;
 } else {
   console.error(`assertion count: ${asserted} (as declared)`);

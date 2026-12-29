@@ -52,7 +52,7 @@
     #
     # ── THE ORGANISATION'S ONE CODETRACER PIN, NOT A REVISION OF OUR OWN ───
     #
-    # metacraft-pm milestones/Single-Tool-Pins.milestones.org, STP3: CodeTracer
+    # STP3: CodeTracer
     # has ONE pin, `pins/codetracer.json` in metacraft-github-actions, and every
     # consumer reads it. This input is that pin set: a flake with no inputs and
     # one output, `pins`. `nix/codetracer-pin.nix` fetches `pins.codetracer` by
@@ -145,6 +145,90 @@
     # that infra's resident follower actually runs (`services/blocktracer-ingest`
     # binds both). The fixtures want it frozen; the follower wants it current.
     #
+    # MOVED 2026-12-20 TO 44341aef (aztec-avm-runtime `agents`), FOR THE CLASS RECOMPUTATION — a
+    # class the node no longer serves is recomputed from a pinned artifact (Source-Resolution §4.4).
+    # The move is linear (fee706d7 is an ancestor, 24 commits). The replay, the L1-to-L2 seed and
+    # `replay/tools/body_store.mjs` are unchanged, so the capability entry carries over and
+    # runtime-pin.json's verifier sha256 stays f96ae4e1. What moves:
+    #   * the recomputation's release runtime, `nix/replay-recomputer-runtime.nix`, which this flake
+    #     builds from the pinned source as `packages.aztec-recomputer-runtime` (its embedded pin,
+    #     its read-only install, the `bin/recompute-node` launcher with an environment and option
+    #     allowlist, and `replay/tools/recompute_executed_classes.mjs`, the unit's fixed script);
+    #   * `replay/package*.json`: the recomputation's release stdlib, `@aztec/stdlib` and
+    #     `@aztec/foundation` 5.3.0-nightly.20260819, which bring a SECOND bb.js (`@aztec/bb.js`)
+    #     with its own skylake binaries. So `avmRuntimeNpmDepsHash` moves (to the value the
+    #     runtime records for the same lock), the required packages gain the two, the bb.js strip
+    #     becomes a list over both, a scan fails the build if any bb.js keeps a native object, and
+    #     runtime-pin.json's package-lock sha256 moves (b12f6b78 -> 1dac37ef).
+    # The lock's narHash was computed from the commit's tree the way the `github:` fetcher does,
+    # and it is the value `nix flake update` locked.
+    #
+    # MOVED 2026-12-20 TO fee706d7 (aztec-avm-runtime `agents`), FOR L7 — THE L1-TO-L2 SEED
+    # REPLAYS BRIDGE CLAIMS. The move is linear (53aa86d8 is an ancestor). What it carries:
+    #   * d33dae01: an L1-to-L2 read the node does not confirm is refused only on a round that
+    #     changed nothing else, and deferred otherwise. A bridge hashes its portal address (read
+    #     from its own storage) into the message, so the round that first fetches that slot had
+    #     hashed with zero; two testnet claims now reproduce 21/21 where they were refused.
+    #   * 2c8b9fbc: the seed's leaf index goes to the module as an integer (a JS number of 2^32 or
+    #     more went as a float, which the module's unpack rejected).
+    #   * 84ac6fb2 (in the same range): a --body-file is recorded by its sha256, never its path, so
+    #     `replay/tools/body_store.mjs` changed and `tools/chain/lib/runtime-pin.json`'s verifier
+    #     sha256 moves with it (407fe5e1 -> f96ae4e1).
+    #   * 27a06d85: a `--control skip-l1-to-l2-seed` flag for L7's N4 control, refused beside every
+    #     flag a follower passes; nothing here passes it.
+    #   * the range also brings the 22-round discovery-chain regression fixture, L7's offline
+    #     checks (`verify-l7`), R1/R2 at the reactor level and re-measured REACTOR-ABI figures,
+    #     none of which the follower runs.
+    # `replay/package*.json`, `ct-writer/` and `pins.json` are byte-identical to 53aa86d8, so
+    # `avmRuntimeNpmDepsHash` and the writer's derivation are unchanged. The lock's narHash was
+    # computed from the commit's tree the way the `github:` fetcher does, and the same
+    # computation reproduces 53aa86d8's recorded narHash exactly.
+    #
+    # MOVED 2026-12-19 TO f12b2495 (aztec-avm-runtime `agents`): THE MERGE OF THE CONTRACT
+    # DEBUG-INFORMATION BINDING (79bf02fc) ONTO 539d347c, WHICH MAKES THE REPLAY REFUSE A FOREIGN
+    # NATIVE `bb` AND NAME A BODY IT CANNOT DECODE.
+    #   * 539d347c: the runtime's dev shell exported the diffsim's v5 oracle `bb` as BB_BINARY_PATH,
+    #     and an npm-installed bb.js 6.x honours that variable, so a replay started from that shell
+    #     decoded no transaction body ("proof_compression: BN254 point not on curve") and reported
+    #     each as `replay-node-unreachable`. The built `chain-runtime` ships no native `bb` and was
+    #     never affected (measured 2026-12-19: 26/26 bodies decode with it). 539d347c refuses such
+    #     a `bb` by name (`replay-foreign-bb-binary`) and keeps the body store's refusal as
+    #     `body-store-refused`.
+    #   * 79bf02fc: each resolved contract class carries its `binding` and `pin {name, version,
+    #     integrity}` (replay/src/artifact_resolution.ts, replay/tools/artifact_sources.mjs).
+    # The move is linear (c53f4ee4 -> 539d347c -> f12b2495). `replay/package*.json`, `ct-writer/`
+    # and `pins.json` are byte-identical, so `avmRuntimeNpmDepsHash` and the writer's inputs are
+    # unchanged. `replay/tools/body_store.mjs` changed in 539d347c (the guard call in
+    # `initializeReplayCrypto`), so `tools/chain/lib/runtime-pin.json`'s verifier sha256 moves with
+    # it (`just runtime-pin-update`), and so does the `chain-runtime` store path.
+    #
+    # MOVED 2026-12-19 TO 0afa496b (aztec-avm-runtime `agents`), FOR L6 — EVERY PUBLIC
+    # TRANSACTION OF A BLOCK REPLAYS, not only the first of each block. The runtime
+    # builds the intra-block overlay from the block body, so a transaction at index k > 0 is
+    # replayed against block N-1 plus the effects of 0..k-1, and `replay_settled_transaction.mjs`
+    # accepts k > 0. Its new refusal classes `IntraBlockOverlayInconsistent` and
+    # `NoteHashReadUnanswerable` are mapped in `tools/chain/lib/refusal.mjs`. The range also
+    # carries the L7 L1-to-L2 seed commits (62ec809, a95d0b7, 0afa496). The move is linear
+    # (7022c3d4 is an ancestor). `ct-writer/` and `pins.json` are byte-identical.
+    # `replay/package.json` gained `@aztec-labs/constants` as a DIRECT dependency, and the lock
+    # file changed only in the root package's dependency list: the package was already locked,
+    # at 6.0.0, as `@aztec-labs/stdlib`'s dependency, so the set of tarballs is unchanged. The
+    # fetcher's output nevertheless holds `package-lock.json` itself, so `avmRuntimeNpmDepsHash`
+    # MOVES: rebuilding the fetcher at the new pin reported the old value as a mismatch and
+    # named the new one, which is the value now below.
+    #
+    # MOVED 2026-12-19 TO 7022c3d4 (aztec-avm-runtime `agents`, fix/hydration-round-bound), FOR
+    # THE MAINNET RE-DECIDE. The hydration loop's bound goes from 12 to 64 rounds. On mainnet the
+    # bound refused most re-decided rows as HydrationDidNotConverge while they were still
+    # converging (94% of chunk 4, 87% of chunk 5): each round reaches one undeclared callee.
+    # Measured with only the bound raised: 11 of 12 such rows replayed in exactly 22 rounds,
+    # and all 8 older field-modulus rows replayed, in 2-29 rounds. A run still progressing at
+    # 64 is still refused by name. The move is linear (abd5aade is an ancestor).
+    # `replay/package*.json` and `ct-writer/` are byte-identical, so `avmRuntimeNpmDepsHash`
+    # is unchanged. `pins.json` DID change: a comment and a new `npm.aztec_labs_v6` entry,
+    # with no existing pin edited. The writer's build reads `pins.json`, so its derivation is
+    # rebuilt.
+    #
     # MOVED 2026-11-26 TO abd5aade (the merge of aztec-avm-runtime#26), FOR THE
     # FOLLOWER. A transaction that consumes an L1->L2 message reads the L1->L2
     # message tree, which the runtime cannot seed. The read answered "absent", the
@@ -162,8 +246,8 @@
     # avm.wasm's `fd_write` goes through node:wasi's V8 fast API callback. uvwasi's
     # allocation in that callback can start a full GC, and the GC's stack walk
     # segfaults (exit 139, no output). That was the 104 unnamed refusals in
-    # aztec-avm-runtime#24, and it is reproduced without Aztec in reprobuild-pm's
-    # upstream-bugs/node-wasi-fast-call-gc-segfault (nodejs/node#46777).
+    # aztec-avm-runtime#24, and it is reproduced without Aztec as an upstream
+    # Node.js garbage-collector segfault (nodejs/node#46777).
     # #25 does two things:
     #   1. node-host's loader turns V8 fast API calls off
     #      (`--no-turbo-fast-api-calls`) before any module is compiled.
@@ -194,8 +278,10 @@
     #
     # `238a3a5b` is an ANCESTOR of 9e9ba381fd, and 9e9ba381fd is an ancestor of
     # 6c28eb93, so both moves are linear.
+    # A move of this pin is reviewed together with src/blocktracer/verify/container_scan.nim,
+    # which reads what this recorder writes.
     aztec-avm-runtime = {
-      url = "github:metacraft-labs/aztec-avm-runtime/abd5aadee533f80e4589f7887b1b10eeb9c6dda3";
+      url = "github:metacraft-labs/aztec-avm-runtime/44341aef94c6822ddf298ab9ab5eb399b05c7210";
       flake = false;
     };
     # THE HISTORICAL RUNTIME, AND IT IS PINNED SEPARATELY BECAUSE THE WIRE FORMAT
@@ -434,6 +520,72 @@
           traceFormatNim = codetracer-trace-format-nim;
           nimDeps = [ nim-stew nim-results nim-unittest2 ];
         };
+        # ── THE 5.3.0-NIGHTLY PROTOCOL CONTRACTS RELEASE, FOR THE TESTS (SEC-962) ──
+        #
+        # The suites that re-derive FeeJuice from `@aztec/protocol-contracts@
+        # 5.3.0-nightly.20260819` read its tarball from $BT_PROTOCOL_CONTRACTS_53_TGZ,
+        # which every dev shell below exports, and from nowhere else: no store scan,
+        # no registry fetch, so a test never touches the network. Without the
+        # variable they fail and say how to get it.
+        #
+        # ONE SOURCE OF TRUTH. The URL and the sha512 integrity are read from
+        # tools/chain/private-path-allowlist.json, the entry that already cites this
+        # release, so nothing is retyped here. Evaluation also refuses unless
+        # tools/chain/source-display.json lists the same name, version and
+        # integrity, so the two citations cannot drift apart unnoticed.
+        protocolContracts53 =
+          let
+            name = "@aztec/protocol-contracts";
+            version = "5.3.0-nightly.20260819";
+            allowlist = builtins.fromJSON (builtins.readFile ./tools/chain/private-path-allowlist.json);
+            cited = builtins.filter (e: e.release.package == name && e.release.version == version)
+              allowlist.entries;
+            release = (builtins.head cited).release;
+            display = builtins.fromJSON (builtins.readFile ./tools/chain/source-display.json);
+            listed = builtins.filter
+              (r: r.name == name && r.version == version && r.integrity == release.integrity)
+              display.releases;
+          in
+          assert pkgs.lib.assertMsg (builtins.length cited == 1)
+            "private-path-allowlist.json must cite ${name}@${version} exactly once";
+          assert pkgs.lib.assertMsg (builtins.length listed == 1)
+            "source-display.json must list ${name}@${version} with the integrity private-path-allowlist.json cites";
+          pkgs.fetchurl {
+            name = "protocol-contracts-${version}.tgz";
+            url = release.tarball;
+            hash = release.integrity;
+          };
+        # ── THE 6.0.0 PROTOCOL CONTRACTS RELEASE, FOR THE ALLOW-LIST PROOF ──
+        #
+        # `@aztec-labs/protocol-contracts@6.0.0` is the release the allow-list's
+        # FeeJuice and ContractInstanceRegistry 6.0.0 entries cite. The served-tree
+        # selftest proves each entry's paths are exactly its artifact's absolute
+        # file_map paths, reading the tarball from $BT_AZTEC_LABS_PROTOCOL_CONTRACTS_600_TGZ
+        # and from nowhere else, so that proof never touches the network.
+        #
+        # ONE SOURCE OF TRUTH, as above: URL and integrity are read from the
+        # allow-list, and every entry citing this release must cite the same tarball
+        # and integrity.
+        protocolContracts600 =
+          let
+            name = "@aztec-labs/protocol-contracts";
+            version = "6.0.0";
+            allowlist = builtins.fromJSON (builtins.readFile ./tools/chain/private-path-allowlist.json);
+            cited = builtins.filter (e: e.release.package == name && e.release.version == version)
+              allowlist.entries;
+            release = (builtins.head cited).release;
+            same = builtins.all (e: e.release.tarball == release.tarball && e.release.integrity == release.integrity) cited;
+          in
+          assert pkgs.lib.assertMsg (builtins.length cited >= 1)
+            "private-path-allowlist.json must cite ${name}@${version}";
+          assert pkgs.lib.assertMsg same
+            "every private-path-allowlist.json entry citing ${name}@${version} must cite one tarball and integrity";
+          pkgs.fetchurl {
+            name = "aztec-labs-protocol-contracts-${version}.tgz";
+            url = release.tarball;
+            hash = release.integrity;
+          };
+
         fixtureAvm = pkgs.fetchurl {
           name = "blocktracer-fixture-avm.wasm";
           url = "https://github.com/metacraft-labs/aztec-avm-runtime/releases/download/avm-wasm-41af520a/avm.wasm";
@@ -464,6 +616,10 @@
           cp -r ${./.} source
           chmod -R u+w source
           cd source
+          # SEC-958: before recording what the site publishes, prove a recording carries nothing
+          # from the environment that made it (a planted canary, a real nargo recording, and a
+          # mutant that must leak it). Producers run with PATH, HOME and TMPDIR only.
+          node tools/fixtures/recorder-env-canary-selftest.mjs
           node tools/fixtures/prepare-recordings.mjs --force
           mkdir -p $out
           node --input-type=module - "$out" <<'JS'
@@ -516,6 +672,23 @@
           # `ct-writer/build.rs` reads, and the same string serves both.
           CT_NIM_EXTRA_PATHS =
             builtins.concatStringsSep ":" [ nim-stew nim-results nim-unittest2 ];
+          # The pinned release tarball the SEC-962 suites re-derive FeeJuice from
+          # (`protocolContracts53` above). The only place a test reads it from.
+          BT_PROTOCOL_CONTRACTS_53_TGZ = "${protocolContracts53}";
+          # The 6.0.0 release the allow-list's 6.0.0 entries cite (`protocolContracts600`).
+          BT_AZTEC_LABS_PROTOCOL_CONTRACTS_600_TGZ = "${protocolContracts600}";
+        } // pkgs.lib.optionalAttrs pkgs.stdenv.hostPlatform.isLinux {
+          # ── THE SUI COMPILER'S SANDBOX ────────────────────────────────────
+          #
+          # `tools/chain/sui-source-verify.mjs` starts `sui move build` inside
+          # bubblewrap (`lib/sui-verify.mjs`, `sandboxIsolation`), and finds
+          # bubblewrap by this ABSOLUTE path, never through PATH: a `bwrap`
+          # earlier on PATH would otherwise decide what the compiler can reach.
+          # The same nixpkgs bubblewrap `devShells.ci` carries below, so one
+          # pin; Linux only, for the reason given there (nixpkgs does not
+          # evaluate bubblewrap on darwin, and the sandbox needs Linux
+          # namespaces anyway, so a darwin run is refused, not skipped).
+          SUI_SANDBOX_BWRAP = "${pkgs.bubblewrap}/bin/bwrap";
         };
 
         # CI dev shell — the execution environment CI runs project commands in
@@ -629,6 +802,14 @@
             # the same reason in the pointer-pin step. The pattern is "a tool a
             # script reaches for is a tool this file must name".
             perl
+            # `git` is DECLARED for the Sui source tooling's egress sandbox
+            # (`tools/chain/lib/egress-proxy.mjs`): its git transfers run
+            # inside bubblewrap with only git's own Nix runtime closure bound
+            # in, so the git on PATH must be a Nix store path, and a git the
+            # runner happens to carry outside the store is refused, which is
+            # what `sui-producer-selftest.mjs`'s sandboxed git arms would then
+            # report rather than measure.
+            git
           ] ++ lib.optionals stdenv.hostPlatform.isLinux [
             bubblewrap
           ]) ++ [ followerNodejs ];
@@ -652,6 +833,24 @@
         # the measurement that settled which version is right.
         followerNodejs = pkgs.nodejs_22;
 
+        # The packaged exporter, run as the follower runs it, writes the bundle the
+        # whole-site build publishes: a pack's `/_a/*.js` is byte for byte
+        # `packages.hydration-bundle`. The data directory is empty, so the run ends
+        # there or soon after; the bundle is written before the first route is read, and
+        # the file is what is compared. Without the wrapper's option no file is written.
+        staticExportBundleCheck = ''
+          mkdir -p bundle-check/data
+          echo '{"chain": "none"}' > bundle-check/m.json
+          $out/bin/static-export --routes-affected-by bundle-check/m.json \
+            --data bundle-check/data --out bundle-check/pack > bundle-check/log 2>&1 || true
+          packed=$(find bundle-check/pack/_a bundle-check/pack.partial/_a -maxdepth 1 -name '*.js' 2>/dev/null || true)
+          test -n "$packed" || { cat bundle-check/log; echo "static-export wrote no hydration bundle"; exit 1; }
+          cmp "$packed" ${self.packages.${system}.hydration-bundle}/hydrate.js
+          worker=$(find bundle-check -path '*/_a/*/worker.js')
+          test -n "$worker" || { cat bundle-check/log; echo "static-export wrote no replay engine"; exit 1; }
+          diff -r "$(dirname "$worker")" ${self.packages.${system}.replay-engine}
+        '';
+
         chain = pkgs.callPackage ./tools/chain/nix {
           nodejs = followerNodejs;
           blocktracerSrc = ./.;
@@ -659,11 +858,42 @@
           avmRuntimeRev = aztec-avm-runtime.rev;
           # `9e9ba381fd` — the v6 lock pair, and v6's three-way scope split.
           # The same lock at `6c28eb93` and at `abd5aade`: their replay/package*.json are byte-identical.
-          avmRuntimeNpmDepsHash = "sha256-OAiJDT4DU4OqfHRHiSDUEXP2ZlMS0De+jk4XHQvsn0g=";
-          avmRuntimeRequiredPackages = [ "@aztec-labs/stdlib" "@aztec-foundation/bb.js" ];
-          # v6 keeps bb.js under `@aztec-foundation/`; the strip in
-          # `tools/chain/nix` has to name the scope this revision installs.
-          avmRuntimeBbNativeDir = "@aztec-foundation/bb.js/build/amd64-linux";
+          # MOVED at `0afa496b`: the root package also lists `@aztec-labs/constants`. The package
+          # was already locked as a transitive dependency, so the tarballs are the same ones, but
+          # the fetcher's output carries `package-lock.json` itself, so the hash moves with any
+          # edit to that file. Taken from the fetcher run over the pinned lock
+          # (`nix build --rebuild .#chain-runtime.npmDeps`, "got:").
+          # MOVED at `44341aef`: the lock adds the class recomputation's release stdlib
+          # (`@aztec/stdlib` and `@aztec/foundation` 5.3.0-nightly.20260819, with their own
+          # `@aztec/bb.js`). The value is the one the runtime's own `nix/replay-node-modules.nix`
+          # records for the same two files, and the fetcher here reproduces it.
+          avmRuntimeNpmDepsHash = "sha256-GXdTNVX+GXfnCgrYGu1Sq2n4/8DJU/mOShau5UO64t0=";
+          avmRuntimeRequiredPackages = [
+            "@aztec-labs/stdlib" "@aztec-foundation/bb.js"
+            # The recomputation's release stdlib, under the `@aztec/*` names (since `44341aef`):
+            # both DIRECT dependencies. Its `@aztec/bb.js` is transitive, so it is not asserted
+            # here (that would assert npm's hoisting); the strip below fails loudly without it.
+            "@aztec/stdlib" "@aztec/foundation"
+          ];
+          # EVERY bb.js this revision installs, each of which ships prebuilt x86-64 binaries:
+          # v6 keeps bb.js under `@aztec-foundation/`, and from `44341aef` the recomputation's
+          # release brings `@aztec/bb.js` 5.3 with its own `bb`, `nodejs_module.node` and
+          # `aztec-wsdb`. The strip in `tools/chain/nix` empties each, and its scan then fails
+          # the build if ANY bb.js package anywhere in the tree still holds a native object.
+          avmRuntimeBbNativeDirs = [
+            "@aztec-foundation/bb.js/build/amd64-linux"
+            "@aztec/bb.js/build/amd64-linux"
+          ];
+          # THE 5.x ARTIFACT LOADER (SEC-962): `orchestration/`'s install, which the runtime's
+          # `artifactLoaders` reads the 5.x stdlib from. The hash of the fetcher run over the pinned
+          # `orchestration/package{,-lock}.json` (`nix build .#chain-runtime.orchestrationNpmDeps`,
+          # "got:"); it moves with that lock.
+          avmRuntimeOrchestrationNpmDepsHash = "sha256-CNO2yDUBg1XNmfWHdv0UIWRUkFGPUXD2il2v1UfkLO0=";
+          # The releases the runtime pins as fixed-output fetches, built from the pinned source
+          # by the runtime's own `nix/pinned-release-fetches.nix` (its flake exposes the same
+          # derivation as `packages.<system>.pinned-release-fetches`).
+          avmRuntimePinnedReleaseFetches =
+            pkgs.callPackage "${aztec-avm-runtime}/nix/pinned-release-fetches.nix" { };
           traceFormatSrc = codetracer-trace-format;
           traceFormatRev = codetracer-trace-format.rev;
           traceFormatNimSrc = aztec-trace-format-nim;
@@ -702,7 +932,11 @@
           # `@aztec/bb.js@5.3.0-nightly.20260819` ships
           # `build/amd64-linux/{bb,nodejs_module.node,aztec-wsdb}` — three
           # skylake binaries that SIGILL on an x86-64-v2 runner if they survive.
-          avmRuntimeBbNativeDir = "@aztec/bb.js/build/amd64-linux";
+          avmRuntimeBbNativeDirs = [ "@aztec/bb.js/build/amd64-linux" ];
+          # Only `.avmRuntime` is used from this instantiation, to replay committed transcripts,
+          # never to verify artifacts: no 5.x loader install and no pinned release fetches.
+          avmRuntimeOrchestrationNpmDepsHash = null;
+          avmRuntimePinnedReleaseFetches = null;
           traceFormatSrc = codetracer-trace-format;
           traceFormatRev = codetracer-trace-format.rev;
           traceFormatNimSrc = aztec-trace-format-nim;
@@ -794,6 +1028,8 @@
         #     runtime.avmWasm       = …;   # see tools/chain/nix — still not built here
         #     nodePackage           = bt.packages.${system}.chain-follower-nodejs;
         #   };
+        #
+        # and the class recomputation unit runs `aztec-recomputer-runtime` (below).
         #
         # `chain-follower` is the same composition as a runnable command, for a
         # person who wants to watch a chain without a NixOS host:
@@ -927,15 +1163,22 @@
         # `blocktracer-chain-ingest` (the delta ingest), `static-export` (the
         # render pack, `--routes-affected-by`) and `blocktracer-publish` (the
         # guarded, merged, compare-and-set publish). Compiled with the SAME
-        # bundle defines `packages.default` renders with, so a pack's pages name
-        # the bundles the full render published. `static-export` reads the design
-        # tokens at run time and the ingest shells out to `brotli`, so both are
-        # wrapped in rather than left to the host's environment.
+        # bundle defines `packages.default` renders with, and wrapped with the SAME
+        # `packages.hydration-bundle`, so a pack's pages name the bundles the full
+        # render published. `static-export` reads the design tokens at run time and
+        # the ingest shells out to `brotli`, so both are wrapped in rather than left
+        # to the host's environment.
         packages.site-publisher = pkgs.stdenv.mkDerivation {
           pname = "blocktracer-site-publisher";
           version = "0";
           src = ./.;
           nativeBuildInputs = [ pkgs.nim pkgs.makeWrapper ];
+          # The shared container decoder (SEC-962): the publisher scans every container it
+          # serves in process with the pinned trace-format library, which links libzstd
+          # (config.nims reads the two variables). The ingest is built under the same path.
+          buildInputs = [ pkgs.zstd ];
+          CT_TRACE_FORMAT_NIM_SRC = codetracer-trace-format-nim;
+          CT_NIM_EXTRA_PATHS = builtins.concatStringsSep ":" [ nim-stew nim-results nim-unittest2 ];
           ISONIM_SRC = isonim;
           NIM_EVERYWHERE_SRC = nim-everywhere;
           ISONIM_TUI_SRC = isonim-tui;
@@ -953,13 +1196,78 @@
           '';
           installPhase = ''
             mkdir -p $out/bin
-            install -m 0755 bin/blocktracer-publish $out/bin/
-            install -m 0755 bin/blocktracer-chain-ingest $out/bin/.blocktracer-chain-ingest-unwrapped
-            makeWrapper $out/bin/.blocktracer-chain-ingest-unwrapped $out/bin/blocktracer-chain-ingest \
+            # THE PUBLISHER CARRIES ITS OWN `brotli` (SEC-962): its container scan decodes a
+            # brotli-stored container by running `brotli`, and fails closed when it is not on
+            # PATH. Wrapped like the ingest, so the host's PATH is not what decides.
+            install -m 0755 bin/blocktracer-publish $out/bin/.blocktracer-publish-unwrapped
+            makeWrapper $out/bin/.blocktracer-publish-unwrapped $out/bin/blocktracer-publish \
               --prefix PATH : ${pkgs.brotli}/bin
+            install -m 0755 bin/blocktracer-chain-ingest $out/bin/.blocktracer-chain-ingest-unwrapped
+            # THE RE-DERIVATION, OFFLINE, FROM THE PINNED RELEASES (SEC-962). A delta re-derives a
+            # shown class whose capture offers no bundle only when given `--rederive-tool`, and
+            # withdraws it otherwise. The ingest this package ships always carries the packaged
+            # tool and reads each release from the capture runtime's own pinned-release set
+            # (`--rederive-releases`, the directory the follower exports as
+            # AZTEC_PINNED_RELEASE_FETCHES), never from the registry: a release that set does
+            # not hold is not re-derived, so the class is withdrawn. `node` runs the tool.
+            # LINUX ONLY: chain data is ingested and published by Linux builds, the only ones
+            # with the capture runtime and its release set. Elsewhere the ingest and the
+            # publisher refuse chain data (`publish/chain_host.nim`), so neither the tool nor
+            # the set is referenced and the closure holds no capture runtime.
+            makeWrapper $out/bin/.blocktracer-chain-ingest-unwrapped $out/bin/blocktracer-chain-ingest \
+              --prefix PATH : ${pkgs.brotli}/bin${pkgs.lib.optionalString pkgs.stdenv.hostPlatform.isLinux '':${followerNodejs}/bin \
+              --add-flags "--rederive-tool ${chain.chainTools}/tools/chain/rederive-class.mjs" \
+              --add-flags "--rederive-releases ${chain.avmRuntime.captureEnv.AZTEC_PINNED_RELEASE_FETCHES}"''}
             install -m 0755 bin/static-export $out/bin/.static-export-unwrapped
             makeWrapper $out/bin/.static-export-unwrapped $out/bin/static-export \
-              --set DESIGN_SYSTEM_SRC ${codetracer-design-system}
+              --set DESIGN_SYSTEM_SRC ${codetracer-design-system} \
+              --add-flags "--hydration-bundle ${self.packages.${system}.hydration-bundle}/hydrate.js" \
+              --add-flags "--replay-engine ${self.packages.${system}.replay-engine}"
+          '';
+          # The ingest's re-derivation, checked in the sandbox (no network): the wrapper carries
+          # both flags, and the packaged tool re-derives a class from the pinned-release set it
+          # names. Dropping either flag, the tool or the set turns the build red. On a build
+          # that is not Linux the check is the opposite one: both entry points refuse chain data.
+          doInstallCheck = true;
+          installCheckPhase = if !pkgs.stdenv.hostPlatform.isLinux then ''
+            runHook preInstallCheck
+            mkdir -p chain-tree/d/demo store
+            set +e
+            $out/bin/blocktracer-chain-ingest --snapshot chain-tree --out out > ingest.txt 2>&1
+            ingestRc=$?
+            $out/bin/blocktracer-publish --tree chain-tree --backend local --dest store > publish.txt 2>&1
+            publishRc=$?
+            set -e
+            # Explicit failures: a `[ … ] && …` list does not stop the phase under `set -e`.
+            test "$ingestRc" = 2 || { cat ingest.txt; echo "ingest exit $ingestRc, not a refusal"; exit 1; }
+            grep -q 'only by Linux builds' ingest.txt || { cat ingest.txt; exit 1; }
+            test "$publishRc" = 2 || { cat publish.txt; echo "publish exit $publishRc, not a refusal"; exit 1; }
+            grep -q 'only by Linux builds' publish.txt || { cat publish.txt; exit 1; }
+            test -z "$(ls -A store)" || { echo "the refusing publish wrote to the store"; exit 1; }
+            # The publisher finds `brotli` through its wrapper on every platform.
+            grep -qF -- '${pkgs.brotli}/bin' $out/bin/blocktracer-publish \
+              || { echo "blocktracer-publish is not wrapped with brotli on PATH"; exit 1; }
+            test -x ${pkgs.brotli}/bin/brotli
+            ${staticExportBundleCheck}
+            runHook postInstallCheck
+          '' else ''
+            runHook preInstallCheck
+            ${staticExportBundleCheck}
+            w=$out/bin/blocktracer-chain-ingest
+            grep -qF -- '--rederive-tool ${chain.chainTools}/tools/chain/rederive-class.mjs' "$w"
+            grep -qF -- '--rederive-releases ${chain.avmRuntime.captureEnv.AZTEC_PINNED_RELEASE_FETCHES}' "$w"
+            rel=${chain.avmRuntime.captureEnv.AZTEC_PINNED_RELEASE_FETCHES}/@aztec+protocol-contracts@5.3.0-nightly.20260819
+            ${followerNodejs}/bin/node ${chain.chainTools}/tools/chain/rederive-class.mjs \
+              --name "$(${pkgs.jq}/bin/jq -r .name "$rel/pin.json")" \
+              --version "$(${pkgs.jq}/bin/jq -r .version "$rel/pin.json")" \
+              --integrity "$(${pkgs.jq}/bin/jq -r .integrity "$rel/pin.json")" \
+              --contract FeeJuice --tarball "$rel/release.tgz" > rederived.json
+            ${pkgs.jq}/bin/jq -e '.ok == true and (.debugDigest | length > 0)' rederived.json > /dev/null
+            # The publisher finds `brotli` through its wrapper on every platform.
+            grep -qF -- '${pkgs.brotli}/bin' $out/bin/blocktracer-publish \
+              || { echo "blocktracer-publish is not wrapped with brotli on PATH"; exit 1; }
+            test -x ${pkgs.brotli}/bin/brotli
+            runHook postInstallCheck
           '';
         };
         packages.chain-runtime = chain.avmRuntime;
@@ -977,6 +1285,27 @@
         # are v5. Nothing deployed resolves through it — the follower, the
         # published packages and every release come from `chain`.
         packages.chain-runtime-historical = chainHistorical.avmRuntime;
+        # The 5.3.0-nightly protocol contracts tarball, fetched by its cited sha512
+        # (`protocolContracts53`); the dev shells export it as BT_PROTOCOL_CONTRACTS_53_TGZ.
+        packages.protocol-contracts-5-3-0-tarball = protocolContracts53;
+        # The 6.0.0 tarball (`protocolContracts600`); the dev shells export it as
+        # BT_AZTEC_LABS_PROTOCOL_CONTRACTS_600_TGZ.
+        packages.protocol-contracts-6-0-0-tarball = protocolContracts600;
+        # THE CLASS RECOMPUTATION'S RELEASE RUNTIME (Source-Resolution §4.4, "where the class comes
+        # from"): the replay code with its recomputer pin embedded at build time, its read-only
+        # install, and the launcher `bin/recompute-node`. Built from the PINNED runtime source by
+        # the runtime's own `nix/replay-recomputer-runtime.nix`, so the install, its pin and the
+        # code that embeds it come from one derivation graph and the same revision as
+        # `chain-runtime`. It is what the recomputation unit runs, with fixed arguments and the
+        # script inside this output:
+        #
+        #   <out>/bin/recompute-node --experimental-strip-types \
+        #     <out>/replay/tools/recompute_executed_classes.mjs
+        #
+        # `chain-runtime` cannot do this itself, by design: it is a source tree with no embedded
+        # pin, so its `classRecomputers()` refuses.
+        packages.aztec-recomputer-runtime =
+          pkgs.callPackage "${aztec-avm-runtime}/nix/replay-recomputer-runtime.nix" { };
         packages.aztec-ct-writer-wasm = chain.ctWriterWasm;
         packages.chain-follower = chain.follower;
         packages.chain-follower-nodejs = chain.nodePackage;
@@ -1084,6 +1413,54 @@
           '';
         });
 
+        # THE PINNED REPLAY ENGINE, for an exporter that publishes it under its own hash.
+        # The rows of `client/hydrate/engine-pin.txt`, each checked against the pin. The
+        # publisher keeps the two built files under content-addressed names, which are
+        # fetched; its `worker.js` has only a name that the next release overwrites, so
+        # the pinned one is in this repository.
+        packages.replay-engine = let
+          lib = pkgs.lib;
+          rows = map (l: lib.filter (w: w != "") (lib.splitString " " l))
+            (lib.filter (l: l != "" && !(lib.hasPrefix "#" l))
+              (lib.splitString "\n" (builtins.readFile ./client/hydrate/engine-pin.txt)));
+          fileOf = row: let from = builtins.elemAt row 1; sha256 = builtins.elemAt row 2; in
+            if builtins.elemAt row 4 == "immutable"
+            then pkgs.fetchurl { url = "https://web-codetracer.pages.dev/${from}"; inherit sha256; }
+            else ./client/hydrate/engine + "/${from}";
+        in pkgs.runCommand "blocktracer-replay-engine" { } (lib.concatMapStrings (row: ''
+          install -D -m 0644 ${fileOf row} $out/${builtins.elemAt row 0}
+          echo "${builtins.elemAt row 2}  $out/${builtins.elemAt row 0}" | sha256sum -c -
+        '') rows);
+
+        # THE HYDRATION BUNDLE, BUILT ONCE. The site publishes it under the hash of its
+        # bytes and every hydrating page names that file, so the whole-site export and a
+        # render pack must carry the same bytes: `packages.default` and
+        # `packages.site-publisher` both take this output and neither builds its own.
+        # An override that patches the source of one of those does not reach this script:
+        # override this package too, or patch the source tree itself.
+        packages.hydration-bundle = pkgs.stdenv.mkDerivation {
+          name = "blocktracer-hydration-bundle";
+          src = ./.;
+          nativeBuildInputs = [ pkgs.nim pkgs.bash ];
+          # The repository's `config.nims` reads the first two for every Nim build in it.
+          CT_TRACE_FORMAT_NIM_SRC = codetracer-trace-format-nim;
+          CT_NIM_EXTRA_PATHS = builtins.concatStringsSep ":" [ nim-stew nim-results nim-unittest2 ];
+          CODETRACER_SRC = codetracer;
+          CODETRACER_REF = codetracerPin.rev;
+          ISONIM_SRC = isonim;
+          NIM_EVERYWHERE_SRC = nim-everywhere;
+          ISONIM_TUI_SRC = isonim-tui;
+          DESIGN_SYSTEM_SRC = codetracer-design-system;
+          buildPhase = ''
+            export HOME=$TMPDIR
+            bash ./client/hydrate/build.sh --require
+          '';
+          installPhase = ''
+            mkdir -p $out
+            install -m 0644 client/hydrate/hydrate.js $out/hydrate.js
+          '';
+        };
+
         # Static-site build: the IsoNim client rendered over the demo data tree.
         # Hermetic — isonim + nim-everywhere + the design system all come from the
         # pinned flake inputs above. `src = ./.` is the whole repo, so the client
@@ -1098,7 +1475,16 @@
           # a NAMED refusal there and never a silent identity pass, so without
           # it this derivation fails loudly rather than publishing raw bytes
           # with no `Content-Encoding`.
-          nativeBuildInputs = [ pkgs.nim pkgs.bash pkgs.brotli ];
+          #
+          # `followerNodejs` BECAUSE THE INGEST RECOMPUTES DEBUG DIGESTS. `static_export.nim` gives
+          # its ingest `tools/chain/debug-digest.mjs`, run under `node`, as a production
+          # ingest does (SEC-962); without node every source bundle is withheld.
+          nativeBuildInputs = [ pkgs.nim pkgs.bash pkgs.brotli followerNodejs ];
+          # The pinned trace-format library on the Nim path of the static export, which
+          # compiles the ingest, as `site-publisher` has it (SEC-962).
+          buildInputs = [ pkgs.zstd ];
+          CT_TRACE_FORMAT_NIM_SRC = codetracer-trace-format-nim;
+          CT_NIM_EXTRA_PATHS = builtins.concatStringsSep ":" [ nim-stew nim-results nim-unittest2 ];
           CODETRACER_SRC = codetracer;
           CODETRACER_REF = codetracerPin.rev;
           ISONIM_SRC = isonim;
@@ -1113,13 +1499,12 @@
             export HOME=$TMPDIR
             cd client
 
-            # 1. The hydration bundle FIRST, because step 2 declares its URL
-            #    and `installHydrationBundle` refuses to finish if that URL
-            #    names a file that was not produced. A page must never carry a
-            #    <script> for something that does not exist: its controls would
-            #    sit inert forever, saying they are waiting for an engine
+            # 1. The hydration bundle is `packages.hydration-bundle`, handed to the
+            #    exporter in step 2, which publishes it as `/_a/<hash>.js` before it
+            #    renders a page and refuses to render without it. A page must never
+            #    carry a <script> for something that does not exist: its controls
+            #    would sit inert forever, saying they are waiting for an engine
             #    nothing will ever ask for.
-            bash ./hydrate/build.sh --require
 
             # 1b. The SEARCH bundle, for the same reason and with the same
             #     refusal downstream (`installSearchBundle`). Plain `nim js`
@@ -1149,7 +1534,8 @@
               -d:hydrationBundle=/assets/hydrate.js \
               -d:searchBundle=/assets/search.js \
               -d:settingsBundle=/assets/settings.js \
-              src/static_export.nim
+              src/static_export.nim \
+              --hydration-bundle ${self.packages.${system}.hydration-bundle}/hydrate.js
           '';
           installPhase = ''
             mkdir -p $out

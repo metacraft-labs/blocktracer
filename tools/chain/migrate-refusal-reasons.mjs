@@ -152,14 +152,16 @@
 // re-capture, which matters because these captures cannot be retaken.
 
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { relative, resolve, sep } from 'node:path';
 
 import { isRefusalReason, isUntracedOutcome, memberForLegacyUntracedRow,
          looksLikePrivateOnlyCrash, chainPublishedNoPublicExecution,
-         storeWasAskedAndSaidNoBody, refuseBodyNotSoughtFromStore,
+         storeWasAskedAndSaidNoBody, refuseBodyNotSoughtFromStore, refuseSettledNotFoundStoreNotAsked,
          refusalCounts, auditRefusals } from './lib/refusal.mjs';
 import { recountSnapshot, countsDisagreements } from './lib/recount.mjs';
-import { SNAPSHOT_FORMAT, assertReadableSnapshotFormat } from './lib/snapshot-format.mjs';
+import { REFUSAL_REASON_FORMAT, assertReadableSnapshotFormat, requiresRefusalReason,
+         settleHeldFormat, assertWritableSnapshot } from './lib/snapshot-format.mjs';
 
 const args = process.argv.slice(2);
 const check = args.includes('--check');
@@ -281,8 +283,7 @@ let anyProblem = false;
 for (const path of paths) {
   const heldOut = migrateHeldOut ? null : heldOutReason(path);
   if (heldOut) {
-    console.log(`${path}\n  HELD OUT AT ${SNAPSHOT_FORMAT === 'blocktracer/chain-snapshot@2'
-      ? 'blocktracer/chain-snapshot@1' : 'its current token'} — not migrated, deliberately.\n`
+    console.log(`${path}\n  HELD OUT AT blocktracer/chain-snapshot@1 — not migrated, deliberately.\n`
       + `  ${heldOut}\n`
       + `  The reader's older-token path needs a subject in that shape to be checked `
       + `against; promoting it would leave the check with an empty population. Pass `
@@ -297,6 +298,7 @@ for (const path of paths) {
   const noReason = [];
   const reclassified = [];
   const unsought = [];
+  const settledUnsought = [];
   let clauseNotRecovered = 0;
 
   for (const t of rows) {
@@ -347,6 +349,19 @@ for (const path of paths) {
       unsought.push(t.txHash);
       continue;
     }
+    // ── AND THE THIRD, THE SAME SHAPE REACHED THROUGH THE RUNTIME'S CLASS ────────────
+    //
+    // `REASON_FOR_RUNTIME_CLASS` mapped `SettledTransactionNotFound` straight to the
+    // PERMANENT `body-unavailable`, so a runtime that was told by the NODE that the
+    // transaction does not exist published "can no longer be re-executed" with the store
+    // never asked. 48 served rows; the store served all 48. The discriminator is the same:
+    // no `storeOutcome` meaning no body, no second clause.
+    if (t.outcome === 'refused' && t.refusal === 'SettledTransactionNotFound'
+        && t.refusalReason === 'body-unavailable' && !storeWasAskedAndSaidNoBody(t)) {
+      Object.assign(t, refuseSettledNotFoundStoreNotAsked({ where: 'migrate-refusal-reasons.mjs' }));
+      settledUnsought.push(t.txHash);
+      continue;
+    }
     if (isRefusalReason(t.refusalReason)) { already++; continue; }
     const { member: id, why } = memberForLegacyUntracedRow(t);
     if (!id) {
@@ -379,11 +394,19 @@ for (const path of paths) {
     + `${audit.untraced} untraced, ${audit.chainAbsent} chain-absent\n`
     + `  +${added} classified, ${already} already classified, `
     + `${reclassified.length} reclassified private-only, `
-    + `${unsought.length} reclassified not-attempted\n`
+    + `${unsought.length} reclassified not-attempted, `
+    + `${settledUnsought.length} SettledTransactionNotFound reclassified not-attempted\n`
     + `  ${byReason || '(no refusals)'}`);
   if (reclassified.length) {
     console.log(`  private-only, from a driver TypeError on \`forPublic\`:\n    `
       + reclassified.join('\n    '));
+  }
+  if (settledUnsought.length) {
+    console.log(`  ${settledUnsought.length} row(s) the runtime refused with SettledTransactionNotFound `
+      + `claimed \`body-unavailable\` — PERMANENT — with no record of the file store being asked. `
+      + `Reclassified to \`pruned\` / \`not-attempted\`. First few:\n    `
+      + settledUnsought.slice(0, 5).join('\n    ')
+      + (settledUnsought.length > 5 ? `\n    … and ${settledUnsought.length - 5} more` : ''));
   }
   if (unsought.length) {
     // PRINTED AS A COUNT AND A SAMPLE rather than 835 hashes: the interesting figure is
@@ -435,16 +458,24 @@ for (const path of paths) {
   // rather than overwritten (Data-Contract.md §3, §5.2). Overwriting it would be the one
   // thing §3 forbids outright — reading a schema you do not know and calling the result
   // yours.
+  //
+  // AND THE TOKEN IT STAMPS IS `@2`, NAMED, NOT `current`. `current` moved to `@3`, which
+  // adds §5.3's stated facts, and this tool establishes nothing about them — stamping
+  // `current` would have it claim a requirement it never checked, which is the very
+  // manufacturing of a claim the paragraph above refuses. So it promotes exactly the token
+  // whose one requirement it earns, and only FROM a token that does not already carry that
+  // requirement: an `@2` or `@3` file is left at its token, never moved down. `@2 -> @3` is
+  // `migrate-chain-facts.mjs`'s step, after it has checked the facts.
   assertReadableSnapshotFormat(snap.format, path);
   let promoted = '';
-  if (audit.problems.length === 0 && noReason.length === 0
-      && snap.format !== SNAPSHOT_FORMAT) {
-    promoted = `${snap.format} -> ${SNAPSHOT_FORMAT}`;
-    snap.format = SNAPSHOT_FORMAT;
+  const needsPromotion = !requiresRefusalReason(snap.format);
+  if (audit.problems.length === 0 && noReason.length === 0 && needsPromotion) {
+    promoted = `${snap.format} -> ${REFUSAL_REASON_FORMAT}`;
+    snap.format = REFUSAL_REASON_FORMAT;
     console.log(`  format: ${promoted} — every untraced row now carries a member, which is `
-      + `what ${SNAPSHOT_FORMAT} requires`);
-  } else if (snap.format !== SNAPSHOT_FORMAT) {
-    console.error(`  format: LEFT AT ${snap.format}. ${SNAPSHOT_FORMAT} requires a member on `
+      + `what ${REFUSAL_REASON_FORMAT} requires`);
+  } else if (needsPromotion) {
+    console.error(`  format: LEFT AT ${snap.format}. ${REFUSAL_REASON_FORMAT} requires a member on `
       + `every untraced row and this file does not yet meet that, so the token is not `
       + `stamped over it. Fix the rows above and re-run.`);
   }
@@ -452,14 +483,18 @@ for (const path of paths) {
   // A RECLASSIFICATION OR A STALE TALLY IS A REASON TO WRITE, not only a new member. The
   // condition was `added > 0`, so a file whose only defect was a wrong member or a count
   // that no longer described its rows was reported and left on disk.
-  if (!check && (added > 0 || reclassified.length > 0 || unsought.length > 0
+  if (!check && (added > 0 || reclassified.length > 0 || unsought.length > 0 || settledUnsought.length > 0
                  || countsWere.length > 0 || promoted.length > 0)) {
     // INDENT 1, which is what `follow-chain.mjs`'s `saveSnapshot` and
     // `backfill-blocks.mjs` both write. These files are forty thousand lines; re-indenting
     // one would land a whole-file diff in which the rows that actually changed cannot be
     // found, and a reviewer's only way to check that a frozen capture survived a migration
     // is to read the diff.
+    // L6: an `@3` file this tool rewrites keeps `@3` only while a legacy row is in it.
+    settleHeldFormat(snap);
+    assertWritableSnapshot(snap, path);
     const tmp = `${path}.tmp`;
+    assertPublishableProvenance(snap, 'tools/chain/migrate-refusal-reasons.mjs'); // §4.9, the write-time gate
     writeFileSync(tmp, JSON.stringify(snap, null, 1) + '\n');
     renameSync(tmp, path);
     console.log(`  written`);

@@ -291,8 +291,8 @@ async function gesture(page, action) {
   if ((await page.$(sel)) === null)
     return { moved: false, reading: before, why: `no enabled ${action} control` };
   //
-  // THE ANSWER IS ATTRIBUTED, and then the Values reply after it (codetracer-pm
-  // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+  // THE ANSWER IS ATTRIBUTED, and then the Values reply after it (see
+  // `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
   // "`data-step` differs" was satisfied by the first render of the stop, while
   // the Values pane still held the previous position's rows or its pending
   // sentence; `gestureAnswered` waits for the control to be live and accepts
@@ -377,8 +377,8 @@ export async function run({ browser, site, j }) {
       // THE LIVE PANES, MOUNTED, AT THE ANSWERED LANDING. `READ` falls back to
       // the served `.strow` and `.ctview.def .ctrow` rows until the shared
       // views mount, which is after `ready`; a landing read in that gap is the
-      // exporter's pane compared with a live one on the way back (codetracer-pm
-      // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+      // exporter's pane compared with a live one on the way back (see
+      // `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
       // No fallback: a session whose views never mount keeps its place and is
       // named by the mount CONTROL below.
       const stateMounted = await waitForSharedView(v.page, SHARED_STATE, SHARED_VIEW_MOUNT_MS);

@@ -8,8 +8,8 @@
 ##   - M5b test_contract_conformance_fixture_validates (negative cases)
 ##   - M5b test_both_producers_satisfy_one_contract (demo + a hand-built EVM tree)
 
-import std/[unittest, os, json, strutils, algorithm, sha1, sequtils, tables, sets]
-import ../src/blocktracer/contract/[model, version, ids, searchidx, entrypage]
+import std/[unittest, os, json, strutils, algorithm, sha1, sequtils, tables, sets, unicode, times]
+import ../src/blocktracer/contract/[blake3, model, version, ids, searchidx, entrypage]
 import ../client/src/viewmodel/search_shapes
 import ../src/blocktracer/validator
 import ../src/blocktracer/demo/generator
@@ -579,7 +579,9 @@ suite "M5b — the contract names no producer":
         validation: ValidationSummary(status: vsMatch, strength: 2)))
     writeJsonNl(d / "d" / chain / "ts" / "1" / shardKeyFor("hex", tx) / tx & ".json", ov.toJson)
     # the derived artifact
-    let tid = deriveTraceArtifactId(execId, recId, recBuild, profH, traceSchema)
+    # No code edges, so the display decision is the empty one (§2.1a).
+    let tid = deriveTraceArtifactId(execId, recId, recBuild, profH, traceSchema,
+                                    deriveDisplayDecisionId([]))
     let sh = traceShards(tid)
     let adir = d / "t" / sh.a / sh.b / tid
     createDir adir
@@ -606,10 +608,12 @@ suite "M5b — the contract names no producer":
     writeJsonNl(d / heightRel, %*{"chain": chain, "epoch": 0, "heights": {"19000000": blk}})
     writeJsonNl(d / blocksRel, %*{"chain": chain, "epoch": 0, "blocks": [blk]})
     let root = GenerationRoot(contractVersion: ContractVersion, chain: chain,
-      generation: "1", traceSelectionVersion: "1", summaryPath: summaryRel,
+      generation: "1", traceSelectionVersion: "1",
+      artifactSchemaVersion: ArtifactSchemaVersion, summaryPath: summaryRel,
       heightPaths: @[heightRel], blockIndexPaths: @[blocksRel], addrPaths: @[],
       txstatePaths: @[txstateRel])
-    writeJsonNl(d / "d" / chain / "g" / "1" / "root.json", root.toJson)
+    let rootPath = d / "d" / chain / "g" / "1" / "root.json"
+    writeJsonNl(rootPath, root.toJson)
     writeJsonNl(d / "d" / chain / "current.json", %*{"chain": chain,
       "generation": "1", "traceSelectionVersion": "1",
       "head": {"height": 19000000, "hash": blk},
@@ -619,6 +623,16 @@ suite "M5b — the contract names no producer":
     if errs.len > 0:
       for e in errs: echo "  ERR ", e
     check errs.len == 0
+
+    # A root that states no address version is refused, for exactly that reason: the
+    # client would look for this trace under the version it derives.
+    var unstated = root
+    unstated.artifactSchemaVersion = 0
+    writeJsonNl(rootPath, unstated.toJson)
+    let refused = validateTree(d)
+    check refused.len == 1
+    check refused.len > 0 and ("the generation root states artifactSchemaVersion 0 (0: none), " &
+      "and the client derives this trace's address under version " & $ArtifactSchemaVersion) in $refused[0]
 
 suite "M5c — /idx search indices and HTML entry pages":
   let outDir = tmp("idx")
@@ -688,6 +702,438 @@ suite "M5c — /idx search indices and HTML entry pages":
           if p.provenance == provCurated: sawCurated = true
           if p.provenance == provSelfDeclared: sawSelf = true
     check sawCurated and sawSelf    # curated names AND a self-declared one (adversarial corpus)
+
+# ───────────────────────────────────────────────────────────────────────────
+# THE ISLAND HAS ONE WRITER AND ONE READER (Rendering-And-Delivery.md §4.2;
+# Threat-Model.md §8.8a item 2). `dataIsland` writes every island on the site, the
+# demo generator's and the client export's; `extractInlineData` is the only reader.
+# Code points are built with `Rune`, never typed as escapes.
+
+const bs = chr(92)   # a backslash, spelled so no escape is typed
+
+proc islandBody(island: string): string =
+  ## The island's JSON text, between its tags.
+  check island.startsWith(dataScriptOpen) and island.endsWith(dataScriptClose)
+  island[dataScriptOpen.len ..< island.len - dataScriptClose.len]
+
+proc jsonEscape(cp: int): string =
+  ## The six-character escape of `cp`, or its UTF-16 surrogate pair above U+FFFF.
+  if cp <= 0xFFFF: return bs & "u" & toHex(cp, 4).toLowerAscii
+  let v = cp - 0x10000
+  bs & "u" & toHex(0xD800 + (v shr 10), 4).toLowerAscii &
+    bs & "u" & toHex(0xDC00 + (v and 0x3FF), 4).toLowerAscii
+
+proc shortEscape(cp: int): string =
+  ## JSON's two-character escape for the five C0 characters that have one. `$` on a
+  ## `JsonNode` writes these before the island's serialiser sees the text, so the raw
+  ## character never reaches the island either way.
+  case cp
+  of 0x08: bs & "b"
+  of 0x09: bs & "t"
+  of 0x0A: bs & "n"
+  of 0x0C: bs & "f"
+  of 0x0D: bs & "r"
+  else: ""
+
+proc escapeSet(): seq[int] =
+  ## The union the one serialiser escapes: `<`, `>`, `&` (§4.2), `@` (so no CDN
+  ## address filter rewrites island text), and §8.8a's set: the bidirectional
+  ## controls, C0 and DEL, C1, the separators, the invisible format characters
+  ## and the tag characters.
+  result = @[0x3C, 0x3E, 0x26, 0x40]
+  for c in 0x00 .. 0x1F: result.add c
+  result.add 0x7F
+  for c in 0x80 .. 0x9F: result.add c
+  for c in [0x061C, 0x200E, 0x200F, 0x2028, 0x2029, 0x200B, 0xFEFF, 0x180E, 0x00AD]:
+    result.add c
+  for c in 0x202A .. 0x202E: result.add c
+  for c in 0x2066 .. 0x2069: result.add c
+  for c in 0x2060 .. 0x2064: result.add c
+  for c in 0xE0000 .. 0xE007F: result.add c
+
+suite "the entry-page island: one writer, one reader":
+  test "a /d string holding a backslash then 'u003c' comes back exactly":
+    # The text a byte-level unescape would turn into an invalid JSON escape.
+    let tricky = "a" & bs & "u003c b" & bs & bs & "u0026 c" & bs & "u003e"
+    let data = %*{"kind": "tx", "s": tricky, "list": [tricky]}
+    let (payload, found) = extractInlineData(
+      "<html><body>" & dataIsland(data) & "</body></html>")
+    check found
+    check payload == islandBody(dataIsland(data))   # the reader rewrites nothing
+    check parseJson(payload) == data
+    check parseJson(payload)["s"].getStr == tricky
+
+  test "the island escapes the whole set and decodes to the same value":
+    var missed: seq[string]
+    for cp in escapeSet():
+      let raw = $Rune(cp)
+      let value = "x" & raw & "y"
+      let body = islandBody(dataIsland(%*{"s": value}))
+      let escaped = jsonEscape(cp) in body.toLowerAscii or
+                    (shortEscape(cp).len > 0 and shortEscape(cp) in body)
+      if raw in body or not escaped:
+        missed.add "U+" & toHex(cp, 4)
+      if parseJson(body)["s"].getStr != value:
+        missed.add "U+" & toHex(cp, 4) & " (decodes differently)"
+    if missed.len > 0:
+      checkpoint($missed.len & " not escaped, first: " & missed[0 ..< min(8, missed.len)].join(", "))
+    check missed.len == 0
+
+  test "an '@' is written as its JSON escape, and decodes to the same value":
+    let value = "dev@example.org and @handle"
+    let body = islandBody(dataIsland(%*{"s": value}))
+    check '@' notin body
+    check body.count(bs & "u0040") == 2
+    check parseJson(body)["s"].getStr == value
+
+  test "each of the five C0 characters with a short JSON escape is written as exactly that escape":
+    # The escape-set test accepts JSON's two-character escape for these five. Here each
+    # is pinned: the island's whole body is the expected bytes, so no raw byte, no
+    # six-character form beside it and no other encoding can pass.
+    var checked = 0
+    for cp in [0x08, 0x09, 0x0A, 0x0C, 0x0D]:
+      let value = "x" & $Rune(cp) & "y"
+      let body = islandBody(dataIsland(%*{"s": value}))
+      let want = "{\"s\":\"x" & shortEscape(cp) & "y\"}"
+      check shortEscape(cp).len == 2
+      check body == want
+      if body != want: checkpoint("U+" & toHex(cp, 4) & ": got " & body & ", want " & want)
+      check parseJson(body)["s"].getStr == value
+      inc checked
+    check checked == 5
+
+  test "characters outside the set are written as they are":
+    # U+200C/U+200D and the variation selectors are NOT in the set (§8.8a): an
+    # emoji sequence or a Persian word must reach the page unchanged.
+    for cp in [0x200C, 0x200D, 0xFE0F, 0x00E9, 0x4E2D]:
+      let raw = $Rune(cp)
+      check raw in islandBody(dataIsland(%*{"s": raw}))
+
+  test "withIsland places exactly one island, before </body>":
+    let page = withIsland("<html><body><main>x</main></body></html>", %*{"kind": "home"})
+    check page.count(dataScriptOpen) == 1
+    check page.find(dataScriptOpen) < page.rfind("</body>")
+    expect ValueError: discard withIsland(page, %*{"kind": "home"})        # a second
+    expect ValueError: discard withIsland("<html><main>x</main></html>", %*{"kind": "home"})
+
+  test "no module but contract/entrypage writes or parses an island":
+    let repo = currentSourcePath().parentDir.parentDir
+    var writers, readers: seq[string]
+    for dir in ["src", "client/src", "tools"]:
+      for f in walkDirRec(repo / dir):
+        if not f.endsWith(".nim"): continue
+        let rel = relativePath(f, repo)
+        let text = readFile(f)
+        if rel != "src/blocktracer/contract/entrypage.nim" and
+           ("dataScriptOpen" in text or "id=\"bt-data\"" in text or
+            "id=" & bs & "\"bt-data" in text):
+          writers.add rel
+        if "extractInlineData(" in text: readers.add rel
+    check writers.len == 0
+    if writers.len > 0: checkpoint("island text outside the contract: " & writers.join(", "))
+    check "src/blocktracer/validator.nim" in readers
+
+suite "a page with any second bt-data token outside the one island is refused":
+  let data = %*{"kind": "home", "chains": []}
+  let island = dataIsland(data)
+  proc page(before, after: string): string =
+    "<!doctype html><html><head></head><body><main>x</main>" & before & island & after &
+      "</body></html>"
+
+  const planted = [
+    """<script id="bt-data" type="application/json">{"kind":"x"}</script>""",
+    """<script type=application/json id=bt-data>{"kind":"x"}</script>""",
+    """<script type='application/json' id='bt-data'>{"kind":"x"}</script>""",
+    """<SCRIPT TYPE="application/json" ID="BT-DATA">{"kind":"x"}</SCRIPT>""",
+    "<script\n  type=\"application/json\"\tid = \"bt-data\" >{}</script>",
+    """<div id="bt-data"></div>""",
+    """<div id="bt&#45;data"></div>""",
+    """<div id="bt&#x2d;data"></div>""",
+    """<div id="&#98;&#x74;-data"></div>""",
+    """<div id="bt&#45data"></div>""",
+    """<div id="bt-data" id="other"></div>""",
+    """<!--><div id="bt-data"></div>""",
+    """<!-- x --!><div id="bt-data"></div>""",
+    """<a title="<div id=bt-data>">a</a>""",
+    """<!-- <div id="bt-data"></div> -->""",
+    """<p>&lt;div id="bt-data"&gt;</p>""",
+    """<script>var s = '<!--<script>';</script><div id="bt-data"></div>""",
+    """<script><!--<script></script><div id="bt-data"></div>--></script>""",
+    """<svg><desc></svg><div id="bt-data"></div>""",
+    """<math><mi></math><style><div id="bt-data"></div></style>""",
+    """<select><style></select><div id="bt-data"></div></style></select>""",
+    """<textarea><div id="bt-data"></div></textarea>""",
+    """<div data-x="bt-data2"></div>""",
+  ]
+
+  test "withIsland never writes a page the reader refuses: each case is rewritten or refused":
+    var wrong: seq[string]
+    for k, el in planted:
+      try:
+        let html = withIsland("<html><body>" & el & "</body></html>", data)
+        let (payload, found) = extractInlineData(html)
+        if not found or parseJson(payload) != data:
+          wrong.add "case " & $(k + 1) & " written unreadable: " & islandProblem(html)
+      except ValueError as e:
+        if "token at byte " notin e.msg: wrong.add "case " & $(k + 1) & ": " & e.msg
+    check wrong.len == 0
+    if wrong.len > 0: checkpoint(wrong.join("; "))
+
+  test "a second bt-data token AFTER the island: no island is read, and the reason is named":
+    var missed: seq[string]
+    for k, el in planted:
+      let html = page("", el)
+      if extractInlineData(html).found or "second \"bt-data\" token" notin islandProblem(html):
+        missed.add "case " & $(k + 1)
+    check missed.len == 0
+    if missed.len > 0: checkpoint("read anyway: " & missed.join("; "))
+
+  test "a second bt-data token BEFORE the island: no island is read, and the reason is named":
+    var missed: seq[string]
+    for k, el in planted:
+      let html = page(el, "")
+      if extractInlineData(html).found or "second \"bt-data\" token" notin islandProblem(html):
+        missed.add "case " & $(k + 1)
+    check missed.len == 0
+    if missed.len > 0: checkpoint("read anyway: " & missed.join("; "))
+
+  test "an island not in the writer's form, or not closed after its JSON, is not read":
+    for html in ["<html><body>" & planted[0] & "</body></html>",
+                 "<html><body>" & island[0 ..< island.len - dataScriptClose.len] & "</body></html>",
+                 "<html><body>" & island & island & "</body></html>"]:
+      check not extractInlineData(html).found
+      check islandProblem(html).len > 0
+
+  test "NEGATIVE CONTROL: no second token, and the island's own text may hold one":
+    let near = ["<p>bt_data btdata bt-dat a data-bt</p>",
+                "<div id=\"bt&hyphen;data\"></div>",
+                "<p>bt" & $Rune(0x2010) & "data</p>",
+                "<div id=\"bt&#x2010;data\"></div>"]
+    var wrong: seq[string]
+    for k, el in near:
+      let html = page(el, el)
+      let (payload, found) = extractInlineData(html)
+      if not found or parseJson(payload) != data: wrong.add "case " & $(k + 1) & ": " & islandProblem(html)
+      try: discard withIsland("<html><body>" & el & "</body></html>", data)
+      except ValueError as e: wrong.add "case " & $(k + 1) & " (withIsland): " & e.msg
+    let inner = %*{"kind": "tx", "reason": "bt-data <bt-data> &#45; BT-DATA"}
+    let (payload, found) = extractInlineData(page("", "").replace(island, dataIsland(inner)))
+    if not found or parseJson(payload) != inner: wrong.add "the island's own text"
+    check wrong.len == 0
+    if wrong.len > 0: checkpoint("refused: " & wrong.join("; "))
+
+suite "chain text cannot be mistaken for page data":
+  let data = %*{"kind": "tx", "reason": "bt-data"}
+  proc wi(page: string): string =
+    ## withIsland's page, or "REFUSED <reason>": a refusal fails the test by assertion,
+    ## never by an exception escaping it.
+    try: withIsland(page, data)
+    except ValueError as e: "REFUSED " & e.msg
+  proc textOf(html: string): string =
+    ## The text a browser shows for `html`'s markup-free text: the references this
+    ## page uses decoded.
+    html.multiReplace(("&hyphen;", $Rune(0x2010)), ("&lt;", "<"), ("&gt;", ">"),
+                      ("&quot;", "\""), ("&amp;", "&"))
+
+  test "a chain string holding the island's id is shown with its hyphen as U+2010, and the page is read":
+    let hyph = $Rune(0x2010)
+    proc shownText(html: string): string =
+      ## The text a reader sees outside attributes: tags dropped, references decoded.
+      var inTag = false
+      var t = ""
+      for c in html:
+        if c == '<': inTag = true
+        elif c == '>': inTag = false
+        elif not inTag: t.add c
+      textOf(t)
+    for (shown, want) in [("Reverted: bt-data", "Reverted: bt" & hyph & "data"),
+                          ("BT-Data and bt-data", "BT" & hyph & "Data and bt" & hyph & "data"),
+                          ("bt&amp;#45;data", "bt&#45;data")]:
+      for place in ["<p>" & shown & "</p>", "<a title=\"" & shown & "\">x</a>",
+                    "<title>" & shown & "</title>"]:
+        let html = wi("<html><head></head><body>" & place & "</body></html>")
+        let (payload, found) = extractInlineData(html)
+        check found
+        check found and parseJson(payload) == data
+        check islandProblem(html) == ""
+        if place.startsWith("<p>"): check want in shownText(html)
+        else: check want in textOf(html)
+
+  test "a substituted text node carries the mark, and the page no note":
+    let html = wi("<html><body><p>Reverted: bt-data</p></body></html>")
+    check ("<span class=\"" & reservedWordClass & "\" title=\"" & reservedWordNote &
+           "\" aria-label=\"bt&hyphen;data (" & reservedWordNote & ")\">bt&hyphen;data</span>") in html
+    check reservedWordPageNote notin html
+    check islandProblem(html) == ""
+
+  test "a substituted displayed attribute or title triggers the page note, once":
+    for page in ["<html><body><a title=\"bt-data\">x</a><img alt=\"BT-DATA\"></body></html>",
+                 "<html><head><title>bt-data</title></head><body><footer>f</footer></body></html>"]:
+      let html = wi(page)
+      check html.count(reservedWordPageNote) == 1
+      check "class=\"" & reservedWordClass & "\"" notin html
+      check islandProblem(html) == ""
+    let footed = wi("<html><body><a title=\"bt-data\">x</a><footer>f</footer></body></html>")
+    check footed.find(reservedWordPageNote) < footed.find("</footer>")
+
+  test "a page with no substitution has neither the mark nor the note":
+    let html = wi("<html><head><title>t</title></head><body><p>bt_data</p>" &
+                          "<a title=\"bt-dat\">x</a></body></html>")
+    check "class=\"" & reservedWordClass & "\"" notin html
+    check reservedWordPageNote notin html
+
+  proc refusedAt(page: string, needle: string): bool =
+    ## withIsland refuses `page`, naming the byte where `needle` starts.
+    try:
+      discard withIsland(page, data)
+      false
+    except ValueError as e:
+      ("token at byte " & $page.find(needle)) in e.msg
+
+  test "context text: a word in a text node is substituted and marked":
+    let html = wi("<html><body><p>a bt-data b</p></body></html>")
+    check ("class=\"" & reservedWordClass & "\"") in html
+    check islandProblem(html) == ""
+
+  test "context title: a word in <title> is substituted, with the page note":
+    let html = wi("<html><head><title>bt-data</title></head><body></body></html>")
+    check "<title>bt&hyphen;data</title>" in html
+    check html.count(reservedWordPageNote) == 1
+
+  test "context display attribute: a word in title, alt or aria-label is substituted, with the page note":
+    for attr in ["title", "alt", "aria-label"]:
+      let html = wi("<html><body><a " & attr & "=\"bt-data\">x</a></body></html>")
+      check (attr & "=\"bt&hyphen;data\"") in html
+      check html.count(reservedWordPageNote) == 1
+
+  test "context option and SVG text: a word there is marked like any text (kept, not refused), and the page is read":
+    # No renderer puts chain text in these today. Marking is kept over refusing: a span
+    # an <option> cannot hold is dropped by the parser and its text still shows U+2010,
+    # so the page holds no token and stays readable either way.
+    for page in ["<html><body><select><option>bt-data</option></select></body></html>",
+                 "<html><body><svg><text>bt-data</text></svg></body></html>"]:
+      let html = wi(page)
+      check ("class=\"" & reservedWordClass & "\"") in html
+      check islandProblem(html) == ""
+      let k = html.find(dataScriptOpen)
+      check k >= 0
+      if k >= 0: check islandTokenAt(html[0 ..< k]) < 0
+
+  test "context data attribute: a word in a data-* value is left as it is, and refused by name":
+    check refusedAt("<html><body><div data-path=\"bt-data\"></div></body></html>", "bt-data\"></div>")
+
+  test "context id: a word in an id is left as it is, and refused by name":
+    check refusedAt("<html><body><div id=\"x-bt-data\"></div></body></html>", "bt-data\"></div>")
+
+  test "context href: a word in an address is written with %2D, the same address, and nothing is marked":
+    for (given, want) in [("/q?a=src:src%2Fbt-data.nr:3#L-1", "/q?a=src:src%2Fbt%2Ddata.nr:3#L-1"),
+                          ("/debt-database", "/debt%2Ddatabase"),
+                          ("?a=BT-Data&amp;b=bt-data", "?a=BT%2DData&amp;b=bt%2Ddata")]:
+      let html = wi("<html><body><a href=\"" & given & "\">x</a></body></html>")
+      check ("href=\"" & want & "\"") in html
+      check reservedWordPageNote notin html
+      check islandProblem(html) == ""
+    # A spelling no address on the site has is still refused, never rewritten.
+    check refusedAt("<html><body><a href=\"/q?bt&#45;data\">x</a></body></html>", "bt&#45;data")
+
+  test "context script: a word in a script body is left as it is, and refused by name":
+    check refusedAt("<html><body><script>var s = 'bt-data';</script></body></html>", "bt-data';")
+
+  test "context style: a word in a style body is left as it is, and refused by name":
+    check refusedAt("<html><body><style>.bt-data{}</style></body></html>", "bt-data{}")
+
+  test "context comment: a word in a comment is left as it is, and refused by name":
+    check refusedAt("<html><body><!-- bt-data --></body></html>", "bt-data -->")
+
+  test "an island's JSON never holds the island's id, and decodes to the same string":
+    for v in ["bt-data", "BT-DATA", "a bt-data b Bt-Data", "bt--data", "xbt-datax"]:
+      let body = escapeIsland($(%*{"s": v}))
+      check islandTokenAt(body) < 0
+      check parseJson(body)["s"].getStr == v
+
+  test "an escape that ends in a letter cannot complete the island's id: each character, by code point":
+    for cp in [0x8B, 0x9B, 0x200B, 0x202B, 0xE000B, 0x08]:
+      for (b, rest) in [("b", "t-data"), ("B", "T-DATA"), ("b", "T-Data")]:
+        let v = b & $Rune(cp) & rest
+        let body = escapeIsland($(%*{"s": v}))
+        check islandTokenAt(body) < 0
+        check parseJson(body)["s"].getStr == v
+        if islandTokenAt(body) >= 0: checkpoint("U+" & toHex(cp, 4) & " left the id in " & body)
+
+  test "property: escapeIsland's output never holds the island's id, case-folded, and decodes to the same value":
+    # Half the values are built AROUND the id: each case variant, with nothing, one of
+    # the code points in `breaks`, or JSON's \b (U+0008) between its `b` and `t`, inside random
+    # context. The rest are random over the same alphabet. The guard below proves the
+    # generated set carries the id, so the property cannot pass vacuously.
+    let breaks = @["", $Rune(0x8B), $Rune(0x9B), $Rune(0x200B), $Rune(0x202B), $Rune(0xE000B), $char(8)]
+    let bs = @["b", "B"]
+    let ts = @["t-data", "T-DATA", "t-Data", "T-dAtA"]
+    let alphabet = @["b", "B", "t", "T", "-", "d", "D", "a", "A", "x", " ", "\\", $char(8),
+                     $Rune(0x8B), $Rune(0x9B), $Rune(0x200B), $Rune(0x202B), $Rune(0xE000B),
+                     "<", "&", "@"]
+    var seed = 12345'u32
+    proc next(m: int): int =
+      seed = seed * 1103515245'u32 + 12345'u32
+      int((seed shr 16) mod uint32(m))
+    var held, wrong, bearing = 0
+    var perBreak = newSeq[int](breaks.len)
+    for n in 0 ..< 20000:
+      var v = ""
+      for k in 0 ..< next(6): v.add alphabet[next(alphabet.len)]
+      if n mod 2 == 0:
+        let b = next(breaks.len)
+        v.add bs[next(bs.len)] & breaks[b] & ts[next(ts.len)]
+        inc perBreak[b]
+        for k in 0 ..< next(6): v.add alphabet[next(alphabet.len)]
+      if "t-data" in v.toLowerAscii: inc bearing
+      let body = escapeIsland($(%*{"s": v}))
+      if islandTokenAt(body) >= 0: inc held
+      if parseJson(body)["s"].getStr != v: inc wrong
+    check bearing >= 10000                       # anti-vacuity: the id is generated
+    for b in 0 ..< breaks.len: check perBreak[b] >= 1000
+    check held == 0
+    check wrong == 0
+
+  test "escapeIsland is linear: a value full of the id at 1x and 4x, and 10 MB within a bound":
+    let unit = "b" & $Rune(0x200B) & "t-data bt-data BT-DATA "
+    proc timed(copies: int): float =
+      let v = unit.repeat(copies)
+      let t0 = epochTime()
+      let body = escapeIsland($(%*{"s": v}))
+      result = epochTime() - t0
+      check islandTokenAt(body) < 0
+    let one = timed(40_000)
+    let four = timed(160_000)
+    check four < 8.0 * max(one, 0.001)
+    if four >= 8.0 * max(one, 0.001): checkpoint("1x " & $one & "s, 4x " & $four & "s")
+    let big = timed(10_000_000 div unit.len)     # about 10 MB
+    check big < 30.0
+    checkpoint("10 MB in " & $big & "s; 1x " & $one & "s, 4x " & $four & "s")
+
+  test "a page still holding the token is refused, naming the byte and the bytes there":
+    let html = "<html><body><main><div id=\"bt&#45;data\"></div></main></body></html>"
+    var msg = ""
+    try: discard withIsland(html, data)
+    except ValueError as e: msg = e.msg
+    check ("token at byte " & $html.find("bt&#45;data")) in msg
+    check "bt&#45;data" in msg
+
+suite "the head tags escape the attribute value they carry":
+  # canonicalLink and robotsMeta write their value into a double-quoted attribute, so
+  # each of `&`, `<`, `>` and `"` is written as its entity and the value cannot end
+  # the attribute or the tag.
+  test "canonicalLink escapes & < > and the double quote":
+    check canonicalLink("https://blocktracer.org/x\"><script>&y") ==
+      "<link rel=\"canonical\" href=\"https://blocktracer.org/x&quot;&gt;&lt;script&gt;&amp;y\">"
+
+  test "robotsMeta escapes & < > and the double quote":
+    check robotsMeta("noindex\" onload=\"<x>&") ==
+      "<meta name=\"robots\" content=\"noindex&quot; onload=&quot;&lt;x&gt;&amp;\">"
+
+  test "NEGATIVE CONTROL: a value with none of them is written as it is":
+    check canonicalLink("https://blocktracer.org/eth/tx/0xab") ==
+      "<link rel=\"canonical\" href=\"https://blocktracer.org/eth/tx/0xab\">"
+    check robotsMeta("noindex,follow") == "<meta name=\"robots\" content=\"noindex,follow\">"
 
 suite "M5c — the new /idx + entry-page assertions bite":
   proc freshIdx(name: string): string =
@@ -839,13 +1285,29 @@ suite "M5b — malformed trees fail conformance":
     var mp = ""
     for p in walkDirRec(d / "t"):
       if p.endsWith("manifest.json"): mp = p; break
-    let n = parseFile(mp)
-    # Delete the bundle the manifest recommends, leaving the reference dangling.
-    for codeHash, _ in n["sourceBundles"]:
-      removeDir(d / "src" / DemoChain / codeHash)
+    var n = parseFile(mp)
+    # Name a bundle for a class nothing published. The class is not one the
+    # transaction ran, so the display decision and the trace's address are
+    # unchanged and the manifest is still the one the validator reaches.
+    n["sourceBundles"]["0x" & repeat("e", 64)] = %("sha1:" & repeat("0", 40))
+    writeFile(mp, n.pretty & "\n")
     let errs = validateTree(d)
     check errs.len > 0
     check errs.anyIt("with no published" in it)
+
+  test "a trace whose class lost its source pointer is not at the address it was written to":
+    # Deleting the class's pointer and bundle changes the display decision the
+    # pointers give (Trace-Artifacts.md §2.1a), so the address a reader derives no
+    # longer holds the trace that was published for the old decision.
+    let d = freshDemo("neg-bundle-withdrawn")
+    var mp = ""
+    for p in walkDirRec(d / "t"):
+      if p.endsWith("manifest.json"): mp = p; break
+    let n = parseFile(mp)
+    for codeHash, _ in n["sourceBundles"]:
+      removeDir(d / "src" / DemoChain / codeHash)
+    let errs = validateTree(d)
+    check errs.anyIt("no trace is published at" in it)
 
   test "a source bundle whose pointer dangles fails":
     let d = freshDemo("neg-bundle-pointer")
@@ -853,8 +1315,12 @@ suite "M5b — malformed trees fail conformance":
     for p in walkDirRec(d / "src"):
       if p.endsWith("current.json"): cp = p; break
     check cp.len > 0
+    # The pointer still names one bundle by both its id and its path (a pointer whose
+    # two names disagree is refused for that instead), and that bundle is absent.
     var n = parseFile(cp)
-    n["bundle"] = %("src/" & DemoChain & "/nope/deadbeef.json")
+    let codeHash = cp.parentDir.extractFilename
+    n["sourceBundleId"] = %("sha1:" & "deadbeef".repeat(5))
+    n["bundle"] = %("src/" & DemoChain & "/" & codeHash & "/" & "deadbeef".repeat(5) & ".json")
     writeFile(cp, n.pretty & "\n")
     let errs = validateTree(d)
     check errs.len > 0
@@ -870,15 +1336,132 @@ suite "M5b — malformed trees fail conformance":
     check bp.len > 0
     var n = parseFile(bp)
     n["sources"]["src/shield.nr"]["content"] = %""
-    writeFile(bp, n.pretty & "\n")
+    # The bundle is re-published as a producer would publish it: under the id of its
+    # new bytes, with every object that named the old id naming the new one, and its
+    # trace moved to the address the new display decision derives. So the edit
+    # reaches the content rule, and not the rule that a bundle is the bytes its id
+    # names (SEC-962) or the rule that a trace is at its derived address.
+    let bytes = n.pretty & "\n"
+    let oldId = bp.splitFile.name
+    let newId = toLowerAscii($secureHash(bytes))
+    removeFile(bp)
+    writeFile(bp.parentDir / (newId & ".json"), bytes)
+    var traceDir = ""
+    for p in walkDirRec(d):
+      if p.endsWith(".json"):
+        let text = readFile(p)
+        if oldId in text:
+          writeFile(p, text.replace(oldId, newId))
+          if p.endsWith("/manifest.json") and (d / "t") in p: traceDir = p.parentDir
+    check traceDir.len > 0
+    const Moved = "no trace is published at "
+    for e in validateTree(d):
+      let at = e.find(Moved)
+      if at >= 0:
+        let target = d / e[at + Moved.len .. ^1].split(',')[0]
+        if not dirExists(target):
+          createDir(target.parentDir)
+          moveDir(traceDir, target)
+          break
     let errs = validateTree(d)
     check errs.len > 0
+    if not errs.anyIt("has empty content" in it): checkpoint(errs.join("\n"))
     check errs.anyIt("has empty content" in it)
+    check not errs.anyIt("not to its sourceBundleId" in it)
 
 suite "contract version wiring":
   test "the artifact-schema constant is in lock-step with version.nim":
-    check ArtifactSchemaVersion == 1
+    check ArtifactSchemaVersion == 3
     check ContractVersion == 1
+
+# ═══════════════════════════════════════════════════════════════════════════
+# `displayDecisionId`, the last input of `traceArtifactId` (Trace-Artifacts.md
+# §2.1a). The vectors are a shared fixture: the client's tests read the same file
+# (client/tests/test_chain_viewmodels.nim), so the producer and the client are
+# held to one set of values rather than each to its own.
+# ═══════════════════════════════════════════════════════════════════════════
+
+const DisplayDecisionVectors = currentSourcePath().parentDir /
+  "fixtures" / "display-decision-vectors.json"
+
+suite "display decision — the shared vectors and the trace address":
+  test "every shared vector derives its stated id":
+    let vs = parseFile(DisplayDecisionVectors)["vectors"]
+    check vs.len == 3
+    for v in vs:
+      var pairs: seq[DisplayDecisionPair]
+      for p in v["pairs"]: pairs.add (codeHash: p[0].getStr, sourceBundleId: p[1].getStr)
+      let got = deriveDisplayDecisionId(pairs)
+      checkpoint v["name"].getStr & ": " & got
+      check got == v["displayDecisionId"].getStr
+
+  test "the empty decision is the SHA-256 of the prefix alone":
+    check DisplayDecisionPrefix == "blocktracer/display-decision/v1\n"
+    check deriveDisplayDecisionId([]) ==
+      "sha256:fee83f59a5f5546e2b60f3c9a2def642709ba86b876d46787437fbfd6767198e"
+
+  test "the input order does not change the id":
+    let a = (codeHash: "0x01", sourceBundleId: "sha1:aa")
+    let b = (codeHash: "0x02", sourceBundleId: "sha1:bb")
+    check deriveDisplayDecisionId([a, b]) == deriveDisplayDecisionId([b, a])
+
+  test "a tab or a newline in a pair, or a class named twice, is refused":
+    expect DisplayDecisionError:
+      discard deriveDisplayDecisionId([(codeHash: "0x01\t", sourceBundleId: "sha1:aa")])
+    expect DisplayDecisionError:
+      discard deriveDisplayDecisionId([(codeHash: "0x01", sourceBundleId: "sha1:a\na")])
+    expect DisplayDecisionError:
+      discard deriveDisplayDecisionId([(codeHash: "0x01", sourceBundleId: "sha1:aa"),
+                                       (codeHash: "0x01", sourceBundleId: "sha1:bb")])
+
+  test "the decision is an input of the trace address, and the same one gives the same address":
+    let none = deriveDisplayDecisionId([])
+    let one = deriveDisplayDecisionId([(codeHash: "0x01", sourceBundleId: "sha1:aa")])
+    let t0 = deriveTraceArtifactId("exec-1", "evm", "sha1:b", "sha1:p", "ctfs/v1", none)
+    check t0 == deriveTraceArtifactId("exec-1", "evm", "sha1:b", "sha1:p", "ctfs/v1", none)
+    check t0 != deriveTraceArtifactId("exec-1", "evm", "sha1:b", "sha1:p", "ctfs/v1", one)
+    check t0.len == 26
+
+  test "BLAKE3 matches the reference program at every length where it takes another path":
+    # The values are b3sum 1.8.5's, over the input of the official test vectors: byte i is
+    # i mod 251. One block and two, one chunk and two, whole and unbalanced trees.
+    for (n, want) in {
+      0: "af1349b9f5f9a1a6a0404dea36dcc9499bcb25c9adc112b7cc9a93cae41f3262",
+      1: "2d3adedff11b61f14c886e35afa036736dcd87a74d27b5c1510225d0f592e213",
+      63: "e9bc37a594daad83be9470df7f7b3798297c3d834ce80ba85d6e207627b7db7b",
+      64: "4eed7141ea4a5cd4b788606bd23f46e212af9cacebacdc7d1f4c6dc7f2511b98",
+      65: "de1e5fa0be70df6d2be8fffd0e99ceaa8eb6e8c93a63f2d8d1c30ecb6b263dee",
+      1023: "10108970eeda3eb932baac1428c7a2163b0e924c9a9e25b35bba72b28f70bd11",
+      1024: "42214739f095a406f3fc83deb889744ac00df831c10daa55189b5d121c855af7",
+      1025: "d00278ae47eb27b34faecf67b4fe263f82d5412916c1ffd97c8cb7fb814b8444",
+      2048: "e776b6028c7cd22a4d0ba182a8bf62205d2ef576467e838ed6f2529b85fba24a",
+      2049: "5f4d72f40d7a5f82b15ca2b2e44b1de3c2ef86c426c95c1af0b6879522563030",
+      3073: "7124b49501012f81cc7f11ca069ec9226cecb8a2c850cfe644e327d22d3e1cd3",
+      5121: "628bd2cb2004694adaab7bbd778a25df25c47b9d4155a55f8fbd79f2fe154cff",
+      102400: "bc3e3d41a1146b069abffad3c0d44860cf664390afce4d9661f7902e7943e085"}:
+      var input = newString(n)
+      for i in 0 ..< n: input[i] = char(i mod 251)
+      var got = ""
+      for b in blake3(input): got.add toHex(b).toLowerAscii
+      checkpoint $n
+      check got == want
+
+  test "the trace address is the §2.1 preimage, field for field":
+    # Computed independently of this package, from the spec's text alone:
+    # base32(BLAKE3("blocktracer/trace/v1" ␟ "3" ␟ exec ␟ recorder ␟ build ␟
+    # profile ␟ schema ␟ displayDecisionId))[0..25] with the reference program b3sum,
+    # and SHA-1 over "1" with no decision for version 1.
+    check deriveTraceArtifactId("exec-1", "evm", "sha1:b", "sha1:p", "ctfs/v1",
+                                deriveDisplayDecisionId([])) ==
+      "nytr5i5cawnidiinyclcxo65ap"
+    check deriveTraceArtifactIdV1("exec-1", "evm", "sha1:b", "sha1:p", "ctfs/v1") ==
+      "h5fru53nt6qoufit3du57qwns7"
+
+  test "a version 1 address can still be derived, and it is not a current one":
+    let v1 = deriveTraceArtifactIdV1("exec-1", "evm", "sha1:b", "sha1:p", "ctfs/v1")
+    check v1.len == 26
+    for d in [deriveDisplayDecisionId([]), ""]:
+      check v1 != deriveTraceArtifactId("exec-1", "evm", "sha1:b", "sha1:p", "ctfs/v1", d)
 
 # ═══════════════════════════════════════════════════════════════════════════
 # The §5 hash index, once it stopped being hex-only.
@@ -1736,3 +2319,35 @@ suite "§5 hash index — keying per identifier shape":
     check identifierKindOf(hkBlock) == KindBlock
     check identifierKindOf(hkAddress) == KindAddress
     check identifierKindOf(0) == ""
+
+# ---------------------------------------------------------------------------
+# A BUNDLE IS THE BYTES ITS ID NAMES (SEC-962). A source pointer names a bundle by its
+# `sourceBundleId` and by its path; the validator hashes the bytes at the path and
+# refuses, naming the pointer, a bundle that does not hash to the id. The subject is a
+# real demo tree with one bundle altered by one byte after it was written.
+# ---------------------------------------------------------------------------
+
+suite "a source bundle's bytes hash to the id its pointer names":
+  test "CONTROL: every demo bundle hashes to its id, and the tree validates":
+    let outDir = tmp("bundle-bytes-ok")
+    discard generate(DemoConfig(outDir: outDir, seed: "bundle-bytes",
+      traceFixturePath: fixture, traceSourcesDir: sourcesDir))
+    check validateTree(outDir).len == 0
+
+  test "a bundle altered after it was written is refused, naming its pointer and id":
+    let outDir = tmp("bundle-bytes-bad")
+    discard generate(DemoConfig(outDir: outDir, seed: "bundle-bytes",
+      traceFixturePath: fixture, traceSourcesDir: sourcesDir))
+    var pointerRel, bundleRel, id = ""
+    for p in walkDirRec(outDir / "src"):
+      if p.endsWith("/current.json"):
+        let cur = parseJson(readFile(p))
+        if cur{"bundle"}.getStr.len > 0:
+          pointerRel = p.relativePath(outDir)
+          bundleRel = cur["bundle"].getStr
+          id = cur["sourceBundleId"].getStr
+          break
+    check pointerRel.len > 0
+    writeFile(outDir / bundleRel, readFile(outDir / bundleRel) & " ")
+    let errs = validateTree(outDir)
+    check errs.anyIt(pointerRel in it and ("not to its sourceBundleId " & id) in it)

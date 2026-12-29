@@ -189,6 +189,18 @@ function stripComment(s) {
  *                                 the reader are distinguishable: a constant this map does
  *                                 not hold leaves the path unresolved and the walk says so.
  */
+// A SNAPSHOT FILE PARSED AS JSON: `parseJson(readFile(P))`, or `parseJson(readStated(snapPath, txHash,
+// P, …))`, the reader's read that also checks the bytes against the digest the row states
+// (S5-CONTAINER-BYTES, ingest.nim `readStated`). Either way `P` is the path, and the match's [1].
+const SNAPSHOT_FILE_READ = [
+  /parseJson\(\s*readFile\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)\s*\)/,
+  /parseJson\(\s*readStated\(\s*[A-Za-z_][A-Za-z0-9_]*\s*,\s*[A-Za-z_][A-Za-z0-9_]*\s*,\s*([A-Za-z_][A-Za-z0-9_.]*)\s*,/,
+];
+function snapshotFileRead(rhs) {
+  for (const re of SNAPSHOT_FILE_READ) { const m = re.exec(rhs); if (m) return m; }
+  return null;
+}
+
 export function extractReaderContract(text, rootFile = 'snapshot.json', rootContainer = 'snapshot',
                                       consts = {}) {
   const lines = text.split('\n');
@@ -373,7 +385,7 @@ export function extractReaderContract(text, rootFile = 'snapshot.json', rootCont
       const name = m[1]; const rhs = m[2].trim();
       const pm = /^cfg\.snapshotDir\s*\/(.+)$/.exec(rhs);
       if (pm) { pathVars.set(name, pm[1].trim()); scope.push({ name, scopeIndent: ind, containers: null, literals: null }); continue; }
-      const pj = /parseJson\(\s*readFile\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)\s*\)/.exec(rhs);
+      const pj = snapshotFileRead(rhs);
       if (pj) {
         // A `parseJson(readFile(P))` whose `P` is NOT a snapshot-relative path is a read of
         // the OUTPUT tree or of a tool's own state and is none of this contract's business.
@@ -406,7 +418,7 @@ export function extractReaderContract(text, rootFile = 'snapshot.json', rootCont
         !/^\s*(let|var|const|proc|func|template|while|for|return|result|case|of|import)\b/.test(single)) {
       const name = m[1]; const rhs = m[2].trim();
       const b = lookup(name);
-      const pj = /parseJson\(\s*readFile\(\s*([A-Za-z_][A-Za-z0-9_.]*)\s*\)\s*\)/.exec(rhs);
+      const pj = snapshotFileRead(rhs);
       if (b && pj) {
         const cid = pathVars.has(pj[1]) ? containerIdForPath(pathVars.get(pj[1])) : null;
         if (cid) b.containers = new Set([...(b.containers ?? []), cid]);

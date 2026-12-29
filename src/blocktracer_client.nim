@@ -4,7 +4,7 @@
 ## consumer may use is re-exported here; anything not re-exported is private
 ## and may change without a version bump. `ci/test/client-sdk-boundary.sh`
 ## fails the build when a declared consumer reaches past it, which is the
-## enforcement [Client-SDK.md](../../codetracer-specs/BlockTracer/Client-SDK.md)
+## enforcement the Client SDK specification's
 ## §1.1 asks for — "a rule that depends on someone remembering it is not a
 ## boundary".
 ##

@@ -11,18 +11,28 @@ export function restBaseFor(node) {
   return String(node).replace(/\/+$/, '').replace(/\/v1$/, '');
 }
 
-/** GET `<base>/v1<path>` as JSON; a non-200 is an error naming the path and the answer. */
-export async function restGet(base, path, { fetchImpl = fetch, retries = 6 } = {}) {
+/**
+ * GET `<base>/v1<path>` and return the answer as it came: `{ status, text }`. A 429 or a 5xx
+ * (other than 599) is retried, the rest are returned, so a caller that must tell a pruned
+ * version (410) from an absent one (404) can read the status instead of an error message.
+ */
+export async function restAnswer(base, path, { fetchImpl = fetch, retries = 6 } = {}) {
   for (let attempt = 0; ; attempt++) {
     const res = await fetchImpl(`${base}/v1${path}`, { headers: { accept: 'application/json' } });
     const text = await res.text();
-    if (res.status === 200) return JSON.parse(text);
     if ((res.status === 429 || res.status >= 500) && res.status !== 599 && attempt < retries) {
       await new Promise((ok) => setTimeout(ok, res.status === 429 ? 30_000 : 3_000));
       continue;
     }
-    throw new Error(`GET ${base}/v1${path} answered ${res.status}: ${text.slice(0, 300)}`);
+    return { status: res.status, text };
   }
+}
+
+/** GET `<base>/v1<path>` as JSON; a non-200 is an error naming the path and the answer. */
+export async function restGet(base, path, opts = {}) {
+  const { status, text } = await restAnswer(base, path, opts);
+  if (status === 200) return JSON.parse(text);
+  throw new Error(`GET ${base}/v1${path} answered ${status}: ${text.slice(0, 300)}`);
 }
 
 /** The ledger info: tip and the node's retention boundary, as integers where they fit. */

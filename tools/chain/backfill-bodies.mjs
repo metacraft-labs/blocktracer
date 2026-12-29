@@ -81,6 +81,8 @@
 
 import { writeFileSync, mkdirSync, existsSync, readFileSync } from 'node:fs';
 import { join, resolve, sep } from 'node:path';
+import { PINNED_NETWORK_CONFIG, readNetworkConfig, storeBases, allowStoreHostsFromArgv }
+  from './lib/aztec-network-config.mjs';
 
 // ── the verifier, which is the whole point ──────────────────────────────────
 
@@ -289,8 +291,8 @@ const from = Number(arg('from', undefined));
 const to = Number(arg('to', undefined));
 const endpoint = arg('url', 'https://aztec.drpc.org');
 const network = arg('network', 'mainnet');
-const configRef = arg('config',
-  'https://raw.githubusercontent.com/AztecProtocol/networks/main/network_config.json');
+const configRef = arg('config', PINNED_NETWORK_CONFIG);
+const allowStoreHosts = allowStoreHostsFromArgv(argv);
 const saveDir = arg('save', '');
 const reportPath = arg('report', '');
 const concurrency = Math.max(1, Number(arg('concurrency', 4)));
@@ -334,12 +336,8 @@ const log = (...a) => { if (!quiet) console.error(...a); };
 // ── 1. the store's base URL, from the published network config ──────────────
 
 async function readConfig(ref) {
-  if (/^https?:/.test(ref)) {
-    const res = await fetch(ref);
-    if (!res.ok) throw new Error(`network_config.json: HTTP ${res.status} from ${ref}`);
-    return await res.json();
-  }
-  return JSON.parse(readFileSync(ref, 'utf8'));
+  try { return await readNetworkConfig(ref); }
+  catch (e) { throw new Error(`network_config.json: ${e.message}`); }
 }
 
 // An enumeration-only pass never speaks to the store, so an unreachable network
@@ -352,7 +350,12 @@ try {
   if (!enumerateOnly) throw e;
   configError = e.message;
 }
-const bases = config?.[network]?.txCollectionFileStoreUrls;
+// Every base is checked against the store allow-list, and one refused host refuses them
+// all (lib/aztec-network-config.mjs). Fail closed: this exits, it does not fall back.
+let bases;
+try { bases = config ? storeBases(config, network, { allowHosts: allowStoreHosts }) : undefined; }
+catch (e) { console.error(e.message); process.exit(1); }
+if (Array.isArray(bases) && bases.length === 0) bases = undefined;
 if (!enumerateOnly && (!Array.isArray(bases) || bases.length === 0)) {
   console.error(`refusing: ${configRef} declares no txCollectionFileStoreUrls for `
               + `network "${network}". The location is a configuration fact and this `
@@ -695,7 +698,7 @@ async function raw(url) {
   for (let attempt = 0; ; attempt++) {
     let res;
     try {
-      res = await fetch(url);
+      res = await fetch(url, { redirect: 'error' });
     } catch (e) {
       if (attempt >= 3) return { status: 0, bytes: null, error: e.message };
       await sleep(250 * 2 ** attempt + Math.random() * 250);

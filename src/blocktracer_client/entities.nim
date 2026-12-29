@@ -2,7 +2,7 @@
 ##
 ## A transaction is assembled from the three layers the contract separates and
 ## never merges on the producer side
-## ([Static-Site-Architecture.md](../../../codetracer-specs/BlockTracer/Static-Site-Architecture.md)
+## (the static-site architecture specification,
 ## §2.3, §2.3a, §2.3b):
 ##
 ##   1. `/d/{chain}/tx/**`            immutable facts, permanent
@@ -15,11 +15,25 @@
 ## pointer object cached across a navigation is the classic explorer bug §5.1
 ## names.
 
-import std/[algorithm, json, sets, strutils, tables]
+import std/[algorithm, json, sequtils, sets, strutils, tables]
 import ./store
 import ./paths
 import ./decode
 import ./session
+# The rule's scope table, read at compile time (no I/O); the same module the SDK's
+# `sources.nim` and the producers judge with.
+import ../blocktracer/chain/source_display
+# Which version of a transaction's record to read, and what the record adds to its facts.
+# Exported here and not from `./paths`: no path is computed with them, and the module
+# hashes, which the browser's path entry point must not carry.
+import ../blocktracer/contract/trace_record
+export traceVersionOf, withReplay, addsReplay
+
+proc sourceDisplayJudges*(s: ChainSession): bool =
+  ## Whether the source-display rule judges this chain: its slug, the instruction set
+  ## its registry row declares, or the recorder it pins (`sourceDisplayInScope`).
+  sourceDisplayInScope(s.chain, (if s.hasPin: s.pin.recorder.id else: ""),
+                       (if s.profile.vm.stated: @[s.profile.vm.instructionSet] else: @[]))
 
 # ---------------------------------------------------------------------------
 # Generation-scoped objects a root LISTS, possibly under an earlier generation
@@ -42,7 +56,8 @@ proc readTxState*(store: ObjectStore, session: ChainSession, txHash: string,
   ## The `{canonical, finality, …}` state of one transaction in this generation.
   ##
   ## When the root lists per-epoch shards, the transaction's shard is the one
-  ## for `epochOf(height)`; a caller that does not know the height lets this
+  ## for `epochOf(height)`, or the nearest one that has it (`nearestEpochs`);
+  ## a caller that does not know the height lets this
   ## read the transaction's facts for it (one read). Otherwise the
   ## per-transaction object, as every older generation publishes it.
   var shards = initTable[int, string]()
@@ -56,15 +71,27 @@ proc readTxState*(store: ObjectStore, session: ChainSession, txHash: string,
       if f.found and f.error.len == 0 and f.node.kind == JObject:
         let o = f.node{"order"}
         if o != nil and o.kind == JObject: h = o{"height"}.getInt(-1)
-    if h >= 0 and epochOf(h) in shards:
-      let s = store.getJson(shards[epochOf(h)])
-      if not s.found or s.error.len > 0: return s
+    if h >= 0:
       let key = txStateKey(session.identifierEncoding, txHash)
-      let st = s.node{"states"}{key}
-      if st == nil or st.kind != JObject: return JsonResponse(found: false)
-      return JsonResponse(found: true, node: st)
+      for e in nearestEpochs(toSeq(shards.keys), epochOf(h)):
+        let s = store.getJson(shards[e])
+        if not s.found or s.error.len > 0: return s
+        let st = s.node{"states"}{key}
+        if st != nil and st.kind == JObject: return JsonResponse(found: true, node: st)
+      return JsonResponse(found: false)
   store.getJson(txStatePath(session.chain, session.generation, txHash,
                             session.identifierEncoding))
+
+proc withdrawPromise(s: var TraceSelection) =
+  ## A transaction that no block of this generation holds: what its record says of a trace on
+  ## its way, or of one nobody made yet, is no longer so. The record is immutable, so its
+  ## reader says it.
+  proc fix(e: var ExecTrace) =
+    if e.refusalReason notin ["trace-pending", "not-attempted"]: return
+    e.refusalReason = "block-replaced"      # a reader's word, in no record (`viewutil.absenceKind`)
+    e.reason = "The block that held this transaction was replaced, so no trace is shown for it here."
+  if s.hasSingle: s.singleTrace.fix
+  for e in s.executions.mitems: e.fix
 
 type
   ReadOutcome* = enum
@@ -89,6 +116,12 @@ type
     hasState*: bool
     canonical*: bool
     finality*: string
+    sourceWithheld*: string
+      ## Why this generation shows none of the transaction's classes at source level,
+      ## from its txstate (Source-Resolution §4.4), or "" when it may show them. Where
+      ## the rule judges the chain a missing statement is a doubt, and reads as
+      ## `SourceWithheldUnstated`. It is display state and changes per generation, so
+      ## it is never read from the immutable facts.
     hasSelection*: bool
     selection*: TraceSelection
 
@@ -224,6 +257,52 @@ proc blockRefsNewestFirst*(store: ObjectStore,
         "memo outside a whole-site export.")
     blockRefMemo[memoKey] = result
 
+# ── ONE WALK PER GENERATION, FOR THE CURSOR PAGES ───────────────────────────
+#
+# `blocksFrom` and `txsFrom` each asked for the list above and then checked
+# every row's parent with `parentHash in indexed` over a `seq` of the whole
+# chain, and skipped to their cell by scanning the list from the head. One page
+# was therefore O(chain), and a render that walks every page to exhaustion
+# (`staticRoutes`, and a render pack with `prevHead -1`) was O(chain²):
+# MEASURED on the aztec-testnet opening (110,841 blocks, 2026-12-16), the
+# enumeration ran ~2,500 heights a minute and wrote no page for over an hour.
+# The memo above was ON for the whole-site export but never for the pack.
+#
+# `blockWalk` is the list AND its hash set, built once and shared by reference,
+# so a page costs O(page): a binary search to its cell, a set lookup per parent.
+# It caches under exactly the gate and key `blockRefMemo` uses, because it is the
+# same fact (a sealed generation's block list) in a second shape.
+type
+  BlockWalk* = ref object
+    refs*: seq[BlockRef]          ## newest first, as `blockRefsNewestFirst`
+    hashes*: HashSet[string]      ## every hash in `refs`
+
+var blockWalkMemo: TableRef[string, BlockWalk] = nil
+
+proc blockWalk*(store: ObjectStore, session: ChainSession): BlockWalk =
+  let memoKey =
+    if blockRefMemo != nil: store.name & "\0" & session.chain & "\0" & session.generation
+    else: ""
+  if memoKey.len > 0 and blockWalkMemo != nil and blockWalkMemo.hasKey(memoKey):
+    return blockWalkMemo[memoKey]
+  result = BlockWalk(refs: blockRefsNewestFirst(store, session))
+  result.hashes = initHashSet[string](result.refs.len * 2)
+  for b in result.refs: result.hashes.incl b.hash
+  if memoKey.len > 0:
+    if blockWalkMemo == nil: blockWalkMemo = newTable[string, BlockWalk]()
+    blockWalkMemo[memoKey] = result   # bounded by `blockRefMemo`'s gate above
+
+proc firstAtOrBelow*(w: BlockWalk, top: int): int =
+  ## The index of the first ref whose height is `<= top` (`refs.len` if none).
+  ## `refs` is sorted by height, descending, so this is where a walk from the
+  ## head that skips `height > top` would start.
+  var lo = 0
+  var hi = w.refs.len
+  while lo < hi:
+    let mid = (lo + hi) div 2
+    if w.refs[mid].height > top: lo = mid + 1 else: hi = mid
+  lo
+
 proc canonicalHashAtHeight*(store: ObjectStore, session: ChainSession,
                             height: int): string =
   ## The hash this generation's height map gives for `height`, or `""`.
@@ -295,14 +374,43 @@ proc transaction*(store: ObjectStore, session: ChainSession,
     v.hasState = true
     v.canonical = st.node{"canonical"}.getBool
     v.finality = st.node{"finality"}.getStr
+    # THE BLOCK THAT HOLDS IT NOW is the state's to say (a generation published before
+    # the member existed states none, and the facts' own stands).
+    let now = st.node{"inclusion"}
+    if v.facts.order.kind == tokBlockIndex and now != nil and now.kind == JObject:
+      let blockHash = now{"block"}.getStr
+      let height = now{"height"}.getInt(-1)
+      let index = now{"index"}.getInt(-1)
+      if blockHash.len == 0 or height < 0 or index < 0:
+        return TransactionResult(outcome: roMalformed,
+          reason: "the state of " & txHash & " names no whole inclusion")
+      v.facts.order = TxOrder(kind: tokBlockIndex, obBlock: blockHash,
+                              obHeight: height, obIndex: index)
+  # WHETHER ANY CLASS OF THIS TRANSACTION MAY BE SHOWN AT SOURCE LEVEL: only where the
+  # txstate says null. A reason, an absent member or an absent state withholds them all.
+  if sourceDisplayJudges(session):
+    v.sourceWithheld = sourceWithheldMember(if v.hasState: st.node else: nil)
 
   let ov = store.getJson(
-    traceSelectionPath(session.chain, session.traceSelectionVersion, txHash,
-                       session.identifierEncoding))
+    traceSelectionPath(session.chain,
+                       traceVersionOf((if v.hasState: st.node else: nil),
+                                      session.traceSelectionVersion),
+                       txHash, session.identifierEncoding))
+  # A state entry that names a version of its own promises a record there: another one is
+  # never tried, and none at all is an error, not a transaction without a trace.
+  if (not ov.found or ov.error.len > 0) and v.hasState and st.node{"traceVersion"} != nil:
+    return TransactionResult(outcome: roMalformed,
+      reason: "the state of " & txHash & " names a trace record that cannot be read")
   if ov.found and ov.error.len == 0:
     try:
       v.selection = decodeTraceSelection(ov.node)
       v.hasSelection = true
+      if not st.found and st.error.len == 0: v.selection.withdrawPromise
+      # What the replay established, where the record says it (`contract/trace_record`).
+      if addsReplay(ov.node):
+        let own = decodeTransactionFacts(withReplay(f.node, ov.node))
+        v.facts.native = own.native
+        v.facts.codeEdges = own.codeEdges
     except ContractDecodeError as e:
       return TransactionResult(outcome: roMalformed, reason: e.msg)
 

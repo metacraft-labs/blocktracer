@@ -1,0 +1,430 @@
+{
+ "format": "blocktracer/aptos-endpoint-horizon@1",
+ "measuredAt": "2026-12-18T14:09:15.811Z",
+ "tolerance": 0.05,
+ "prestate": "/accounts/0x1/resource/0x1::account::Account?ledger_version=<V-1>",
+ "ladder": {
+  "archiveHead": {
+   "version": 8557460873,
+   "timestampUs": 1797602923618852
+  },
+  "rungs": [
+   {
+    "name": "1h",
+    "ageSeconds": 3600,
+    "height": 1261026527,
+    "version": 8556933907,
+    "timestampUs": 1797599637445077,
+    "searchReads": 3
+   },
+   {
+    "name": "1d",
+    "ageSeconds": 86400,
+    "height": 1258717164,
+    "version": 8543662135,
+    "timestampUs": 1797516550498157,
+    "searchReads": 6
+   },
+   {
+    "name": "7d",
+    "ageSeconds": 604800,
+    "height": 1244893057,
+    "version": 8463574406,
+    "timestampUs": 1796997212464939,
+    "searchReads": 5
+   },
+   {
+    "name": "14d",
+    "ageSeconds": 1209600,
+    "height": 1229249474,
+    "version": 8354160956,
+    "timestampUs": 1796393748234544,
+    "searchReads": 5
+   },
+   {
+    "name": "30d",
+    "ageSeconds": 2592000,
+    "height": 1192317547,
+    "version": 8106235284,
+    "timestampUs": 1794994572905619,
+    "searchReads": 4
+   },
+   {
+    "name": "180d",
+    "ageSeconds": 15552000,
+    "height": 846667557,
+    "version": 5848759728,
+    "timestampUs": 1782047595465912,
+    "searchReads": 6
+   },
+   {
+    "name": "1y",
+    "ageSeconds": 31536000,
+    "height": 537961924,
+    "version": 3957103452,
+    "timestampUs": 1766375481457367,
+    "searchReads": 4
+   },
+   {
+    "name": "2y",
+    "ageSeconds": 63072000,
+    "height": 266284638,
+    "version": 2065260188,
+    "timestampUs": 1734518143467927,
+    "searchReads": 4
+   },
+   {
+    "name": "genesis+1M",
+    "version": 1000000
+   }
+  ]
+ },
+ "endpoints": [
+  {
+   "name": "public-fullnode",
+   "url": "https://fullnode.mainnet.aptoslabs.com",
+   "measuredAt": "2026-12-18T14:09:04.889Z",
+   "head": {
+    "version": 8557463277,
+    "timestampUs": 1797602939651902,
+    "blockHeight": 1261119839
+   },
+   "selfReported": {
+    "oldestLedgerVersion": 8407663278,
+    "oldestBlockHeight": 1236129475
+   },
+   "window": {
+    "selfReportedOldest": 8407663278,
+    "servedAt": 8409161278,
+    "servedAnswer": {
+     "outcome": "served",
+     "status": 200,
+     "errorCode": null
+    },
+    "prunedAt": 8406165278,
+    "prunedAnswer": {
+     "outcome": "pruned",
+     "status": 410,
+     "errorCode": "version_pruned",
+     "oldestLedgerVersion": "8407663389",
+     "archivalEndpoint": "https://archive.mainnet.aptoslabs.com/v1"
+    },
+    "consistent": true,
+    "lowerBound": 148301999,
+    "upperBound": 151297999,
+    "servedSideTimestampUs": 1796672609073282,
+    "ageDaysAtLeast": 10.77
+   },
+   "rungs": [
+    {
+     "name": "1h",
+     "askedAt": 8556933906,
+     "depth": 529371,
+     "outcome": "served",
+     "status": 200,
+     "errorCode": null
+    },
+    {
+     "name": "1d",
+     "askedAt": 8543662134,
+     "depth": 13801143,
+     "outcome": "served",
+     "status": 200,
+     "errorCode": null
+    },
+    {
+     "name": "7d",
+     "askedAt": 8463574405,
+     "depth": 93888872,
+     "outcome": "served",
+     "status": 200,
+     "errorCode": null
+    },
+    {
+     "name": "14d",
+     "askedAt": 8354160955,
+     "depth": 203302322,
+     "outcome": "pruned",
+     "status": 410,
+     "errorCode": "version_pruned"
+    },
+    {
+     "name": "30d",
+     "askedAt": 8106235283,
+     "depth": 451227994,
+     "outcome": "pruned",
+     "status": 410,
+     "errorCode": "version_pruned"
+    },
+    {
+     "name": "180d",
+     "askedAt": 5848759727,
+     "depth": 2708703550,
+     "outcome": "pruned",
+     "status": 410,
+     "errorCode": "version_pruned"
+    },
+    {
+     "name": "1y",
+     "askedAt": 3957103451,
+     "depth": 4600359826,
+     "outcome": "pruned",
+     "status": 410,
+     "errorCode": "version_pruned"
+    },
+    {
+     "name": "2y",
+     "askedAt": 2065260187,
+     "depth": 6492203090,
+     "outcome": "pruned",
+     "status": 410,
+     "errorCode": "version_pruned"
+    },
+    {
+     "name": "genesis+1M",
+     "askedAt": 999999,
+     "depth": 8556463278,
+     "outcome": "pruned",
+     "status": 410,
+     "errorCode": "version_pruned"
+    }
+   ],
+   "deepestServed": "7d",
+   "control": {
+    "askedAt": 9557463277,
+    "status": 404,
+    "errorCode": "version_not_found",
+    "refused": true
+   }
+  },
+  {
+   "name": "public-api",
+   "url": "https://api.mainnet.aptoslabs.com",
+   "measuredAt": "2026-12-18T14:09:10.499Z",
+   "head": {
+    "version": 8557464115,
+    "timestampUs": 1797602945216380,
+    "blockHeight": 1261119968
+   },
+   "selfReported": {
+    "oldestLedgerVersion": 8407664127,
+    "oldestBlockHeight": 1236129613
+   },
+   "window": {
+    "selfReportedOldest": 8407664127,
+    "servedAt": 8409162127,
+    "servedAnswer": {
+     "outcome": "served",
+     "status": 200,
+     "errorCode": null
+    },
+    "prunedAt": 8406166127,
+    "prunedAnswer": {
+     "outcome": "pruned",
+     "status": 410,
+     "errorCode": "version_pruned",
+     "oldestLedgerVersion": "8407664228",
+     "archivalEndpoint": "https://archive.mainnet.aptoslabs.com/v1"
+    },
+    "consistent": true,
+    "lowerBound": 148301988,
+    "upperBound": 151297988,
+    "servedSideTimestampUs": 1796672613398400,
+    "ageDaysAtLeast": 10.77
+   },
+   "rungs": [
+    {
+     "name": "1h",
+     "askedAt": 8556933906,
+     "depth": 530209,
+     "outcome": "served",
+     "status": 200,
+     "errorCode": null
+    },
+    {
+     "name": "1d",
+     "askedAt": 8543662134,
+     "depth": 13801981,
+     "outcome": "served",
+     "status": 200,
+     "errorCode": null
+    },
+    {
+     "name": "7d",
+     "askedAt": 8463574405,
+     "depth": 93889710,
+     "outcome": "served",
+     "status": 200,
+     "errorCode": null
+    },
+    {
+     "name": "14d",
+     "askedAt": 8354160955,
+     "depth": 203303160,
+     "outcome": "pruned",
+     "status": 410,
+     "errorCode": "version_pruned"
+    },
+    {
+     "name": "30d",
+     "askedAt": 8106235283,
+     "depth": 451228832,
+     "outcome": "pruned",
+     "status": 410,
+     "errorCode": "version_pruned"
+    },
+    {
+     "name": "180d",
+     "askedAt": 5848759727,
+     "depth": 2708704388,
+     "outcome": "pruned",
+     "status": 410,
+     "errorCode": "version_pruned"
+    },
+    {
+     "name": "1y",
+     "askedAt": 3957103451,
+     "depth": 4600360664,
+     "outcome": "pruned",
+     "status": 410,
+     "errorCode": "version_pruned"
+    },
+    {
+     "name": "2y",
+     "askedAt": 2065260187,
+     "depth": 6492203928,
+     "outcome": "pruned",
+     "status": 410,
+     "errorCode": "version_pruned"
+    },
+    {
+     "name": "genesis+1M",
+     "askedAt": 999999,
+     "depth": 8556464116,
+     "outcome": "pruned",
+     "status": 410,
+     "errorCode": "version_pruned"
+    }
+   ],
+   "deepestServed": "7d",
+   "control": {
+    "askedAt": 9557464115,
+    "status": 404,
+    "errorCode": "version_not_found",
+    "refused": true
+   }
+  },
+  {
+   "name": "archive",
+   "url": "https://archive.mainnet.aptoslabs.com",
+   "measuredAt": "2026-12-18T14:09:15.811Z",
+   "head": {
+    "version": 8557464995,
+    "timestampUs": 1797602950845834,
+    "blockHeight": 1261120125
+   },
+   "selfReported": {
+    "oldestLedgerVersion": 0,
+    "oldestBlockHeight": 0
+   },
+   "window": {
+    "selfReportedOldest": 0,
+    "servedAt": 0,
+    "servedAnswer": {
+     "outcome": "served",
+     "status": 200,
+     "errorCode": null
+    },
+    "prunedAt": null,
+    "prunedAnswer": null,
+    "consistent": true,
+    "lowerBound": 8557464995,
+    "upperBound": 8557464995,
+    "servedSideTimestampUs": 0,
+    "ageDaysAtLeast": "genesis"
+   },
+   "rungs": [
+    {
+     "name": "1h",
+     "askedAt": 8556933906,
+     "depth": 531089,
+     "outcome": "served",
+     "status": 200,
+     "errorCode": null
+    },
+    {
+     "name": "1d",
+     "askedAt": 8543662134,
+     "depth": 13802861,
+     "outcome": "served",
+     "status": 200,
+     "errorCode": null
+    },
+    {
+     "name": "7d",
+     "askedAt": 8463574405,
+     "depth": 93890590,
+     "outcome": "served",
+     "status": 200,
+     "errorCode": null
+    },
+    {
+     "name": "14d",
+     "askedAt": 8354160955,
+     "depth": 203304040,
+     "outcome": "served",
+     "status": 200,
+     "errorCode": null
+    },
+    {
+     "name": "30d",
+     "askedAt": 8106235283,
+     "depth": 451229712,
+     "outcome": "served",
+     "status": 200,
+     "errorCode": null
+    },
+    {
+     "name": "180d",
+     "askedAt": 5848759727,
+     "depth": 2708705268,
+     "outcome": "served",
+     "status": 200,
+     "errorCode": null
+    },
+    {
+     "name": "1y",
+     "askedAt": 3957103451,
+     "depth": 4600361544,
+     "outcome": "served",
+     "status": 200,
+     "errorCode": null
+    },
+    {
+     "name": "2y",
+     "askedAt": 2065260187,
+     "depth": 6492204808,
+     "outcome": "served",
+     "status": 200,
+     "errorCode": null
+    },
+    {
+     "name": "genesis+1M",
+     "askedAt": 999999,
+     "depth": 8556464996,
+     "outcome": "served",
+     "status": 200,
+     "errorCode": null
+    }
+   ],
+   "deepestServed": "genesis+1M",
+   "control": {
+    "askedAt": 9557464995,
+    "status": 404,
+    "errorCode": "version_not_found",
+    "refused": true
+   }
+  }
+ ],
+ "requests": 81
+}

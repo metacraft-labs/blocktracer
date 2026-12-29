@@ -34,7 +34,7 @@
 ##
 ## ## The rule every assertion here obeys
 ##
-## `codetracer-specs/Testing/Verification-Harness-Traps.md` §2: **a chain of
+## The verification-harness traps catalogue, §2: **a chain of
 ## `success: true` is not a result.** That document's own worked example is
 ## this exact protocol — a DAP driver that sent `program` where the engine
 ## wanted `traceFolder` got `success: true` from `initialize`, `launch`,

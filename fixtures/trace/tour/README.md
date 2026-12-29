@@ -106,7 +106,7 @@ lower, and the `(n−1)` column says so rather than leaving the reader to subtra
 `calls`/`functions` (the `<toplevel>` frame above), `types` (the writer stopped
 interning unnamed placeholder entries; no type NAME was lost) and `bytes` (the
 writer's layout). Nine programs, and not one checked fact among them moved —
-which is the same separation `codetracer-specs`' `CTFS-Reader-Revision-Rollout`
+which is the same separation
 CRR-4 measured independently on a different recording.
 
 ## Generated recordings and determinism

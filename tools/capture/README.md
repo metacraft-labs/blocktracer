@@ -2,13 +2,10 @@
 
 Automated, targetable, reproducible screenshot capture across every page,
 state, theme and viewport — the mechanical foundation of every review round in
-the [BlockTracer Visual Design campaign][milestones].
+the visual-design campaign (VD).
 
-It implements tier 1 of the four-tier hierarchy in [visual-design-iteration.md][method]
+It implements tier 1 of the four-tier hierarchy in the visual-design iteration method
 and produces the images tiers 2–4 consume.
-
-[milestones]: ../../../codetracer-specs/BlockTracer/BlockTracer-Visual-Design.milestones.org
-[method]: ../../../codetracer-specs/Methodologies/visual-design-iteration.md
 
 ## Setup
 
@@ -55,7 +52,7 @@ demo seed does not silently rename every image and re-point every baseline.
 ### `status: ready` and `status: pending`
 
 The list is complete with respect to
-[Page-Descriptions.md](../../../codetracer-specs/BlockTracer/Page-Descriptions.md) —
+the page-description specification —
 every route in its §1 map and every row of its §14 degraded-state catalogue.
 A view the client cannot yet be photographed in is `pending` with a stated
 `pendingReason` — either `route not yet served` or `state not yet modelled by

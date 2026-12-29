@@ -26,7 +26,9 @@
 import isonim/ssr/renderer
 import isonim/ssr/escape
 import isonim/dsl/ui
+import blocktracer/contract/entrypage   # `canonicalLink`/`robotsMeta`: the head tags the validator reads
 import ./styles
+import ../emailshield
 import ./debugger_css
 import ./nav
 import ./footer
@@ -67,6 +69,16 @@ proc useExternalCss*(href: string) =
   externalCssHref = href
 
 proc externalCssInUse*(): bool = externalCssHref.len > 0
+
+# THE HYDRATION BUNDLE IS NAMED THE SAME WAY, by the hash of its own bytes. A page
+# therefore keeps the script it was rendered with: a later build writes a new name
+# beside the old one and never replaces it (Rendering-And-Delivery §3.1).
+var hydrationBundleHref = ""
+
+proc useHydrationBundle*(href: string) =
+  ## The `src` of the hydration `<script>`: the content-addressed URL of the file the
+  ## exporter has just written into the same output.
+  hydrationBundleHref = href
 
 proc siteCss*(): string =
   ## One stylesheet for both registers.
@@ -128,14 +140,17 @@ proc pageLayout*(title, description, content: string,
   ## that register has no centered column, and there the banner spanning the
   ## viewport is the correct full-width treatment rather than an escape from one.
   let css = siteCss()
-  "<!doctype html>\n" & renderToString(proc(): string =
+  # The `@` of an address-shaped run goes out as `&#64;`: see `emailshield`.
+  shieldEmailLike "<!doctype html>\n" & renderToString(proc(): string =
     ui:
       html(lang = "en", `data-register` = "explorer"):
         head:
           meta(charset = "utf-8")
           meta(name = "viewport", content = "width=device-width, initial-scale=1")
           meta(name = "description", content = description)
-          meta(name = "robots", content = robots)
+          # The shared contract's form, not a void element: the renderer self-closes
+          # those (`… />`), and the validator reads the §4.2 form byte for byte.
+          raw robotsMeta(robots)
           # `bt-head` — ONLY on pages rewritten in place by every publish (the
           # listing pages). The publisher reads the STORED page's mark and skips
           # the write when it is ahead of this one, so an older render can never
@@ -143,7 +158,7 @@ proc pageLayout*(title, description, content: string,
           if headMark.len > 0:
             meta(name = "bt-head", content = headMark)
           if canonical.len > 0:
-            link(rel = "canonical", href = canonical)
+            raw canonicalLink(canonical)
           title:
             text title
           if externalCssHref.len > 0:
@@ -214,9 +229,16 @@ proc hydrationScriptTag(): string =
   ## cannot fail silently, and M9 proves the failure mode is not hypothetical —
   ## but it did not restore a live session, and nobody should undo the engine
   ## step believing this one replaced it.
+  ##
+  ## `HydrationBundle` says only THAT this build hydrates. The URL is the one the
+  ## exporter hands over after it wrote the file, so a hydrating build that wrote no
+  ## bundle stops here instead of naming a script nobody can fetch.
   if HydrationBundle.len == 0: return ""
+  doAssert hydrationBundleHref.len > 0,
+    "this build declares -d:hydrationBundle and no bundle was written: " &
+    "call useHydrationBundle with the published URL before rendering"
   ui:
-    script(src = HydrationBundle, `defer` = "")
+    script(src = hydrationBundleHref, `defer` = "")
 
 const SearchBundle* {.strdefine: "searchBundle".} = ""
   ## Where `client/searchboot/search.js` was published, or "" for a build that
@@ -305,16 +327,19 @@ proc debugLayout*(title, description, content: string,
   ## route's crawl surface to be UNCHANGED by this milestone, and giving the
   ## debug route its own indexable copy would change it by adding a duplicate.
   let css = siteCss()
-  "<!doctype html>\n" & renderToString(proc(): string =
+  # The `@` of an address-shaped run goes out as `&#64;`: see `emailshield`.
+  shieldEmailLike "<!doctype html>\n" & renderToString(proc(): string =
     ui:
       html(lang = "en", `data-register` = "debugger"):
         head:
           meta(charset = "utf-8")
           meta(name = "viewport", content = "width=device-width, initial-scale=1")
           meta(name = "description", content = description)
-          meta(name = "robots", content = robots)
+          # The shared contract's form, not a void element: the renderer self-closes
+          # those (`… />`), and the validator reads the §4.2 form byte for byte.
+          raw robotsMeta(robots)
           if canonical.len > 0:
-            link(rel = "canonical", href = canonical)
+            raw canonicalLink(canonical)
           title:
             text title
           if externalCssHref.len > 0:

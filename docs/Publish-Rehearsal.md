@@ -81,7 +81,7 @@ that writes and loses a row does not.
 `--mode partial` buckets the corpus by the things the publish path branches on —
 `(class, family, chain, generation)` — and takes a fixed number from each,
 **spread** across that bucket's keys sorted by their last path element, so the
-two extremes are always in. For `seg/` the last element is the block range, so
+two extremes are always in. For `seg/` the last element begins with the block range, so
 this guarantees the lowest and the highest range are both selected.
 
 The bucket set is `O(classes × families × chains × generations)`, which does not
@@ -89,16 +89,23 @@ grow with the chain, and the per-bucket count is a constant. A partial tree is
 therefore **bounded**, independently of whether the chain has 74 thousand blocks
 or 74 million.
 
-Never sampled and always taken: `current.json` (it *is* the flip),
+Never sampled and always taken: `d/{chain}/current.json` (it *is* the flip),
 `registry/**`, the site-root pointers, `idx/**/meta.json`, and each generation's
-`root.json`. There are `O(chains + generations + index shards)` of them and they
-are the objects whose write order is load-bearing.
+`root.json` and `summary.json`. There are `O(chains + generations + index shards)`
+of them, and the publisher orders its writes around them or reads them before it
+switches a chain.
 
-A partial tree is deliberately **not referentially closed** — a generation root
-names maps that were sampled away. That is correct here: the publisher never
-dereferences an object it uploads, so a dangling reference cannot change any
-decision it makes. A consumer reading such a tree would break, which is a
-different tool's question about a different artefact.
+A partial tree is **closed over what the rehearsed publisher reads, and no
+further**. (The container scan reads more, and the rehearsal does not run it.) A
+class's source pointer (`src/{chain}/{codeHash}/current.json`) that is taken takes
+the bundle it names, because the publisher opens that bundle before it switches a
+chain and refuses the switch when it is missing. A bundle the producer's tree does
+not hold is still refused, on a chain whose source display the publisher judges: a
+partial run sees it for the pointers it took, a full run for every one. A trace
+container and its manifest are picked together. Every other reference may dangle: a
+generation root names maps that were sampled away, and the publisher never opens
+them. A consumer reading such a tree would break, which is a different tool's
+question about a different artefact.
 
 ## Derivations
 
@@ -108,7 +115,11 @@ constructed** in the witness column, so a cell met by a construction never reads
 like one met by the operator's own corpus:
 
 * **a second chain, in a separate tree**, re-keyed from the first, with a
-  registry naming only itself — which is exactly the input that lost data.
+  registry naming only itself — which is exactly the input that lost data. Its
+  pointers and generation objects are restated for the new chain, because the
+  publisher refuses a source pointer that states another chain than its path.
+  Objects named by a digest, and content the publisher carries without reading,
+  keep the first chain's name inside.
 * **a second generation**, copied, with `current.json` moved onto it.
 
 `--derive none` turns them off. That is how an operator asks *is my real corpus

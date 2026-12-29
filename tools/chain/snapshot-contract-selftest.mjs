@@ -291,15 +291,21 @@ test('§5 the reader touches no producer-internal state');
   // see by construction: it only classifies `cfg.snapshotDir / …`. A read of the
   // producer's bookkeeping by absolute path, or through a variable the walk resolves to
   // no snapshot path, would be invisible above and is enumerated here instead. The
-  // reader has exactly three, and every one is a read of a PUBLISHED tree, never of the
+  // reader has exactly six, and every one is a read of a PUBLISHED tree, never of the
   // producer's bookkeeping: `assertSlugAvailable` asking what the output tree already
   // publishes under a slug (`cur`), and — since 2026-12-03 — `baseListing` reading the
   // delta base's pointer and the root it names (`cur`, `rootP`), which is what I1 carries
-  // unchanged shards forward from (Publishing-And-Caching §2.5).
+  // unchanged shards forward from (Publishing-And-Caching §2.5). A fourth since SEC-962:
+  // `baseStatesSourceDecision` reads the delta base's pointer (`cur`) to learn whether
+  // the base generation states the source-decision rule (Static-Site-Architecture
+  // §2.1a), which decides whether the delta may state it too. A fifth and a sixth:
+  // `baseRenderLayer` reads the delta base's pointer and the root it names (`cur`,
+  // `rootP`) to carry the base generation's entry-page render layer into the delta's
+  // root, as `baseListing` reads the same two files for its shards.
   const vias = live.outsideReads.map((r) => r.via).sort();
-  ck(`the reader parses exactly three files that are not snapshot-relative, all published `
+  ck(`the reader parses exactly six files that are not snapshot-relative, all published `
      + `trees — ${live.outsideReads.map((r) => `${r.line}:${r.via}`).join(', ') || 'none'}`,
-     JSON.stringify(vias) === JSON.stringify(['cur', 'cur', 'rootP']));
+     JSON.stringify(vias) === JSON.stringify(['cur', 'cur', 'cur', 'cur', 'rootP', 'rootP']));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════════════
@@ -384,13 +390,13 @@ test('§6 the check BITES — each side mutated in turn, each caught by the arm 
   // §5.1 requires of a sidecar: the row names the file and a default is the fallback. Its
   // `expr` is the bare variable, so the producer's filename appears nowhere in it.
   const planted = readerSrc.replace(
-    '      var srcRel = t{"sourceBundles"}.getStr\n',
-    '      var covRel = t{"coverage"}.getStr\n'
-    + '      if covRel.len == 0: covRel = "coverage.json"\n'
-    + '      let covFile = cfg.snapshotDir / covRel\n'
-    + '      let cov = parseJson(readFile(covFile))\n'
-    + '      discard cov\n'
-    + '      var srcRel = t{"sourceBundles"}.getStr\n');
+    '    var srcRel = t{"sourceBundles"}.getStr\n',
+    '    var covRel = t{"coverage"}.getStr\n'
+    + '    if covRel.len == 0: covRel = "coverage.json"\n'
+    + '    let covFile = cfg.snapshotDir / covRel\n'
+    + '    let cov = parseJson(readFile(covFile))\n'
+    + '    discard cov\n'
+    + '    var srcRel = t{"sourceBundles"}.getStr\n');
   const plantedPaths = walk(planted).paths;
   const wide = producerInternalOffences(plantedPaths, contract.producerInternal.names, true);
   const narrow = producerInternalOffences(plantedPaths, contract.producerInternal.names, false);
@@ -704,8 +710,12 @@ test('§10 the lift is faithful: the producer states exactly what the reader use
   // that one equals the other.
   ck(`the recorder identity is the one the reader spelled — ${RECORDER.id}`,
      RECORDER.id === 'aztec-avm');
-  ck(`the trace schema is the one the reader spelled — ${RECORDER.traceSchema}`,
-     RECORDER.traceSchema === 'ctfs/v4');
+  // CHANGED DELIBERATELY, both copies together: the reader spelled `ctfs/v4`, but the containers
+  // the recorder writes are CTFS version 6 (their header byte, and the pinned engine opens them
+  // as container 6). The label is a term of every trace address, and the stale one published
+  // every Aztec trace where no page looked. `replayTransaction` now checks it against the bytes.
+  ck(`the trace schema is the containers' own version — ${RECORDER.traceSchema}`,
+     RECORDER.traceSchema === 'ctfs/v6');
   ck(`the position language is the one the reader spelled — ${POSITION_LANGUAGE}`,
      POSITION_LANGUAGE === 'noir');
   ck(`the position-stream schema token is the one the reader spelled — ${POSITION_STREAM_SCHEMA}`,
@@ -1453,7 +1463,10 @@ test('§7 the census is well formed');
 {
   ck(`it declares the format this build reads`,
      contract.format === 'blocktracer/snapshot-contract@1');
-  ck('it names the spec section it transcribes', /Data-Contract\.md §5/.test(contract.spec));
+  // The specification is not part of this repository, so the field names the document and
+  // section rather than a path into another checkout.
+  ck('it names the spec section it transcribes, and no path outside this repository',
+     /^Data-Contract §5\b/.test(contract.spec) && !contract.spec.includes('/'));
   ck('it names the reader it is checked against',
      contract.reader === 'src/blocktracer/chain/ingest.nim'
      && existsSync(join(root, contract.reader)));
@@ -1483,5 +1496,5 @@ if (failed) {
   console.error(`snapshot-contract-selftest: ${failed} failing assertion(s)`);
   process.exit(1);
 }
-console.error('PASS — the reader and Data-Contract.md §5 name the same members, '
+console.error('PASS — the reader and Data-Contract §5 name the same members, '
   + 'the same rules, and the same paths.');

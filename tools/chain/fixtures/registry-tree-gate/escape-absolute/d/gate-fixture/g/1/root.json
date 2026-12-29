@@ -1,0 +1,10 @@
+{
+ "chain": "gate-fixture",
+ "generation": "1",
+ "maps": {
+  "txstate": [
+   "/registry-tree-gate-fixture-absolute/txstate/e1.json"
+  ]
+ },
+ "traceSelectionVersion": "1"
+}

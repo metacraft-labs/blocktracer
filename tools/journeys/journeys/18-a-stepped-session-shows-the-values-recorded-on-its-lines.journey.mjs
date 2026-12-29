@@ -219,8 +219,8 @@ async function servedOverlay(browser, origin, path) {
 //
 // `settled` asks only that the page stop changing, and the overlay arrives a
 // round trip AFTER the position — so between the two it is stable on the
-// previous answer, or at `ready` on the exporter's (codetracer-pm
-// issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+// previous answer, or at `ready` on the exporter's (see
+// `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
 // The overlay's answer is a `ct/updated-flow` (or the `ct/load-flow` reply) on
 // the worker port, counted here with the same wrapper journey 19 reads the
 // window through. Each reading waits for that count to move first, and only

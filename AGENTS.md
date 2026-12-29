@@ -153,7 +153,7 @@ The chain-aware read layer lives in **`src/blocktracer_client.nim`** (the
 facade) plus `src/blocktracer_client/**` (private). It reads the published
 `/d/**` tree, pins a generation, resolves a transaction to a trace, parses and
 emits debug deep links, and resolves source bundles per code hash. Spec:
-[`../codetracer-specs/BlockTracer/Client-SDK.md`](../codetracer-specs/BlockTracer/Client-SDK.md).
+`Client-SDK.md`, in the private spec checkout configured for your workspace.
 
 **Two layers, one direction.** The Client SDK depends on the CodeTracer **Embed
 SDK** (`codetracer_embed`, in the `codetracer` repo) and never the reverse. The
@@ -244,7 +244,7 @@ which is the §1a layering and is what keeps `static_export.nim` hermetic.
 | Command | What it does |
 |---------|--------------|
 | `cd client && just hydrate` | build the bundle → `client/hydrate/hydrate.js` |
-| `cd client && just export-hydrated` | build the bundle, then export with `-d:hydrationBundle=/assets/hydrate.js` |
+| `cd client && just export-hydrated` | build the bundle, then export with `-d:hydrationBundle=…`, which publishes it as `/_a/<hash of its bytes>.js` |
 | `cd client && just replay-engine` | copy the published `worker.js` + `pkg/` into `dist/replay-engine/` (§5.1's "copy to own origin"; `new Worker` requires same-origin) |
 | `cd client && just preview-live` | all three, then serve — a genuinely live session on :8080 |
 
@@ -252,7 +252,15 @@ which is the §1a layering and is what keeps `static_export.nim` hermetic.
 Page-Descriptions §7.0's guarantee made structural: a build that cannot produce
 the bundle emits no `<script>` and serves exactly today's page. Never make the
 page carry a script tag for a file the build might not have written —
-`installHydrationBundle` fails the build rather than shipping one.
+the exporter writes the bundle before it renders the first page, and refuses
+when there is none.
+
+**The define is a switch, not the URL.** The bundle is served as
+`/_a/<hash>.js`, named by the hash of its bytes like the stylesheet, so a page
+keeps the script it was rendered with. A tool that needs the URL reads the
+page's script tag or asks `tools/capture/lib/hydration-bundle.mjs`. A render
+pack writes the same file; an exporter without its source tree is given it with
+`--hydration-bundle <file>`.
 
 **The two engine assets are not vendored and not in `dist` by default.** A
 deploy either copies them to its own origin (`just replay-engine`) or points
@@ -592,6 +600,7 @@ Layout under **`client/src/`**:
 | `ssr.nim` | **Route table** (`staticRoutes`) + `renderRoute` dispatcher; `SiteDomain = "https://blocktracer.org"` for canonical URLs |
 | `static_export.nim` | Export entry (`just export` compiles & runs it → `dist/`) |
 | `reader.nim`, `viewutil.nim` | Chain-data loading + view helpers. `viewutil.txMetadataRows` is the ONE producer of the transaction's facts — the tx page's overview grid and the debugger's metadata pane both render it (§7.1: "from one source", and they "cannot be allowed to diverge") |
+| `emailshield.nim` | Renderer-free post-processor over rendered HTML: `shieldEmailLike` writes the `@` of every address-shaped run as `&#64;` so an edge email obfuscator has nothing to rewrite. Not a view, so it sits outside `components/` |
 | `pages/*.nim` | `home`, `chains`, `chain`, `blocklist`, `blockview`, `txs`, `tx`, `debug`, `address`, `code`, `search`, `settings`, `about`, `notfound` |
 | `components/*.nim` | `layout` (both shells), `styles`, `debugger_css`, `nav`, `footer`, `tables` (the shared `<TransactionsTable>`), `pager` (the cursor pager — §2.2 rules out ordinal pages, so there are no page numbers anywhere), `degraded` (the ONE `case` over `ChainDegradation` in the explorer: §14's treatments, rendered from the enum `viewmodel/chain_degradation.nim` resolves), `debugger` (the pane renderers + the LayoutNode walk) |
 | `debugger/*.nim` | The debug route's renderer-free layer: `session_layout.nim` (BlockTracer's OWN arrangement, `blockTracerReplayLayout()` — the debug route walks THIS, not CodeTracer's `defaultReplayLayout()`), `session_view.nim` (what a pane renders), `source_document.nim` (the static source renderer's input), `demo_session.nim` (the static tree's producer), `flow_view.nim` (**omniscience** — recorded values placed against the source), `demo_flow.nim` (the static tree's flow window, extracted from the REAL `zk_shields.ct` by `client/fixtures/demo-session/extract-flow.mjs`) |
@@ -831,88 +840,22 @@ Justfile does not wire it up.
 `metacraft-web-site` and `reprobuild-web-site` ship a read-only editor workspace
 and are the model to follow if one is added here.)
 
-## 6. The chain path is developed on `high-mem-server`
+## 6. Where the chain path is developed
 
-Everything under `tools/chain/` — the follower, its nix packaging, and the
-`infra` service that makes it resident — is developed **on `high-mem-server`**,
-because an agent there has the production deployment in reach and can move
-between a manual run and the service. The full argument, with every figure
-sourced and dated, is
-[`docs/High-Mem-Server-Development.md`](./docs/High-Mem-Server-Development.md).
-This section is the part you must not skip.
+Everything under `tools/chain/` (the follower, its nix packaging and its
+deployment) is developed against the production deployment. Heavy build,
+capture and replay work runs on a dedicated Linux build host, not on a laptop.
 
-**Why not the laptop.** `flake.nix` exposes five chain packages
-(`chain-tools`, `chain-runtime`, `aztec-ct-writer-wasm`, `chain-follower`,
-`chain-follower-nodejs`) and they were first built cold on `x86_64-linux` on
-2026-09-08 — 115 derivations, 2 min 02 s — gated by `ci.yml`'s
-`chain-follower-linux` job. `avm.wasm` is pinned by content in
-`infra/services/blocktracer-ingest/avm-wasm.json`
-(sha256 `41af520a…b905a7`, 1,565,773 bytes) because, as the `.nix` beside it
-puts it, *"every actual value it ever held was a file in somebody's home
-directory. That is the reason the follower had only ever run on one
-workstation."* The laptop is still that workstation: the historic-replay
-toolchain there is an `avm.wasm` out of a browser-capture cache, a
-`ct_writer.wasm` from an agent worktree because the main runtime checkout's
-build has no `ct_source_step` export, a second runtime worktree, and a
-hand-installed Node — the system one is 20.20.1 and rejects
-`--experimental-wasm-exnref` outright.
+The chain packages that `flake.nix` exposes (`chain-tools`, `chain-runtime`,
+`aztec-ct-writer-wasm`, `chain-follower`, `chain-follower-nodejs`) are built
+for `x86_64-linux` and gated there by `ci.yml`'s `chain-follower-linux` job.
+Every input they need is a store path from `tools/chain/nix` or a pin by
+content, so no step depends on a file that exists on one machine only. Keep it
+that way: a new input gets a nix derivation or a content pin, never a path into
+someone's checkout or cache.
 
-**Setup.** Repos at `/home/zahary/metacraft/<repo>`, `direnv allow` once each;
-run things as
-`direnv exec /home/zahary/metacraft/<repo> bash -lc '…'` with the repo path
-spelled out. **Heavy build and capture work goes in `/build`** — the
-`zroot/root/build` dataset, `sync=disabled`, owned `zahary:users`. Never
-`$HOME`, never `/var`.
-
-**Three hazards, and they are the reason this section exists.**
-
-1. **The pull-agent restarts what you stop.** `high-mem-server` is an
-   auto-deploy target (`mcl-deploy-agent` is on for every Linux
-   `type == "server"` host) and the follower unit is
-   `wantedBy = multi-user.target`, so a merge to infra's `live` re-activates it
-   mid-manual-run and says nothing. **`systemctl mask` for the duration of a
-   manual run, and unmask afterwards** — a `stop` does not survive an
-   activation. `infra/AGENTS.md`'s Guardrails state the same hazard from the
-   other side. (The module is not yet bound to this host on `origin/live`; the
-   hazard arrives with the binding, which is the work.)
-2. **The R2 lease does not protect you from yourself.** The single-writer lease
-   is `_leases/<chain>`, taken with `If-None-Match: *`, holder =
-   **`/etc/machine-id`**, TTL 900 s. A manual publish on the same host presents
-   the *same* holder as the service, so both see `HOLDER == LEASE_ID` and
-   **both proceed** — it guards against a second host, not a second process.
-   Losing it is exit 75, which is in `SuccessExitStatus`, so contention never
-   colours the unit red. The follower itself has **no lease, no cursor and no
-   lock at all**.
-3. **Disk write bandwidth is the binding resource, and cgroup I/O control
-   cannot save you.** Six QLC SSDs in RAID5 sustain **~78 MB/s** of ZFS writes
-   past their SLC cache; beyond that txg sync reaches ~38 s against a 5 s
-   timeout, `zroot` is `/` with `failmode=wait`, every disk-touching process
-   parks in D state, PID 1 stops petting the watchdog and the iDRAC hard-resets
-   — **four such resets across 2026-08-18/20**. cgroup-v2 `io` weights are
-   ineffective on ZFS (writes buffer in ARC and are issued later by ZFS taskqs
-   outside the originating cgroup), and the CPU policy runs *against* you:
-   agent sessions sit in `user.slice` at CPUWeight **1000** against the CI
-   runners' `builds.slice` at **20**. **A cold Nix build on this host is the
-   single most likely cause of the next watchdog reset.**
-
-**Blast radius, because it is wider than a dev host's has any right to be.**
-This is the Prometheus/Grafana/Loki host for the fleet; it runs `atticd` and the
-nginx that publishes the signed deployment manifests, so if that stalls
-**nothing reaches this or any other host, including a fix for the storm**; it
-hosts 14 `eph-linux-x64` GARM slots, up to 8 ephemeral Windows VMs and the
-static `win-ci-vm-001`; and `zroot` is a single non-redundant vdev currently
-carrying 15 permanent data errors. **Do not restart GARM or `incusd` to
-"unstick" a queue** — `infra/docs/CI-Runner-Fleet-Status.md` §5 says so
-explicitly: running jobs are lost and the queue is unchanged.
-
-**The security posture, recorded rather than argued.** The agent runs as
-`zahary`, who is in `super-admins`, so it can decrypt every service secret in
-the tree — including the R2 credential — and reaches `incus`/`virsh` without
-sudo and GARM through a `super-admins`-scoped passwordless `garm-admin` wrapper.
-`codetracer-specs/BlockTracer/Deployment-And-Operations.md` §6c says agents never
-hold production credentials; this host is a deliberate, operator-approved
-exception, written down so a future reader knows it was chosen and not
-overlooked.
+**Setup.** Clone each repo into a directory of your choice and run
+`direnv allow` once in each.
 
 ## 7. Private repositories in CI — the mechanism, and why nothing here uses it
 

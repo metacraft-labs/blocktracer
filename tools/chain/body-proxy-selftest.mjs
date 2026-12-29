@@ -31,6 +31,24 @@
 // `--runtime` is required for the same reason `capture-chain.mjs` requires it: this
 // repository carries no AVM and no Aztec dependency, and the proxy's whole job is to speak a
 // protocol whose serialisation lives over there.
+//
+// ── WHICH RUNTIME: THE ONE WHOSE WIRE VERSION MATCHES THE FIXTURE ──────────────────────
+//
+// The subject fixture is a recording, and a recording has an era. Today's
+// `testnet_replay_tx.json` was captured from a node that reports `nodeVersion` 5.2.0, so its
+// `getTxByHash` bytes are in the v5 wire format. A v6 stdlib (`@aztec-labs/stdlib` 6.x, the
+// runtime `.#chain-runtime` builds) does not read them: its `BlockHeader` reads the v5 bytes
+// four bytes off and `Tx.schema` throws "greater or equal to field modulus" before any
+// assertion runs. That would be a crash about the fixture, not a finding about the proxy.
+//
+// So the suite takes the runtime whose stdlib has the SAME MAJOR VERSION as the node that
+// recorded the fixture, and refuses any other with exit 2 before it parses anything. With
+// today's fixture that is the historical runtime:
+//
+//   nix build .#chain-runtime-historical --no-link --print-out-paths
+//
+// The check compares the two versions rather than naming an era, so a runtime that ships a
+// v6 recording passes it with no change here.
 
 import { createServer } from 'node:http';
 import { mkdtemp, rm, readFile } from 'node:fs/promises';
@@ -39,7 +57,8 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-import { startBodyProxy, nodeBodyPublicCalls, TX_BY_HASH } from './lib/body-proxy.mjs';
+import { startBodyProxy, nodeBodyPublicCalls, TX_BY_HASH, PROXY_KEEP_ALIVE_MS }
+  from './lib/body-proxy.mjs';
 import { bareHash } from './backfill-bodies.mjs';
 
 const argv = process.argv.slice(2);
@@ -77,19 +96,22 @@ const at = (p) => pathToFileURL(resolve(runtime, 'replay/node_modules', p)).href
 // loader: a v6 runtime carries no `@aztec/` directory, `--runtime` may name either
 // pin, and this selftest exercises the subject the proxy decodes — so it has to
 // resolve the packages the same way or it tests a loader nobody runs.
+// Returns the module AND the candidate that resolved, because the version check below has
+// to read the package.json of the stdlib that was actually loaded, not of one that merely
+// exists on disk.
 const load = async (candidates, what) => {
   let last;
   for (const c of candidates) {
-    try { return await import(at(c)); } catch (err) { last = err; }
+    try { return { mod: await import(at(c)), resolved: c }; } catch (err) { last = err; }
   }
   console.error(`body-proxy-selftest: no ${what} in ${runtime}/replay/node_modules — tried `
     + `${candidates.join(', ')}. Last error: ${last?.message ?? last}`);
   process.exit(2);
 };
-const { BarretenbergSync } = await load(
+const { mod: { BarretenbergSync } } = await load(
   ['@aztec-foundation/bb.js/dest/node/index.js', '@aztec/bb.js/dest/node/index.js'], 'bb.js');
 await BarretenbergSync.initSingleton();
-const { Tx } = await load(
+const { mod: { Tx }, resolved: stdlibEntry } = await load(
   ['@aztec-labs/stdlib/dest/tx/index.js', '@aztec/stdlib/dest/tx/index.js'], 'stdlib');
 
 const fixturePath = join(runtime, 'replay/fixtures/testnet_replay_tx.json');
@@ -100,6 +122,57 @@ if (!recorded) {
     + 'body from. The fixture format changed and this check would otherwise pass vacuously.');
   process.exit(2);
 }
+
+// ── the fixture's era must be the stdlib's era ──────────────────────────────────────────
+//
+// See the header: a fixture recorded by a node of one major version is not readable by a
+// stdlib of another, and parsing it anyway crashes inside the decoder with an error about
+// field elements. This is checked BEFORE `Tx.schema.parseAsync`, so a mismatch is a named
+// refusal and never that crash. Both versions must be readable: if either is missing, the
+// comparison would pass or fail for no reason, which is the vacuous outcome this file
+// refuses everywhere else.
+const NODE_INFO = 'aztec_getNodeInfo';
+const majorOf = (v) => {
+  const m = /^(\d+)\.\d+\.\d+/.exec(typeof v === 'string' ? v : '');
+  return m ? Number(m[1]) : null;
+};
+// `@scope/name/dest/…` → `@scope/name`: the package root of the entry that resolved.
+const stdlibPkg = stdlibEntry.split('/').slice(0, 2).join('/');
+const stdlibPkgJson = resolve(runtime, 'replay/node_modules', stdlibPkg, 'package.json');
+let stdlibVersion;
+try {
+  stdlibVersion = JSON.parse(await readFile(stdlibPkgJson, 'utf8')).version;
+} catch (err) {
+  console.error(`body-proxy-selftest: cannot read ${stdlibPkgJson}: ${err.message}`);
+}
+const fixtureVersion = fixture.calls.find((c) => c.method === NODE_INFO)?.result?.nodeVersion;
+const stdlibMajor = majorOf(stdlibVersion);
+const fixtureMajor = majorOf(fixtureVersion);
+if (stdlibMajor === null || fixtureMajor === null) {
+  console.error('body-proxy-selftest: the fixture format changed — cannot compare the wire '
+    + `versions. ${fixturePath} ${NODE_INFO} result.nodeVersion = `
+    + `${JSON.stringify(fixtureVersion)}; ${stdlibPkg} version = `
+    + `${JSON.stringify(stdlibVersion)}. Both must be semantic versions.`);
+  process.exit(2);
+}
+if (stdlibMajor !== fixtureMajor) {
+  console.error(`body-proxy-selftest: REFUSED — the subject fixture was recorded from a node `
+    + `${fixtureVersion} and this runtime's stdlib (${stdlibPkg}) is ${stdlibVersion}, whose `
+    + 'wire format differs'
+    + (Math.min(fixtureMajor, stdlibMajor) === 5 && Math.max(fixtureMajor, stdlibMajor) === 6
+      ? ' (a v6 BlockHeader reads v5 bytes four bytes off)' : '')
+    + ', so parsing it would crash inside the decoder rather than test the proxy. Pass a '
+    + 'runtime whose stdlib '
+    + `major version is ${fixtureMajor}`
+    + (fixtureMajor === 5
+      ? '; for a v5 fixture that is the historical runtime: '
+        + 'nix build .#chain-runtime-historical --no-link --print-out-paths'
+      : '.'));
+  process.exit(2);
+}
+console.error(`body-proxy-selftest: fixture recorded from node ${fixtureVersion}, `
+  + `runtime stdlib ${stdlibPkg} ${stdlibVersion} — same major version, proceeding`);
+
 const subject = await Tx.schema.parseAsync(recorded.result);
 const subjectHash = subject.txHash.toString();
 const subjectBytes = subject.toBuffer();
@@ -145,8 +218,10 @@ const store = service(({ url, log }, res) => {
 
 /** The node. Answers, or throttles, depending on `mode`. */
 let mode = 'ok';
+const upstreamArrivals = [];
 const upstream = service(({ body, log }, res) => {
   const reqs = JSON.parse(body);
+  upstreamArrivals.push(Date.now());
   log.push(reqs.map((r) => r.method));
   if (mode === 'throttle') {
     res.writeHead(429, { 'retry-after': '2465' });
@@ -181,6 +256,17 @@ try {
     storeBase: storeUrl, storeBasePath: 'aztec-1-1-0xdeadbeef',
     bodyDir: join(dir, 'bodies'), rps: 0, attempts: 2,
   });
+
+  test('keep-alive outlives a replay\'s idle gap between rounds (no ECONNRESET on reuse)');
+  {
+    const r = await post(proxy.url, [{ jsonrpc: '2.0', id: 1, method: 'node_getBlockNumber',
+      params: [] }], true);
+    const t = Number((/timeout=(\d+)/.exec(r.headers.get('keep-alive') ?? '') ?? [])[1]);
+    await r.text();
+    ck(`the proxy advertises keep-alive timeout=${t} s, longer than a 30 s round gap`,
+       t >= 60 && t === PROXY_KEEP_ALIVE_MS / 1000);
+    upstream.log.length = 0;   // the probe was forwarded; the body-half cases below count from zero
+  }
 
   // ── 1. the body half ──────────────────────────────────────────────────────────────────
 
@@ -343,6 +429,34 @@ try {
 
   await proxy.close();
 
+  // ── 2b. the pace holds under CONCURRENT clients ───────────────────────────────────────
+  //
+  // `ingest-range.mjs --redecide --concurrency N` puts N replays behind one proxy, and the
+  // proxy's `rps` is the only thing between them and a 41-minute ban. The pacing used to
+  // read the last slot, sleep, then write it, so every caller arriving during one sleep
+  // took the same slot: N concurrent batches left together.
+  test('concurrent clients share one pace: batches leave at most one per gap');
+  {
+    mode = 'ok';
+    const paced = await startBodyProxy({
+      upstreamUrl, runtime,
+      storeBase: storeUrl, storeBasePath: 'aztec-1-1-0xdeadbeef',
+      bodyDir: join(dir, 'bodies'), rps: 20, attempts: 2,
+    });
+    upstreamArrivals.length = 0;
+    const N = 8;
+    await Promise.all(Array.from({ length: N }, (_, i) => post(paced.url, [
+      { jsonrpc: '2.0', id: 100 + i, method: 'aztec_getBlockNumber', params: [i] }])));
+    const gaps = upstreamArrivals.slice(1).map((t, i) => t - upstreamArrivals[i]);
+    ck(`all ${N} concurrent batches reached the node (${upstreamArrivals.length})`,
+       upstreamArrivals.length === N);
+    // 20 rps is a 50 ms gap; 40 ms leaves room for timer jitter and nothing else. The old
+    // read-sleep-write pacing measured gaps of 0–2 ms here.
+    ck(`no two left closer than the gap (min ${Math.min(...gaps)} ms, want >= 40)`,
+       gaps.length === N - 1 && Math.min(...gaps) >= 40);
+    await paced.close();
+  }
+
   // ── 3. a node-served body's public half, read from the body ───────────────────────────
   //
   // `follow-chain.mjs` decides `private-only` with this BEFORE it replays a body the node
@@ -373,7 +487,7 @@ try {
   await rm(dir, { recursive: true, force: true });
 }
 
-expectCount(36);
+expectCount(39);
 console.error(failed === 0
   ? '\nPASS — the seam serves bodies, refuses misses, forwards the rest and stops when banned'
   : `\nFAIL — ${failed} assertion(s)`);

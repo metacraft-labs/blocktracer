@@ -6,11 +6,11 @@
 ## version they do not support rather than misreading it.
 ##
 ## Governed by the additive-only schema rule
-## (codetracer-specs/BlockTracer/Publishing-And-Caching.md §6.1): a bump is only
+## (the publishing and caching specification, §6.1): a bump is only
 ## permitted for additive changes; a breaking change is a new major that the
 ## validator refuses.
 ##
-## See codetracer-specs/BlockTracer/Data-Contract.md §3.
+## See the data-contract specification, §3.
 
 const
   ContractVersion* = 1
@@ -20,7 +20,7 @@ const
   ContractTag* = "blocktracer/contract/v1"
     ## Human-readable domain tag for the contract, used for logs and diagnostics.
 
-  ArtifactSchemaVersion* = 1
+  ArtifactSchemaVersion* = 3
     ## `artifactSchemaVersion` input to `traceArtifactId` derivation
     ## (Trace-Artifacts.md §2.1). Kept separate from `ContractVersion` because
     ## the trace-id derivation is a distinct, narrower schema.

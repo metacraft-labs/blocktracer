@@ -20,6 +20,11 @@
 ## Usage:
 ##   nim c -r --mm:orc -d:isServer -d:release src/static_export.nim
 ##   # or via the Justfile:  just export
+##
+## A build with `-d:hydrationBundle` also takes `--hydration-bundle <file>`, for the
+## whole site and for a render pack: the finished bundle to publish, for an exporter
+## that runs without its source tree. Every build takes `--replay-engine <dir>`: the
+## engine's three files, published under their own hash for the pages rendered here.
 
 import std/[os, strutils, times, algorithm, sets, tables, json, sha1]
 import blocktracer/contract/hashshard   # §5's shard codec + its published depth
@@ -27,7 +32,10 @@ import blocktracer/contract/identifier_encoding  # each chain's declared encodin
 import blocktracer/contract/chain_profile  # `dsDeclared`: whether a registry row states its ordering
 import blocktracer/contract/versionidx  # the per-chain ledger-version index (globalVersion chains)
 import blocktracer/demo/generator
+import blocktracer/contract/entrypage  # `entryPagesRender`: the root's render declaration
 import blocktracer/chain/ingest
+import blocktracer/chain/bundle_choice  # `conflictLine`: one bundle conflict per log line
+import blocktracer/chain/rederive  # `nodeDebugDigester`: the digest tool a production ingest runs
 import blocktracer/contract/container_encoding
 
 const PublishedEncoding* = ceBrotli
@@ -38,8 +46,11 @@ const PublishedEncoding* = ceBrotli
   ## why now.
 import ssr
 import reader
+import hash_index
+import islands      # each entry page's #bt-data island (Rendering-And-Delivery §4.2)
 import debugger/replay_engine
 import components/layout   # `SearchBundle`/`SettingsBundle` — the URLs those <script>s name
+import sitemap_xml   # the sitemap's XML: escaped <loc>s, routes checked against the alphabet
 
 const
   DefaultSeed = "blocktracer-demo-0"
@@ -94,6 +105,19 @@ proc writeCleanUrl(path, html: string) =
                    else: OutputDir / path.strip(chars = {'/'}) / "index.html"
   ensureDir(parentDir(outputPath))
   writeFile(outputPath, html)
+
+proc writePage(w: var IslandWriter, route, body: string) =
+  ## One rendered route written as a page (`islands.withIslandFor`). A page that
+  ## cannot be written stops the export with a named finding, the route and the
+  ## reason, and exit 3: never a page written without its island, or with chain text
+  ## that reads as page data.
+  var page: string
+  try:
+    page = w.withIslandFor(route, body)
+  except IslandError as e:
+    stderr.writeLine e.msg                      # islands.refusalLine
+    quit 3
+  writeCleanUrl(route, page)
 
 const StagedAssetSubdirs = ["fonts", "ct-icons"]
   ## Every subdirectory of `client/src/assets/` that MUST reach the publish
@@ -232,10 +256,30 @@ proc requireFreshBundle(built: string; sourceDirs: openArray[string];
   stderr.writeLine "  " & remedy
   quit 2
 
-proc installHydrationBundle() =
-  ## Put the built hydration bundle where the pages say it is — or fail.
+proc contentName(bytes, ext: string): string =
+  ## THE ONE RULE for the name of a content-addressed asset: the first 16 hex digits
+  ## of the hash of the bytes that are served. The stylesheet and the hydration
+  ## bundle both use it, in the whole-site export and in a render pack.
+  ($secureHash(bytes)).toLowerAscii[0 ..< 16] & "." & ext
+
+proc writeContentAddressed(bytes, ext: string): string =
+  ## Write `bytes` into the output under their own name; returns the key.
+  result = "_a/" & contentName(bytes, ext)
+  ensureDir(OutputDir / "_a")
+  writeFile(OutputDir / result, bytes)
+
+const HydrationBundleOption = "--hydration-bundle"
+
+proc hydrationBundleBytes(): string =
+  ## The bytes of the hydration bundle this output will carry — or fail. `""` means
+  ## a build that does not hydrate.
   ##
-  ## `HydrationBundle` is a build-time URL (`replay_engine.nim`) and its
+  ## Two sources. `--hydration-bundle <file>` names a finished file: a packaged
+  ## exporter has no source tree beside it, and its wrapper passes the bundle the
+  ## whole-site build publishes. Without the option it is the working tree's
+  ## `client/hydrate/hydrate.js`, which must also be as new as its sources.
+  ##
+  ## `HydrationBundle` is a build-time switch (`replay_engine.nim`) and its
   ## default is empty, which is a build that ships no script and produces the
   ## page this route has always produced. That case does nothing here, and it
   ## must not warn: it is the ordinary shape of a build without the CodeTracer
@@ -248,13 +292,34 @@ proc installHydrationBundle() =
   ## will ever ask for. That is the affordance-that-lies defect with a build
   ## error's cause, so it is made a build error: `quit 2`, at the point where a
   ## missing file is still cheap to notice.
-  if HydrationBundle.len == 0: return
+  if HydrationBundle.len == 0:
+    if HydrationBundleOption in commandLineParams():
+      quit(HydrationBundleOption & " was given, and this exporter was compiled without " &
+           "-d:hydrationBundle: its pages would carry no script", 2)
+    return ""
+  proc refuseEmpty(path: string) =
+    stderr.writeLine "hydration bundle is empty: " & path
+    stderr.writeLine "  An empty script hydrates nothing, and the page would claim that it does."
+    quit 2
+  let args = commandLineParams()
+  let oi = args.find(HydrationBundleOption)
+  if oi >= 0:
+    if oi + 1 >= args.len: quit(HydrationBundleOption & " needs a file", 2)
+    let given = args[oi + 1]
+    if not fileExists(given):
+      stderr.writeLine "hydration bundle not found: " & given
+      stderr.writeLine "  " & HydrationBundleOption & " must name the built bundle."
+      quit 2
+    result = readFile(given)
+    if result.len == 0: refuseEmpty(given)
+    return
   let built = repoRoot() / "client" / "hydrate" / "hydrate.js"
   if not fileExists(built):
     stderr.writeLine "hydration bundle not built: " & built
     stderr.writeLine "  This build declares -d:hydrationBundle=" & HydrationBundle &
                      ", so every debug page carries a <script> for it."
-    stderr.writeLine "  Build it first (cd client && just hydrate) or drop the define."
+    stderr.writeLine "  Build it first (cd client && just hydrate), name a built one with " &
+                     HydrationBundleOption & " <file>, or drop the define."
     quit 2
   requireFreshBundle(built,
                      [repoRoot() / "client" / "hydrate",
@@ -262,262 +327,55 @@ proc installHydrationBundle() =
                       repoRoot() / "src"],
                      "hydration bundle",
                      "Build it first (cd client && just hydrate) or drop the define.")
-  let dest = OutputDir / HydrationBundle.strip(chars = {'/'})
-  ensureDir(parentDir(dest))
-  copyFile(built, dest)
-  echo "  + hydration bundle: " & HydrationBundle & " (" &
-    $(getFileSize(built) div 1024) & " KB)"
+  result = readFile(built)
+  if result.len == 0: refuseEmpty(built)
 
-proc hashEntries(root: DataRoot, routes: seq[string]): seq[HashEntry] =
-  ## The §5 index entries for `routes`, keyed by each chain's declared encoding.
-  var encodingOfChain = initTable[string, ChainIdentifierEncoding]()
-  proc indexEncodingOf(chain: string, kind: int): string =
-    ## The token THIS CHAIN declared for this KIND of identifier, out of the tree
-    ## being exported.
-    ##
-    ## Through `encodingFor`, which raises on a kind the chain declared it cannot
-    ## describe — Substrate's `blockIndex` transaction identity is the case that
-    ## forces it. Indexing such an entity under a guessed encoding is how the
-    ## index comes to hold a key nothing can recompute, so it is refused and
-    ## counted by the caller.
-    if chain notin encodingOfChain:
-      encodingOfChain[chain] = chainInfo(root, chain).session.identifierEncoding
-    let kindId = identifierKindOf(kind)
-    if kindId.len == 0:
-      raise newException(ValueError,
-        "hash-index kind code " & $kind & " names no identifier kind")
-    encodingOfChain[chain].encodingFor(kindId)
-
-  var refused: seq[string]
-  var seen = initHashSet[string]()
-  for route in routes:
-    # `/{chain}/{kind}/{id}` — and nothing longer. `/tx/{h}/debug` is the same
-    # transaction at a second address, and a second entry for it would make the
-    # index claim two objects where there is one.
-    let parts = route.strip(chars = {'/'}).split('/')
-    if parts.len != 3: continue
-    let (chain, kindSeg, id) = (parts[0], parts[1], parts[2])
-    let kind = kindOfRouteSegment(kindSeg)
-    if kind == 0: continue
-    let key = chain & "/" & $kind & "/" & id
-    if key in seen: continue
-    seen.incl key
-    # ── THE ENCODING COMES FROM THE CHAIN'S OWN REGISTRY ROW ─────────────────
-    #
-    # Read back out of the tree being exported, through the one reader — so this
-    # builder holds no opinion about how any chain writes its identifiers, and a
-    # chain that declared `base58` is indexed as base58 without this file
-    # learning what base58 is.
-    #
-    # A REFUSAL IS COUNTED AND NAMED, NOT SWALLOWED. `identifierIndexKey` raises
-    # on an identifier its declared alphabet does not admit, and `encodingFor`
-    # raises on a kind the chain declared it cannot describe. Both are producer
-    # bugs, and the old code had neither: it reached `parseHexInt` and KILLED the
-    # export with a stack trace naming a string function. Dropping them silently
-    # would be worse than the crash, though, because §5's index is exact and a
-    # missing entry is a confident false absence (§5.0a) — so they are reported,
-    # loudly, and the count is published in the descriptor.
-    let encoding = try:
-        indexEncodingOf(chain, kind)
-      except ValueError as e:
-        refused.add route & ": " & e.msg
-        continue
-    try:
-      discard identifierIndexKey(encoding, id)
-    except ValueError as e:
-      refused.add route & ": " & e.msg
-      continue
-    result.add HashEntry(encoding: encoding, identifier: id,
-                          chain: chain, kind: kind)
-
-  if refused.len > 0:
-    stderr.writeLine "  ! global hash index: " & $refused.len &
-      " route(s) could not be keyed and are NOT in the index:"
-    for r in refused: stderr.writeLine "      " & r
-    stderr.writeLine "    An entity the index omits is reported ABSENT by a " &
-      "prefix search (Search-And-Routing §5.0a), not merely unfound, so this " &
-      "is a defect in the publishing chain rather than a degraded index."
-
-
-proc buildGlobalHashIndex(root: DataRoot, routes: seq[string]) =
-  ## §5's global hash index — "which chains hold this hash, and as what kind of
-  ## entity?" — built over EVERY published chain, from the same route
-  ## enumeration that decides which pages exist.
+proc installHydrationBundle(bytes: string): string =
+  ## Write the bundle under its own hash and tell the pages that name, BEFORE the
+  ## first page is rendered. Returns the key written, `""` in a build without one.
   ##
-  ## ## Why this is here and not in a producer
+  ## The fixed `/assets/hydrate.js` is not written: a page published earlier names
+  ## it, and replacing it would give that page a script it was not rendered with.
+  if bytes.len == 0: return ""
+  result = writeContentAddressed(bytes, "js")
+  useHydrationBundle("/" & result)
+  echo "  + hydration bundle: /" & result & " (" & $(bytes.len div 1024) & " KB)"
+
+const ReplayEngineOption = "--replay-engine"
+const EngineFiles = ["worker.js", "pkg/db_backend.js", "pkg/db_backend_bg.wasm"]
+  ## What `client/hydrate/engine-pin.txt` pins. The worker imports the other two
+  ## relative to itself, so they are published as one directory.
+
+proc installReplayEngine(): seq[string] =
+  ## `--replay-engine <dir>`: write the engine under a name taken from the hash of
+  ## its three files, and tell the pages that name, BEFORE the first page is
+  ## rendered. Returns the keys written; none without the option, and the pages
+  ## then name `ReplayEngineBase`, where a deployment puts an engine itself.
   ##
-  ## Because the artifact is GLOBAL and the producers are not. The demo
-  ## generator already emitted `/idx/hash/{version}/{prefix}.bin`, and it
-  ## emitted it from inside a per-chain generation — so it indexed `demo` and
-  ## nothing else, and `chain/ingest.nim` writes `idx: nil` for a captured
-  ## chain, so the two real Aztec chains were in no index at all. Measured on a
-  ## hydrated build of 37afe34: 52 shards, 56 entries, every one of them
-  ## `demo`; `/aztec`'s own generation root carried no `idx` descriptor.
-  ##
-  ## That is worse than an index that does not exist, because §5's contract is
-  ## that "a hit is definite" and therefore a MISS is definite too. A prefix
-  ## search served from a demo-only index would have answered "no chain holds
-  ## this" for every real transaction on the site — a confident false absence,
-  ## which is the exact defect class this route has already been through once.
-  ##
-  ## Two per-chain producers writing one global path would also have raced:
-  ## `/idx/hash/{v}/{prefix}.bin` has no chain segment, so the second writer
-  ## wins and the first chain silently vanishes from the index. One global
-  ## artifact needs one writer, and this is the only place that has seen every
-  ## chain.
-  ##
-  ## `routes` is that place's evidence. It is the enumeration `staticRoutes`
-  ## already produced to decide which pages to render, so the index covers
-  ## exactly what the site publishes, by construction rather than by a second
-  ## walk that could disagree with the first.
-  # THE DECLARATION IS READ ONCE PER CHAIN AND CACHED, not per route. There are
-  # tens of thousands of routes and a handful of chains, and `chainInfo` opens
-  # the chain — a `readBlockDetail`-shaped cost — so asking it per route would
-  # make the index build quadratic in the thing it is enumerating.
-  let entries = hashEntries(root, routes)
-  if entries.len == 0:
-    # Nothing published has a hash. Emitting an empty index would publish a
-    # descriptor asserting that the index is authoritative over a corpus it
-    # does not contain, and the browser would read a definite "no" from it.
-    echo "  ! global hash index: no hash-addressable routes; not published"
-    return
-
-  # ── THE TWO PUBLISHED VERSIONS, AND WHY BOTH ────────────────────────────────
-  #
-  # Publishing-And-Caching §6.1: "a breaking change increments the schema version
-  # and is published ALONGSIDE the old version until the release that reads it is
-  # fully rolled out". §5 already puts a `{version}` segment in the index path, so
-  # the alongside needs no new mechanism — it is two directories.
-  #
-  #   /idx/hash/1/   the HEX entries only, in format 1 — byte-for-byte what this
-  #                  project has always published, and exactly as complete as the
-  #                  questions an old client can put to it (that client's
-  #                  `shapesOf` classified every non-hex string as `qsText`, so it
-  #                  never asked the index about one).
-  #   /idx/hash/2/   EVERY entry, in format 2, with a per-entry encoding tag.
-  #
-  # AND V2 IS WRITTEN ONLY WHEN IT HAS SOMETHING TO SAY. On a hex-only deployment
-  # — which is every chain this tree publishes today — it would be a re-encoding
-  # of v1 at a second path, doubling the object count for no reader. So the
-  # ordinary build emits exactly what it emitted before, which is also what keeps
-  # `just byte-identity` at zero rather than at "zero plus some new files".
-  var hexEntries: seq[HashEntry]
-  for e in entries:
-    if e.encoding == HashIndexLegacyEncoding: hexEntries.add e
-  let needV2 = hexEntries.len != entries.len
-
-  proc writeVersion(ver: string, es: seq[HashEntry]):
-      tuple[prefixes: seq[string], largest: int] =
-    var byPrefix = initTable[string, seq[HashEntry]]()
-    for e in es:
-      byPrefix.mgetOrPut(hashPrefix(e.encoding, e.identifier, HashShardPrefixLen),
-                         @[]).add e
-    for p in byPrefix.keys: result.prefixes.add p
-    result.prefixes.sort()
-    for p in result.prefixes:
-      let bytes = encodeHashShard(byPrefix[p], HashShardPrefixLen)
-      if bytes.len > result.largest: result.largest = bytes.len
-      let rel = "idx" / "hash" / ver / p & ".bin"
-      ensureDir(parentDir(OutputDir / rel))
-      writeFile(OutputDir / rel, bytes)
-
-  let v1 = writeVersion(HashIndexVersion, hexEntries)
-  let prefixes = v1.prefixes
-  let largest = v1.largest
-  var v2prefixes: seq[string]
-  var v2largest = 0
-  if needV2:
-    let v2 = writeVersion(HashIndexVersionAll, entries)
-    v2prefixes = v2.prefixes
-    v2largest = v2.largest
-
-  # THE DESCRIPTOR, which the spec does not define and the client cannot work
-  # without.
-  #
-  # Search-And-Routing §5 requires the client to "compute the shard path
-  # directly" AND requires shard depth to vary — §5.3: "shard depth follows
-  # arithmetically from the total entry count across all chains, and should be
-  # recomputed rather than fixed: more chains or more history means a deeper
-  # prefix". Those two are only compatible if the depth is discoverable, and §5
-  # names no carrier for it: the `meta.json` in that spec belongs to §6's name
-  # index, and the `{version}` in the path is given no source either.
-  #
-  # So this file closes the gap, deliberately mirroring §6's meta.json rather
-  # than inventing a shape — same directory position, same "shard count, hash
-  # function, entry count" role. `prefixLen` is what makes the depth a
-  # published fact instead of a constant compiled into a client, which is what
-  # `client/searchboot/` reads it as: it derives the minimum usable prefix
-  # length from this number and never hardcodes one. `shards` lets a query for
-  # an unoccupied prefix be answered definitively with ZERO requests.
-  #
-  # THE TOP-LEVEL FIELDS DESCRIBE VERSION 1 AND KEEP THEIR MEANING EXACTLY.
-  # §6.1's other rule — "data schemas are additive only within a schema version;
-  # new fields are ignored by older clients" — is what makes the window work from
-  # this end: an old client reads `indexVersion`, `prefixLen` and `shards` and
-  # gets the hex index it has always got, and never learns v2 exists. The
-  # `versions` array is the additive field a new client reads instead, and it
-  # describes each published version SEPARATELY because the two do not share a
-  # shard list, a largest-shard size, or — in general — a depth.
-  #
-  # DEPTH IS PER VERSION AND NOT GLOBAL, which is the part §5.3's arithmetic
-  # forces once the index is not single-alphabet. "Shard depth follows
-  # arithmetically from the total entry count" assumes a character carries a
-  # fixed amount of key space, and it does not across alphabets: two hex
-  # characters select one of 256 shards, two base58 characters one of 3,364.
-  # A single published `prefixLen` could not size both, so each version carries
-  # its own — and `entryCountByEncoding` is published beside it so §5.3's
-  # recomputation can actually be RUN by a reader rather than estimated.
-  proc shardsArray(ps: seq[string]): JsonNode =
-    result = newJArray()
-    for p in ps: result.add %p
-  var byEncoding = initTable[string, int]()
-  for e in entries: byEncoding[e.encoding] = byEncoding.getOrDefault(e.encoding) + 1
-  var encCounts = newJObject()
-  var encNames: seq[string]
-  for k in byEncoding.keys: encNames.add k
-  encNames.sort()
-  for k in encNames: encCounts[k] = %byEncoding[k]
-
-  var versions = newJArray()
-  versions.add %*{
-    "version": HashIndexVersion, "format": HashFmtHexBytes,
-    "prefixLen": HashShardPrefixLen, "encodings": [%HashIndexLegacyEncoding],
-    "shardCount": prefixes.len, "entryCount": hexEntries.len,
-    "largestShardBytes": largest, "shards": shardsArray(prefixes)}
-  if needV2:
-    var allEncodings = newJArray()
-    for k in encNames: allEncodings.add %k
-    versions.add %*{
-      "version": HashIndexVersionAll, "format": HashFmtKeyForm,
-      "prefixLen": HashShardPrefixLen, "encodings": allEncodings,
-      "shardCount": v2prefixes.len, "entryCount": entries.len,
-      "largestShardBytes": v2largest, "shards": shardsArray(v2prefixes)}
-
-  var meta = %*{
-    "indexVersion": HashIndexVersion,
-    "prefixLen": HashShardPrefixLen,
-    "shardCount": prefixes.len,
-    "entryCount": hexEntries.len,
-    "largestShardBytes": largest,
-    "shards": shardsArray(prefixes)}
-  # ADDITIVE, AND ONLY WHEN THERE IS A SECOND VERSION. A `versions` array that
-  # described one version would be a second, redundant statement of the six
-  # fields above — two places for the same fact, which is the drift every other
-  # part of this seam was spent removing. It appears exactly when it says
-  # something the top-level fields cannot.
-  if needV2:
-    meta["versions"] = versions
-    meta["entryCountByEncoding"] = encCounts
-    meta["preferredVersion"] = %HashIndexVersionAll
-  writeFile(OutputDir / "idx" / "hash" / "meta.json", pretty(meta))
-  echo "  + global hash index: " & $hexEntries.len & " entries over " &
-    $prefixes.len & " shards (v" & HashIndexVersion & ", prefixLen " &
-    $HashShardPrefixLen & ", largest " & $largest & " B)"
-  if needV2:
-    echo "  + global hash index: " & $entries.len & " entries over " &
-      $v2prefixes.len & " shards (v" & HashIndexVersionAll & ", all encodings, " &
-      "largest " & $v2largest & " B) — published alongside v" & HashIndexVersion &
-      " per Publishing-And-Caching §6.1"
+  ## That address holds one engine at a time, for every page ever published. Here a
+  ## new engine gets a new address, and an earlier page keeps the one it was
+  ## rendered with.
+  let args = commandLineParams()
+  let oi = args.find(ReplayEngineOption)
+  if oi < 0: return @[]
+  if oi + 1 >= args.len: quit(ReplayEngineOption & " needs a directory", 2)
+  let given = args[oi + 1]
+  var bytes: seq[string]
+  var named = ""
+  for f in EngineFiles:
+    if not fileExists(given / f):
+      quit("replay engine is incomplete: " & given / f & " is not there", 2)
+    bytes.add readFile(given / f)
+    if bytes[^1].len == 0: quit("replay engine is incomplete: " & given / f & " is empty", 2)
+    named.add f & " " & ($secureHash(bytes[^1])).toLowerAscii & "\n"
+  let dir = "_a/" & ($secureHash(named)).toLowerAscii[0 ..< 16]
+  for i, f in EngineFiles:
+    let key = dir & "/" & f
+    ensureDir(parentDir(OutputDir / key))
+    writeFile(OutputDir / key, bytes[i])
+    result.add key
+  useReplayEngine("/" & dir & "/")
+  echo "  + replay engine: /" & dir & "/"
 
 proc buildVersionIndexes(root: DataRoot, routes: seq[string]) =
   ## The ledger-version index (`contract/versionidx.nim`), one per chain whose registry
@@ -660,28 +518,22 @@ proc installSettingsBundle() =
   echo "  + settings bundle: " & SettingsBundle & " (" &
     $(getFileSize(built) div 1024) & " KB)"
 
-proc urlsetXml(routes: seq[string]): string =
-  result = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-  result.add "<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
-  for route in routes:
-    result.add "  <url><loc>" & SiteDomain & route & "</loc></url>\n"
-  result.add "</urlset>\n"
-
 proc writeSitemapFiles(files: OrderedTable[string, seq[string]], only: HashSet[string]) =
   ## S1 (Rendering-And-Delivery §4.4): `sitemap.xml` is an INDEX of per-chain,
   ## per-epoch files, never one file — the single file had grown to 288,187 URLs,
   ## nearly six times the protocol's 50,000. A sealed epoch's file never changes, so
   ## a pack writes only the files it touched (`only`; empty = all) plus the index.
-  var index = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
-  index.add "<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+  ##
+  ## The XML is written by `sitemap_xml`: every `<loc>` is XML-escaped, and a
+  ## route or file name outside the route alphabet raises, failing the export.
+  var names: seq[string]
   for file, routes in files:
     doAssert routes.len <= 50_000, file & " holds " & $routes.len & " URLs"
-    index.add "  <sitemap><loc>" & SiteDomain & "/" & file & "</loc></sitemap>\n"
+    names.add file
     if only.len == 0 or file in only:
       ensureDir(parentDir(OutputDir / file))
-      writeFile(OutputDir / file, urlsetXml(routes))
-  index.add "</sitemapindex>\n"
-  writeFile(OutputDir / "sitemap.xml", index)
+      writeFile(OutputDir / file, urlsetXml(SiteDomain, routes))
+  writeFile(OutputDir / "sitemap.xml", sitemapIndexXml(SiteDomain, names))
 
 proc generateSitemap(r: DataRoot) =
   writeSitemapFiles(sitemapFiles(r), initHashSet[string]())
@@ -738,6 +590,9 @@ proc exportSite() =
   # Fresh output tree.
   if dirExists(OutputDir): removeDir(OutputDir)
   ensureDir(OutputDir)
+
+  # Asked first, so a hydrating build without its bundle stops before the ingest.
+  let hydrationBytes = hydrationBundleBytes()
 
   # Step 1: ingest every captured live-chain snapshot. Two producers, one tree, one
   # contract — everything below (route enumeration, reader, the five §7.0 views, the
@@ -831,10 +686,33 @@ proc exportSite() =
     # brotli has no magic number, the manifest's `encoding`/`storedBytes`/
     # `storedHash` are what say so — which is exactly why those three fields
     # exist.
-    let ing = ingestSnapshot(IngestConfig(outDir: OutputDir,
-                                          snapshotDir: snapshotDir,
-                                          scope: isCuratedIfWhole,
-                                          containerEncoding: PublishedEncoding))
+    # THE DEBUG DIGEST TOOL, AS A PRODUCTION INGEST RUNS IT (SEC-962). The ingest shows a
+    # bundle the capture offers only when its debug digest, recomputed by the shared rule
+    # from the debug information the bundle carries, equals every recorded digest
+    # (`tools/chain/debug-digest.mjs`, which `ingest-range.mjs` passes the chain ingest).
+    # Without a digester every such bundle is withheld, so a class whose records state the
+    # pinned binding would be published at the bytecode level here while the chain ingest
+    # admits it. `node` is on the build's PATH (`packages.default`'s `nodejs`); a missing
+    # one makes the digester answer "not recomputed", which withholds, never admits.
+    # A CAPTURE WHOSE TRANSACTIONS OFFER CONFLICTING SOURCE BUNDLES is refused (this is a
+    # fixed capture build), and every conflict is printed here, one per line, before
+    # the refusal: its message is bounded so that it survives Nim's printer of an
+    # uncaught exception, and it points to these lines for the whole list.
+    let ing =
+      try:
+        ingestSnapshot(IngestConfig(outDir: OutputDir,
+                                    snapshotDir: snapshotDir,
+                                    scope: isCuratedIfWhole,
+                                    containerEncoding: PublishedEncoding,
+                                    # This export renders the chain's home and
+                                    # entry pages, so its root declares them.
+                                    renderLayer: entryPagesRender(),
+                                    debugDigest: nodeDebugDigester(
+                                      repoRoot() / "tools" / "chain" / "debug-digest.mjs")))
+      except BundleConflictError as e:
+        echo "  ! source bundle conflicts in " & snapshotDir & " (" & $e.conflicts.len & "):"
+        for c in e.conflicts: echo "    " & conflictLine(c)
+        raise
     # A chain with NO traces is reported as such rather than omitted. It is the
     # expected outcome on a chain whose transactions arrive further apart than
     # the replay window is wide, and a build log that quietly said nothing about
@@ -859,6 +737,9 @@ proc exportSite() =
       "), " & $ing.transactions & " transactions, " & traceNote &
       "; watched " & $ing.observedBlocks & " blocks / " &
       $ing.observedTransactions & " transactions" & scopeNote
+    # What the capture's artifact-resolution sidecar did not supply, one line each.
+    for n in ing.sidecarNotices:
+      echo "    sidecar: " & n
 
   # Step 1b: the SYNTHETIC demo tree — published again, and the reason is the front page.
   #
@@ -1015,23 +896,25 @@ proc exportSite() =
   # rendered because every page's `<head>` names it.
   block:
     let cssBytes = siteCss()
-    let cssName = ($secureHash(cssBytes)).toLowerAscii[0 ..< 16] & ".css"
-    ensureDir(OutputDir / "_a")
-    writeFile(OutputDir / "_a" / cssName, cssBytes)
-    useExternalCss("/_a/" & cssName)
-    echo "  + stylesheet: /_a/" & cssName & " (" & $cssBytes.len &
+    let cssKey = writeContentAddressed(cssBytes, "css")
+    useExternalCss("/" & cssKey)
+    echo "  + stylesheet: /" & cssKey & " (" & $cssBytes.len &
       " bytes, once instead of per page)"
+  # The hydration bundle the same way, for the same reason and at the same moment.
+  discard installHydrationBundle(hydrationBytes)
+  discard installReplayEngine()
   var rendered = 0
   # SAME REASONING AS THE ENUMERATION ABOVE: over a production data plane this
   # loop is 288,000-odd renders and a write each, and its only output was the
   # total at the end. Every 5,000 — a fifth of the enumeration's cadence,
   # because a render is slower than a walk step and a line per 2,000 would be
   # noisier without being more informative.
+  var islandWriter = newIslandWriter(root)
   let renderStart = epochTime()
   for route in routes:
     let (status, body, _) = renderRoute(root, route)
     if status == 200:
-      writeCleanUrl(route, body)
+      islandWriter.writePage(route, body)
       inc rendered
     else:
       echo "  ! " & route & " (status " & $status & ")"
@@ -1045,7 +928,7 @@ proc exportSite() =
   # §5's global hash index, over the routes just rendered. After the render
   # loop because it is built from the same enumeration: whatever got a page is
   # what the index claims to cover, and neither can drift from the other.
-  buildGlobalHashIndex(root, routes)
+  buildGlobalHashIndex(OutputDir, root, routes)
   # …and the per-chain ledger-version index, from the same enumeration, for the chains
   # whose registry row declares `globalVersion` and for no other.
   buildVersionIndexes(root, routes)
@@ -1060,12 +943,16 @@ proc exportSite() =
   # body is two answers to one question, and only one of them would be tested.
   let (notFoundStatus, notFoundBody, _) = renderRoute(root, "/__not_found__")
   doAssert notFoundStatus == 404, "renderRoute stopped 404ing an unknown path"
-  writeFile(OutputDir / "404.html", notFoundBody)
+  # Through the same rewrite as every other page, and the same refusal.
+  let notFoundPage = neutralizeIslandToken(notFoundBody)
+  if pageTokenProblem(notFoundPage).len > 0:
+    stderr.writeLine "static-export: REFUSED page 404.html: " & pageTokenProblem(notFoundPage)
+    quit 3
+  writeFile(OutputDir / "404.html", notFoundPage)
   echo "  + 404.html (Page-Descriptions §14 'not on this chain')"
 
   # Step 3: assets + crawl files.
   copyStaticAssets()
-  installHydrationBundle()
   installSearchBundle()
   installSettingsBundle()
   # `sitemapRoutes`, not `routes`: every route is RENDERED, and a `noindex`
@@ -1088,97 +975,132 @@ proc exportPack(manifestPath, dataDir, outDir: string) =
   ## (Publishing-And-Caching §2.5).
   let m = parseJson(readFile(manifestPath))
   let delta = RenderDelta(chain: m["chain"].getStr,
-    prevHead: m{"prevHead"}.getInt(-1), prevFinalized: m{"prevFinalized"}.getInt(-1))
-  OutputDir = outDir
+    prevHead: m{"prevHead"}.getInt(-1), prevFinalized: m{"prevFinalized"}.getInt(-1),
+    prevGeneration: m{"prevGeneration"}.getStr)          # "" for a chain's first pack
+  # Rendered into a SIBLING directory and moved into place only when the pack is
+  # complete, so a pack that stops (a refused page exits 3) leaves `outDir` exactly as
+  # it was: never a partial or a stale page beside the new ones. A partial directory
+  # from an earlier stopped run is removed first.
+  # `outDir` must be new or empty: the pack is the whole of it, so nothing stale from
+  # another run can sit beside it, and no data tree given as `--out` is ever removed.
+  if dirExists(outDir):
+    for _ in walkDir(outDir):
+      stderr.writeLine "static-export: REFUSED --out " & outDir &
+        ": it is not empty; a render pack is written to a new directory"
+      quit 2
+  # A pack's pages carry the same <script> as a release's, so the pack carries the file
+  # it names. Asked before anything is written: a pack without it is refused whole.
+  let hydrationBytes = hydrationBundleBytes()
+  let partial = outDir.normalizedPath & ".partial"
+  if dirExists(partial): removeDir(partial)
+  OutputDir = partial
   ensureDir(OutputDir)
   let root = newDataRoot(dataDir)
+  # The same three caches the whole-site export turns on, for the same reason
+  # (one export is one moment): `routesAffectedBy` with `prevHead -1` IS the
+  # whole-site enumeration for one chain, and every list page it then renders
+  # asks for the block list again. Without the memo each of those rebuilt it.
   enableSingletonJsonCache()
-  let cssBytes = siteCss()
-  let cssName = ($secureHash(cssBytes)).toLowerAscii[0 ..< 16] & ".css"
-  ensureDir(OutputDir / "_a")
-  writeFile(OutputDir / "_a" / cssName, cssBytes)
-  useExternalCss("/_a/" & cssName)
-  var declared = @["_a/" & cssName, "sitemap.xml"]
+  enableBlockRefMemo()
+  enableHeightIndexMemo()
+  let cssKey = writeContentAddressed(siteCss(), "css")
+  useExternalCss("/" & cssKey)
+  var declared = @[cssKey, "sitemap.xml"]
+  let bundleKey = installHydrationBundle(hydrationBytes)
+  if bundleKey.len > 0: declared.add bundleKey
+  declared.add installReplayEngine()
   var rendered = 0
   var pages: seq[string]       # every page this pack rendered: the publisher
                                # overwrites the ones the store already holds
-  let routes = routesAffectedBy(root, delta)
+  let routes =
+    try: routesAffectedBy(root, delta)
+    except DataPlaneError:
+      stderr.writeLine "static-export: REFUSED pack: " & getCurrentExceptionMsg().replace('\n', ' ')
+      quit 3
+  var islandWriter = newIslandWriter(root)
   for route in routes:
-    let (status, body, _) = renderRoute(root, route)
+    # A page whose data the tree does not hold (a block that lists a transaction with no
+    # facts, for one) is a refused pack, by name and route, exit 3 like the refusal
+    # above: never an unhandled exception. `outDir` stays as it was: the partial
+    # directory is the only thing written, and the next run with that `--out` removes it.
+    let (status, body, _) =
+      try: renderRoute(root, route)
+      except DataPlaneError:
+        stderr.writeLine "static-export: REFUSED pack: " & route & ": " &
+          getCurrentExceptionMsg().replace('\n', ' ')
+        quit 3
     if status != 200:
       echo "  ! " & route & " (status " & $status & ")"
       continue
-    writeCleanUrl(route, body)
+    islandWriter.writePage(route, body)
     pages.add (if route == "/": "index.html" else: route.strip(chars = {'/'}) & "/index.html")
     inc rendered
     let seg = route.strip(chars = {'/'}).split('/')[0]
     if seg != delta.chain:
       declared.add (if route == "/": "index.html" else: route.strip(chars = {'/'}) & "/index.html")
   # S2: the hashes this pack added, as a DELTA layer over the stored index
-  # (`--hash-meta`, the descriptor the store serves now). A release folds them.
+  # (`--hash-meta`, the descriptor the store serves now), which takes in this chain's smaller
+  # layers from the data tree (`addIndexLayer`).
   let params = commandLineParams()
   let mi = params.find("--hash-meta")
   if mi >= 0 and mi + 1 < params.len:
     var meta = parseJson(readFile(params[mi + 1]))
-    let prefixLen = meta["prefixLen"].getInt
-    let dir = "d-" & chainInfo(root, delta.chain).generation
     var entityRoutes: seq[string]
     for route in routes:
       if route.strip(chars = {'/'}).split('/').len == 3: entityRoutes.add route
     let entries = hashEntries(root, entityRoutes)
-    proc writeDelta(ver: string, es: seq[HashEntry]): JsonNode =
-      var byPrefix = initTable[string, seq[HashEntry]]()
-      for e in es:
-        byPrefix.mgetOrPut(hashPrefix(e.encoding, e.identifier, prefixLen), @[]).add e
-      var ps: seq[string]
-      for k in byPrefix.keys: ps.add k
-      ps.sort()
-      var shards = newJArray()
-      for p in ps:
-        let rel = "idx" / "hash" / ver / dir / p & ".bin"
-        ensureDir(parentDir(OutputDir / rel))
-        writeFile(OutputDir / rel, encodeHashShard(byPrefix[p], prefixLen))
-        declared.add rel
-        shards.add %p
-      %*{"dir": dir, "entryCount": es.len, "shards": shards}
-    proc appendDelta(node: JsonNode, d: JsonNode) =
-      var kept = newJArray()
-      if node{"deltas"} != nil:
-        for x in node["deltas"]:
-          if x{"dir"}.getStr != dir: kept.add x     # a re-run replaces its own delta
-      kept.add d
-      node["deltas"] = kept
-    var hexEntries: seq[HashEntry]
-    for e in entries:
-      if e.encoding == HashIndexLegacyEncoding: hexEntries.add e
-    let v1 = meta{"indexVersion"}.getStr(HashIndexVersion)
-    var v1Delta: JsonNode = nil
-    if hexEntries.len > 0:
-      v1Delta = writeDelta(v1, hexEntries)
-      appendDelta(meta, v1Delta)
-    if meta{"versions"} != nil:
-      for v in meta["versions"]:
-        let ver = v{"version"}.getStr
-        if ver == v1:
-          if v1Delta != nil: appendDelta(v, v1Delta)
-        elif entries.len > 0:
-          appendDelta(v, writeDelta(ver, entries))
-    ensureDir(OutputDir / "idx" / "hash")
-    writeFile(OutputDir / "idx" / "hash" / "meta.json", pretty(meta))
-    declared.add "idx/hash/meta.json"
-    echo "  + hash index delta " & dir & ": " & $entries.len & " entries"
+    declared.add addIndexLayer(OutputDir, dataDir, delta.chain, meta, entries)
+    echo "  + hash index: " & $entries.len & " entries, " & $meta{"deltas"}.getElems.len & " layer(s)"
   let files = sitemapFiles(root)
-  let touched = sitemapFilesOf(root, routes)
+  var touched = sitemapFilesOf(root, routes)
+  # Every pack writes the site part as well: it is tiny, every chain's pack can build it,
+  # and the publisher's merged index names every part in the store, so a part no pack
+  # writes would be the one the index cannot name (Publishing-And-Caching §2.5, S4).
+  if files.hasKey("sitemap/site.xml"): touched.incl "sitemap/site.xml"
   writeSitemapFiles(files, touched)
   for f in touched: declared.add f
   ensureDir(OutputDir / "_pack")
   writeFile(OutputDir / "_pack" / "declared-globals.txt", declared.join("\n") & "\n")
   writeFile(OutputDir / "_pack" / "pages.txt", pages.join("\n") & "\n")
+  # Complete: the pack becomes `outDir` (new or empty, checked above).
+  if dirExists(outDir): removeDir(outDir)
+  moveDir(partial, outDir)
+  OutputDir = outDir
   echo $(%*{"chain": delta.chain, "routes": routes.len, "rendered": rendered,
             "sitemapFiles": touched.len, "declaredGlobals": declared.len})
 
+proc exportHashIndexRebuild(chain, dataDir, storeDir, outDir: string) =
+  ## The opening's index (site-publish.md §5): `chain`'s entries rebuilt from its new
+  ## generation, every other chain's kept as the store holds them. Writes
+  ## `outDir/idx/hash/**` and `outDir/_hashidx/keys.txt`, the keys to publish with
+  ## `--declared-globals` and `--overwrite-pages` (a release overwrites the base too).
+  ensureDir(outDir)
+  let root = newDataRoot(dataDir)
+  enableSingletonJsonCache()
+  enableBlockRefMemo()      # the enumeration below walks every page; see `exportPack`
+  enableHeightIndexMemo()
+  let routes = routesAffectedBy(root, RenderDelta(chain: chain, prevHead: -1, prevFinalized: -1))
+  let r = rebuildHashIndexFor(outDir, chain, root, routes, storeDir)
+  var keys: seq[string]
+  for f in walkDirRec(outDir / "idx" / "hash"):
+    keys.add relativePath(f, outDir).replace('\\', '/')
+  keys.sort()
+  ensureDir(outDir / "_hashidx")
+  writeFile(outDir / "_hashidx" / "keys.txt", keys.join("\n") & "\n")
+  echo %*{"chain": chain, "kept": r.kept, "removed": r.removed, "added": r.added,
+          "keys": keys.len}
+
 when isMainModule:
   let args = commandLineParams()
+  let hi = args.find("--rebuild-hash-index")
+  if hi >= 0:
+    proc hval(flag: string): string =
+      let k = args.find(flag)
+      if k < 0 or k + 1 >= args.len: quit("--rebuild-hash-index needs " & flag, 2)
+      args[k + 1]
+    if hi + 1 >= args.len: quit("--rebuild-hash-index needs a chain", 2)
+    exportHashIndexRebuild(args[hi + 1], hval("--data"), hval("--hash-store"), hval("--out"))
+    quit 0
   let i = args.find("--routes-affected-by")
   if i >= 0:
     proc val(flag: string): string =

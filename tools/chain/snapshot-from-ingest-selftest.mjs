@@ -15,7 +15,7 @@
 // reader of the site can detect. So every arm below removes exactly one published
 // member and asserts the tool refuses by name.
 
-import { mkdtempSync, mkdirSync, writeFileSync, rmSync, cpSync } from 'node:fs';
+import { mkdtempSync, mkdirSync, writeFileSync, rmSync, cpSync, readFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { execFileSync } from 'node:child_process';
@@ -42,7 +42,7 @@ const HASH = '0x1159d7e7bd7e91c6c86c4329b35ba482a812a9c6918cad4038909e3e9383da5b
 // the two claims that say WHAT it assembled simply disappeared, which is the
 // `never ran` verdict wearing a pass's clothes. They are now always asserted
 // and carry their own "this was not measured" detail.
-const BASE_ARMS = 15;
+const BASE_ARMS = 18;
 
 let failures = 0;
 let asserted = 0;
@@ -130,6 +130,50 @@ const refusals = [
   ['window.finalized missing', (s) => { delete s.observation.tags.finalized; }, 'window.finalized'],
   ['a row naming an absent container', (s) => { s.containerPresent = false; }, 'name a container the bucket does not hold'],
 ];
+
+// A HEIGHT THE FOLLOWER SWAPPED: the archive keeps both blocks and both rows, under keys that name
+// them, and the rebuild takes the block no other replaces and the row of that block.
+{
+  const { createHash } = await import('node:crypto');
+  const sha = (b) => createHash('sha256').update(b).digest('hex');
+  const k = (hex) => hex.replace(/^0x/, '').slice(0, 16);
+  const HA = `0x${'a'.repeat(64)}`, HB = `0x${'b'.repeat(64)}`, GONE = `0x${'d'.repeat(64)}`;
+  const swapped = (extra = () => {}) => {
+    const root = makeBucket((st) => { st.row = null; st.containerPresent = false; st.block = null; });
+    const cap = join(root, 'captures', CHAIN), blk = join(root, 'blocks', CHAIN);
+    const base = { number: 30541, parentArchiveRoot: '0xaaa' };
+    writeFileSync(join(blk, '30541.json'), JSON.stringify({ ...base, hash: HA, transactions: [HASH, GONE] }));
+    writeFileSync(join(blk, `30541.${k(HB)}.json`), JSON.stringify({ ...base, hash: HB, replaces: HA, transactions: [HASH] }));
+    const put = (tx, block, bytes) => {
+      const c = sha(bytes);
+      writeFileSync(join(cap, `${tx}.${k(c)}.ct`), bytes);
+      writeFileSync(join(cap, `${tx}.${k(block)}.${k(c)}.tx.json`), JSON.stringify({ txHash: tx, blockNumber: 30541,
+        txIndexInBlock: 0, outcome: 'replayed', revertCode: 0, reason: null, refusalReason: null,
+        container: `ct/${tx}.ct`, containerBytes: bytes.length, containerSha256: c, blockHash: block,
+        effects: { matched: 1, mismatched: 0, reproduced: true }, recording: { steps: 1 },
+        cost: [{ name: 'transactionFee', used: '0x01', unit: 'fee-juice' }], executions: [{ selector: '0x01' }] }));
+    };
+    put(HASH, HA, 'CT-IN-A'); put(HASH, HB, 'CT-IN-B'); put(GONE, HA, 'CT-GONE');
+    extra(blk);
+    return root;
+  };
+  const r = run(swapped());
+  const snap = r.ok ? JSON.parse(readFileSync(join(r.out, 'snapshot.json'), 'utf8')) : null;
+  const row = snap?.transactions.find((t) => t.txHash === HASH);
+  check('a swapped height: the block no other replaces (B) is taken, with the row of B and the container that row names',
+    r.ok && snap.blocks.length === 1 && snap.blocks[0].hash === HB && row?.blockHash === HB
+    && readFileSync(join(r.out, 'ct', `${HASH}.ct`), 'utf8') === 'CT-IN-B', r.ok ? JSON.stringify(r.report) : r.stderr);
+  check('…and a transaction whose only row is in the replaced block is left out, and counted',
+    r.ok && !snap.transactions.some((t) => t.txHash === GONE) && r.report.notOnTheChain === 1,
+    r.ok ? JSON.stringify(r.report) : r.stderr);
+  if (r.out) rmSync(r.out, { recursive: true, force: true });
+  const back = run(swapped((blk) => writeFileSync(join(blk, `30541.${k(HA)}.json`),
+    JSON.stringify({ number: 30541, parentArchiveRoot: '0xaaa', hash: HA, replaces: HB, transactions: [HASH] }))));
+  check('refuses: A, then B, then A again leaves no block that another does not replace, and names both',
+    !back.ok && back.stderr.includes('ReplacedBlocksUnresolved') && back.stderr.includes(HA) && back.stderr.includes(HB),
+    back.ok ? 'it ASSEMBLED instead of refusing' : back.stderr.slice(0, 200));
+  rmSync(back.out, { recursive: true, force: true });
+}
 
 for (const [name, mutate, needle] of refusals) {
   const r = run(makeBucket(mutate));

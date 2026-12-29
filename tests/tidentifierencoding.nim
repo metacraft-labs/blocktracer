@@ -515,10 +515,12 @@ suite "the additive rule: an older client reads it and behaves identically":
     #    nothing but the registry they came from.
     let newTid = deriveTraceArtifactId("exec-1", newPin.recorder.id,
                                        newPin.recorder.build,
-                                       newPin.profile.hash, newPin.traceSchema)
+                                       newPin.profile.hash, newPin.traceSchema,
+        deriveDisplayDecisionId([]))
     let oldTid = deriveTraceArtifactId("exec-1", oldPin.recorder.id,
                                        oldPin.recorder.build,
-                                       oldPin.profile.hash, oldPin.traceSchema)
+                                       oldPin.profile.hash, oldPin.traceSchema,
+        deriveDisplayDecisionId([]))
     ck newTid == oldTid
     ck newTid.len > 0
 
@@ -576,7 +578,8 @@ suite "the additive rule: an older client reads it and behaves identically":
     let beforeTid = deriveTraceArtifactId("exec-1", before.recorder.id,
                                           before.recorder.build,
                                           before.profile.hash,
-                                          before.traceSchema)
+                                          before.traceSchema,
+        deriveDisplayDecisionId([]))
     var reg = rawRegistry(tree)
     reg["chains"][slug]["traceSchema"] = %"ctfs/v99"
     writeRegistry(tree, reg)
@@ -584,7 +587,8 @@ suite "the additive rule: an older client reads it and behaves identically":
     ck after.traceSchema == "ctfs/v99"
     let afterTid = deriveTraceArtifactId("exec-1", after.recorder.id,
                                          after.recorder.build,
-                                         after.profile.hash, after.traceSchema)
+                                         after.profile.hash, after.traceSchema,
+        deriveDisplayDecisionId([]))
     ck afterTid != beforeTid
     removeDir tree
 
@@ -2468,7 +2472,9 @@ suite "the boundary: who knows about each half of the seam":
     # sharded paths themselves — they ask the Client SDK (`addressIndexPathFor`,
     # `readTxState`), which resolves through the generation root's listing because
     # those objects are now carried forward under earlier generations.
-    ck expectedLen("declaration", "client") == 7
+    # 8 AND NOT 7 (2026-12-22): `islands.nim` writes each entry page's #bt-data island
+    # from the entity's published /d objects, read at the declaration-keyed paths.
+    ck expectedLen("declaration", "client") == 8
     # 3 AND NOT 2: `tools/chain/snapshot-contract-selftest.mjs` joined when §5.6's
     # declaration became reachable. The member is in §5.2b's census now, so the
     # census check names it — and its §15 asserts the SHAPE of the reader's one
@@ -2500,7 +2506,13 @@ suite "the boundary: who knows about each half of the seam":
     #
     # TEN AND NOT NINE (2026-11-03): `produce-aptos-snapshot.mjs`, the fourth producer
     # that declares the member (hex for every kind).
-    ck expectedLen("declaration", "tools") == 10
+    #
+    # ELEVEN AND NOT TEN (2026-12-20): `check-served-trees-selftest.mjs` writes the
+    # registry row of its fixture trees, so it declares the member (hex for every kind).
+    #
+    # TWELVE AND NOT ELEVEN (2026-12-22): `hostile-corpus-precheck.mjs` lists the member
+    # among the snapshot paths an ingest rule reads, and compares it with the capture.
+    ck expectedLen("declaration", "tools") == 12
     ck expectedLen("caseRule", "src") == 6
     ck expectedLen("caseRule", "client") == 3
     ck expectedLen("caseRule", "tools") == 1
@@ -2508,7 +2520,13 @@ suite "the boundary: who knows about each half of the seam":
     # registry row at all — that is the whole point of keying per identifier
     # SHAPE — so its population is asserted separately from the other two.
     ck expectedLen("indexKey", "src") == 4
-    ck expectedLen("indexKey", "client") == 3
+    # FIVE AND NOT THREE (2026-12-16): #139 moved the index's entries and writer
+    # out of `static_export.nim` into `hash_index.nim`, which the release and the
+    # opening's one-chain rebuild both call; the release keeps keying its delta
+    # layer, and `test_render_pack.nim` writes a stored index with a delta shard.
+    # FOUR AND NOT FIVE (2026-12-27): the release's file, `static_export.nim`, left. The
+    # layer that a publish adds is keyed in `hash_index.nim` (`addIndexLayer`) now.
+    ck expectedLen("indexKey", "client") == 4
     ck expectedLen("indexKey", "tools") == 1
     # EVERY expected entry carries the REASON it is one. An allowlist whose
     # entries say nothing is a list nobody reviews.
@@ -2765,4 +2783,17 @@ suite "the boundary: who knows about each half of the seam":
 # `declaration`/`client` census (2026-11-07), one `ck fileExists(...)` each.
 # 925 -> 923 (2026-12-03): `address_vm.nim` and `chain_vm.nim` left the same census —
 # they ask the Client SDK for the listed path now — one `ck fileExists(...)` each.
-expectCount(923)
+# 923 -> 925 (2026-12-16): `hash_index.nim` and `test_render_pack.nim` joined the
+# `indexKey` census (#139 moved the index writer out of `static_export.nim`).
+# 925 -> 926 (2026-12-20): `check-served-trees-selftest.mjs` joined the
+# `declaration`/`tools` census (SEC-962), one more `ck fileExists(...)` by the same
+# arithmetic. The census size above moved to eleven with it; this total did not.
+# 926 -> 927 (2026-12-22): `hostile-corpus-precheck.mjs` joined the `declaration`/`tools`
+# census, one more `ck fileExists(...)` by the same arithmetic; the census size moved to
+# twelve with it.
+# 927 -> 928 (2026-12-22): `islands.nim` joined the `declaration`/`client` census (it
+# writes each entry page's #bt-data island from /d objects read at declaration-keyed
+# paths), one more `ck fileExists(...)` by the same arithmetic.
+# 928 -> 927 (2026-12-27): `static_export.nim` left the `indexKey`/`client` census (the
+# layer that a publish adds is keyed in `hash_index.nim`), and with it its own check.
+expectCount(927)

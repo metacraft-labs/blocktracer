@@ -99,16 +99,18 @@ import { readdirSync, readFileSync, statSync } from "node:fs";
 import { dirname, join, normalize, posix, relative, resolve as resolvePath, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 
+import { BUNDLE_KEY_RE, BUNDLE_URL_PATTERN, bundleKeyFor, bundleKeysIn }
+  from "../capture/lib/hydration-bundle.mjs";
+
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO_ROOT = resolvePath(HERE, "..", "..");
 const DEFAULT_DIR = join(REPO_ROOT, "client", "dist");
 
-// The hydration bundle's URL is a build-time `-d:hydrationBundle=` define, and
-// `client/Justfile` sets it to this. It is written here as a literal on purpose:
-// this file reads the PUBLISHED BYTES, and the published bytes are where that
-// define ended up. Reading the Justfile instead would make the guard agree with
-// the build configuration rather than with the deployment.
-const HYDRATION_BUNDLE_URL = "/assets/hydrate.js";
+// The hydration bundle is `/_a/<hash of its bytes>.js`, so its URL is found in the
+// PUBLISHED BYTES and not written here. `/assets/hydrate.js` is the fixed address it
+// had before: this build does not write it, and a tree that carries one must have a
+// page that names it, like any other bundle.
+const FIXED_BUNDLE_KEY = "assets/hydrate.js";
 
 // The attributes through which this product hands a same-origin URL to script.
 // `src`/`href` are the HTML ones; the rest are how the exporter passes a URL
@@ -409,12 +411,14 @@ export function run({ dir, requireTraces }) {
   const containerRefs = tally();        // A3 — `/t/**/*.ct` named by a page
   const liveContainerRefs = tally();    // A1 — named containers the LIVE bucket holds, not this tree
   const containerPages = new Set();     // A3 — how many PAGES name one
-  const bundleRefs = tally();           // A4 — pages naming the hydration bundle
-  const bundlePages = new Set();        // A4 — same, for the bundle
+  const bundlePages = new Map();        // A4 — bundle key → the pages naming it
+  const shells = new Set();             // A4 — debugger pages, by their <html> tag
 
   for (const page of pages) {
     let html;
     try { html = readFileSync(page, "utf8"); } catch { continue; }
+    // The shell that must hydrate, read from its <html> tag and not from its script.
+    if (/<html\b[^>]*\bdata-register="debugger"/.test(html)) shells.add(rel(page));
     for (const { attr, raw } of extractRefs(html)) {
       attrHits.set(attr, attrHits.get(attr) + 1);
       const c = classifyRef(raw);
@@ -466,9 +470,10 @@ export function run({ dir, requireTraces }) {
         add_(containerRefs, where);
         containerPages.add(where.page);
       }
-      if (c.path === HYDRATION_BUNDLE_URL) {
-        add_(bundleRefs, where);
-        bundlePages.add(where.page);
+      const key = c.path.replace(/^\/+/, "");
+      if (key === FIXED_BUNDLE_KEY || BUNDLE_KEY_RE.test(key)) {
+        if (!bundlePages.has(key)) bundlePages.set(key, new Set());
+        bundlePages.get(key).add(where.page);
       }
     }
   }
@@ -561,23 +566,45 @@ export function run({ dir, requireTraces }) {
   // mistake — a page naming a bundle that was never built — is already an A1
   // failure, so the two directions are both covered without either being able
   // to mask the other.
-  const bundlePath = join(dir, HYDRATION_BUNDLE_URL.replace(/^\/+/, ""));
-  const bundleStat = statOf(bundlePath);
-  if (!bundleStat || !bundleStat.isFile()) {
-    add("A4", "the hydration bundle is referenced when it is shipped", true,
-      `no ${HYDRATION_BUNDLE_URL} in the publish tree — this build ships no hydration bundle, ` +
-      `which is legitimate (the Embed SDK was absent). ${bundleRefs.n} page(s) reference it; ` +
+  //
+  // EVERY DEBUGGER PAGE NAMES ONE, not just some page: the pages are found by their
+  // <html> tag, so one that lost its script is a still frame and is reported.
+  //
+  // AND THE NAME IS THE HASH OF THE BYTES. `/_a/*` is served immutable for a year,
+  // so a bundle whose bytes are not the ones its name was made from would be kept by
+  // every browser that ever fetched it, under an address nothing can correct.
+  const title = "a shipped hydration bundle is named by every debugger page, under its own hash";
+  const shipped = bundleKeysIn(dir);
+  if (statOf(join(dir, FIXED_BUNDLE_KEY))?.isFile()) shipped.push(FIXED_BUNDLE_KEY);
+  const pagesOf = (key) => bundlePages.get(key)?.size ?? 0;
+  const unnamed = shipped.filter((key) => pagesOf(key) === 0);
+  const misnamed = shipped.filter((key) =>
+    BUNDLE_KEY_RE.test(key) && bundleKeyFor(readFileSync(join(dir, key))) !== key);
+  const sizeOf = (key) => statOf(join(dir, key))?.size ?? 0;
+  const naming = new Set([...bundlePages.values()].flatMap((set) => [...set]));
+  const scriptless = [...shells].filter((page) => !naming.has(page)).sort();
+  if (shipped.length === 0) {
+    add("A4", title, true,
+      `no ${BUNDLE_URL_PATTERN} in the publish tree — this build ships no hydration bundle, ` +
+      `which is legitimate (the Embed SDK was absent). ${naming.size} page(s) reference one; ` +
       `were that non-zero, A1 would be failing on it.`);
-  } else if (bundleRefs.n === 0) {
-    add("A4", "the hydration bundle is referenced when it is shipped", false,
-      `${HYDRATION_BUNDLE_URL} is published (${bundleStat.size} bytes) and NO page references it. ` +
-      `The bundle ships, nothing loads it, and every debugger session is a still frame — ` +
-      `this is the exact defect this check was written for. Check that layout.nim emitted the ` +
-      `<script src> (i.e. that -d:hydrationBundle was set for the export that produced these bytes).`);
+  } else if (unnamed.length || misnamed.length || scriptless.length) {
+    add("A4", title, false, [
+      ...(scriptless.length === 0 ? [] : [
+        `${scriptless.length} debugger page(s) name NO hydration bundle although this build ships ` +
+        `one, so each is a still frame:\n` + fmt(scriptless, (p) => p)]),
+      ...unnamed.map((key) =>
+        `/${key} is published (${sizeOf(key)} bytes) and NO page references it. ` +
+        `The bundle ships, nothing loads it, and every debugger session is a still frame — ` +
+        `this is the exact defect this check was written for. Check that layout.nim emitted the ` +
+        `<script src> (i.e. that -d:hydrationBundle was set for the export that produced these bytes).`),
+      ...misnamed.map((key) =>
+        `/${key} holds bytes whose own name is /${bundleKeyFor(readFileSync(join(dir, key)))}. ` +
+        `The file was changed after it was named, and its address is cached as immutable.`),
+    ].join("\n"));
   } else {
-    add("A4", "the hydration bundle is referenced when it is shipped", true,
-      `${HYDRATION_BUNDLE_URL} (${bundleStat.size} bytes) referenced by ` +
-      `${bundlePages.size} page(s)`);
+    add("A4", title, true, shipped.map((key) =>
+      `/${key} (${sizeOf(key)} bytes) referenced by ${pagesOf(key)} page(s)`).join("; "));
   }
 
   // ── A6 — every url() in every published stylesheet resolves ─────────────

@@ -61,8 +61,18 @@ proc designSystemDir*(): string =
   result = repoRoot.parentDir / "codetracer-design-system"
 
 proc webTokensPath*(): string =
-  ## The web-lineage DTCG file, beside this module.
+  ## The web-lineage DTCG file, beside this module, AT COMPILE TIME. Only the
+  ## compiler reads it now (`WebTokensText`); see there.
   currentSourcePath().parentDir / "web.tokens.json"
+
+const WebTokensText = staticRead(currentSourcePath().parentDir / "web.tokens.json")
+  ## EMBEDDED, NOT READ AT RUN TIME. `currentSourcePath()` is where the module was
+  ## COMPILED, which for a packaged binary is the build sandbox
+  ## (`/build/<hash>-source/…`): the opening render on 2026-12-16 died with
+  ## "cannot open: /build/hx9y…-source/client/src/design_system/web.tokens.json".
+  ## The file is this repository's own source, versioned with the code that reads
+  ## it, so embedding it changes no byte of output. (The design system beside it is
+  ## a separate input with its own `DESIGN_SYSTEM_SRC`, which the package sets.)
 
 # ── DTCG token loading + reference resolution ──────────────────────────────
 
@@ -219,7 +229,7 @@ proc loadWebTokens*(): seq[WebToken] =
   ## Every `--bt-*` token, resolved, with its binding kind. This is what both
   ## the CSS emitter and `client/tests/test_static_export.nim` read.
   let space = loadTokenSpace(designSystemDir())
-  let web = parseJson(readFile(webTokensPath()))
+  let web = parseJson(WebTokensText)
   for top in ["base", "theme", "register"]:
     if top notin web:
       raise newException(ValueError, "web.tokens.json is missing the '" & top & "' group")

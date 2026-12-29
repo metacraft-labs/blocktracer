@@ -220,7 +220,7 @@ export async function run({ browser, site, j }) {
     // THE LANDING, PAINTED, before anything is read or pressed. `ready` is
     // published before the landing's own position answer is painted, so a
     // "before" taken at `ready` could be the served frame, and the landing's
-    // late answer could be read as the chord's (codetracer-pm issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    // late answer could be read as the chord's (see `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
     const landed = await waitForLanding(page);
 
     const hydrated = await readShortcuts(page);

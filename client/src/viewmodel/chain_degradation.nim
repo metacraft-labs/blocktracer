@@ -3,13 +3,13 @@
 ## The chain- and delivery-shaped half of the degraded-state catalogue, as
 ## enums.
 ##
-## `BlockTracer/Page-Descriptions.md` §14 ends with the rule this module
+## The page-description specification's §14 ends with the rule this module
 ## exists to make true:
 ##
 ##   "Every row above is a **value of an enum on a ViewModel**, not a branch
 ##   in a view, which is what makes each of them testable without a browser."
 ##
-## and `BlockTracer/Front-End-Architecture.md` §3 repeats it as a design rule:
+## and the front-end architecture specification's §3 repeats it as a design rule:
 ## "anything a page *decides* lives in a memo, and every degraded state from
 ## Page-Descriptions.md §14 is a value of an enum on some ViewModel — not an
 ## `if` in a view."

@@ -29,6 +29,7 @@
 // Deterministic: the same trees give the same bytes, whatever order `--tree` names them.
 
 import { copyFileSync, existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
@@ -164,6 +165,7 @@ function main(argv) {
     mkdirSync(dirname(join(out, rel)), { recursive: true });
     copyFileSync(from, join(out, rel));
   }
+  assertPublishableProvenance(merged, 'tools/chain/merge-sui-windows.mjs'); // §4.9, the write-time gate
   writeFileSync(join(out, 'snapshot.json'), `${JSON.stringify(merged, null, 1)}\n`);
   const w = merged.provenance.mergedWindows.map((x) => `${x.from}..${x.to}`).join(', ');
   console.log(`wrote ${out}: windows ${w}, ${merged.blocks.length} checkpoint(s), `

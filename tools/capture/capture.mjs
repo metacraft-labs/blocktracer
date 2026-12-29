@@ -200,9 +200,9 @@ function runExporter(distDir) {
  * names it.
  *
  * The order is `client/Justfile`'s and is the substance of it — the bundle is
- * built FIRST and only then is the exporter told a URL for it, so a page can
- * never carry a `<script>` for a file that was not produced
- * (`installHydrationBundle` re-checks that and fails the build).
+ * built FIRST and only then is the exporter run, which writes it before any
+ * page and fails the build when there is none, so a page can never carry a
+ * `<script>` for a file that was not produced.
  *
  * `static_export.nim`'s output directory is the constant `dist` resolved
  * against the PROCESS's working directory, while everything it reads — the

@@ -51,6 +51,16 @@ const ReplayEngineBase* {.strdefine: "replayEngineBase".} = "/replay-engine/"
   ## Override at build time (the production IDE origin):
   ##   nim c -d:replayEngineBase=https://ide.codetracer.com/ …
 
+var engineHref = ReplayEngineBase
+
+proc useReplayEngine*(href: string) =
+  ## The directory the pages rendered from here on start the engine from: the
+  ## one the exporter has just written into the same output, under its own hash.
+  ## A page keeps the engine it was rendered with, as it keeps its script.
+  engineHref = href
+
+proc replayEngineHref*(): string = engineHref
+
 func isCrossOrigin*(base: string): bool =
   ## Whether `base` names another origin.
   ##
@@ -65,10 +75,10 @@ func isCrossOrigin*(base: string): bool =
                     base.len >= 7 and base[0 .. 6] == "http://" or
                     base.len >= 8 and base[0 .. 7] == "https://")
 
-func replayEngineIsCrossOrigin*(): bool = isCrossOrigin(ReplayEngineBase)
+proc replayEngineIsCrossOrigin*(): bool = isCrossOrigin(engineHref)
 
 const HydrationBundle* {.strdefine: "hydrationBundle".} = ""
-  ## The URL of the hydration bundle, or `""` for a build that ships none.
+  ## Non-empty for a build that hydrates, `""` for a build that ships no bundle.
   ##
   ## ## Why the DEFAULT is "no script"
   ##
@@ -86,12 +96,15 @@ const HydrationBundle* {.strdefine: "hydrationBundle".} = ""
   ## must therefore still produce the site, and the site it produces is exactly
   ## today's: an empty value emits no `<script>` at all.
   ##
-  ## It is a URL and not a `bool` so that the page cannot claim a script it
-  ## does not serve: the exporter is given the path it actually wrote, and
-  ## `static_export.nim` refuses to finish if this names a file that is not in
-  ## `dist/`. A boolean would let "hydration was requested" and "hydration was
-  ## built" drift apart, which is the two-fields-that-must-agree bug
-  ## `isCrossOrigin` is derived to avoid.
+  ## ## It is a switch, and NOT the URL a page names
+  ##
+  ## The URL is `/_a/<hash>.js`, where the hash is of the bytes that are served, so
+  ## it cannot be known when the exporter is compiled. `static_export.nim` writes
+  ## the bundle before it renders the first page and hands the URL to
+  ## `components/layout.useHydrationBundle`; a hydrating build with no bundle file
+  ## refuses. So "hydration was requested" and "hydration was built" cannot drift
+  ## apart, and a page cannot name a script this build did not write. The value is
+  ## never read as a path; `/assets/hydrate.js` is what the recipes pass.
   ##
   ## Set by `client/Justfile`'s `hydrate` target and by `flake.nix`, both of
   ## which build the bundle first:

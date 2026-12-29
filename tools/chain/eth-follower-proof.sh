@@ -184,8 +184,15 @@ if [ -z "$RECORDER_COMMIT" ]; then
   # DERIVED ONLY FROM THE CHECKOUT THAT HOLDS THE BINARY, and refused if that cannot be
   # established. `eth-capture.sh`'s header is the reason: the commit reaches every published
   # row's `runtimeCommit`, and a wrong one is worse than an absent one.
-  rec_dir="$(cd "$(dirname "$RECORDER")/../.." && pwd)"
-  RECORDER_COMMIT="$(git -C "$rec_dir" rev-parse HEAD 2>/dev/null)"
+  # ONLY WHEN THAT DIRECTORY IS ITS OWN REPOSITORY'S TOP LEVEL: in a directory that is not
+  # a repository, `git rev-parse HEAD` walks up and answers with the HEAD of whatever
+  # repository encloses it, exit 0 (the same rule as `lib/runtime-commit.mjs`).
+  rec_dir="$(cd "$(dirname "$RECORDER")/../.." && pwd -P)"
+  rec_top="$(GIT_TERMINAL_PROMPT=0 git -C "$rec_dir" rev-parse --show-toplevel 2>/dev/null)" || rec_top=""
+  if [ -n "$rec_top" ] && [ "$(cd "$rec_top" && pwd -P)" = "$rec_dir" ]; then
+    RECORDER_COMMIT="$(GIT_TERMINAL_PROMPT=0 git -C "$rec_dir" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null)" \
+      || RECORDER_COMMIT=""
+  fi
 fi
 if [ -z "$RECORDER_COMMIT" ]; then
   echo "REFUSING: --recorder-commit could not be derived from the recorder's checkout and" \
@@ -258,7 +265,12 @@ check "$guard_one_rc" "…and admits a count of one, so it is not refusing every
   "returned $guard_one_rc"
 
 say "building the four binaries this drives, from this working tree"
-for pair in "chain_ingest:blocktracer-chain-ingest" "publish:blocktracer-publish" \
+# The publisher is built by name, so tools/chain/publish-invocations-selftest.mjs can see that
+# every publish below runs the in-repo build (SEC-962).
+nim c --hints:off -d:release --path:src -o:"$BIN/blocktracer-publish" src/blocktracer_publish.nim \
+  > "$WORK/build-publish.log" 2>&1 \
+  || { echo "blocktracer-publish build failed, see $WORK/build-publish.log" >&2; exit 2; }
+for pair in "chain_ingest:blocktracer-chain-ingest" \
             "verify_published:blocktracer-verify-published" \
             "follower_state:blocktracer-follower-state"; do
   src="${pair%%:*}"; out="${pair##*:}"
@@ -931,7 +943,7 @@ cp -a "$B_STORE/." "$E_STORE/"
 # inside the resolution of a polling loop, so the window cannot be hit here — four attempts
 # at `until [ -f .../ethereum-mainnet.lock ]` then an immediate `pkill` all found the
 # publisher already gone. Against R2 the same cycle is 1,972 network PUTs, and
-# `publish-r2.yml`'s "Break stale publish leases" step exists BECAUSE it was hit: run
+# `publish-r2.yml`'s `break-stale-leases` input exists BECAUSE it was hit: run
 # 38388168109's publisher was SIGKILLed when its ephemeral runner was reaped mid-publish,
 # `_leases/aztec.lock` survived, and the next run failed four and three-quarter hours later.
 # So the window is minutes rather than milliseconds, and the residue is a measured artifact

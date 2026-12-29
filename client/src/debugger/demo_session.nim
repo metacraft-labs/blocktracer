@@ -520,7 +520,7 @@ proc demoSession*(chain: string; v: TxView; info: ChainInfo;
   result.traceContentHash = contentHash
   # `languages` is NOT set here. See the `else` arm of the `taReady, taDivergent`
   # branch below, which is the only state that knows a language.
-  result.engineBase = ReplayEngineBase
+  result.engineBase = replayEngineHref()
   result.engineCrossOrigin = replayEngineIsCrossOrigin()
   result.engineBytes = ReplayEngineWasmBytes
   result.metadata = metadataPane(chain, v, info, ending)

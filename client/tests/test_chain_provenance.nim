@@ -27,7 +27,7 @@
 ## `ingestSnapshot` — over the committed capture, so what is graded is the
 ## shipping path and not a lookalike.
 
-import std/[unittest, os, json, strutils, algorithm, options, sequtils, tables]
+import std/[unittest, os, osproc, json, strutils, algorithm, options, sequtils, tables, sha1]
 
 import ../src/ssr
 import ../src/reader
@@ -38,6 +38,9 @@ import ../src/components/provenance
 import ../src/components/tables
 import ../src/components/debugger as dbgc
 import blocktracer/demo/generator
+import blocktracer/chain/source_display  # BytecodeFrameName (suite 21)
+import blocktracer/chain/display_decision  # the trace address's decision (suite 21)
+import bound_capture
 import blocktracer/chain/ingest
 # Suite 12 asserts the published bundles against the SHIPPING validator rather
 # than against a restatement of its rules here — the same reasoning that makes
@@ -195,9 +198,20 @@ for kind, path in walkDir(chainFixtures):
   if kind == pcDir and fileExists(path / "snapshot.json"): captureDirs.add path
 captureDirs.sort()
 doAssert captureDirs.len > 0, "no chain captures under " & chainFixtures
+# ── THE BINDING THE COMMITTED CAPTURES DO NOT STATE YET (SEC-962) ──────────────
+#
+# Each capture is ingested from a bound COPY (`bound_capture.boundCopy`, whose header
+# justifies the edit): the suites in this file are about how a page shows source it
+# IS allowed to show. Suites 20 and 21 keep the arms over the capture as committed,
+# which is shown at the bytecode level. The committed `artifact-resolution.json`
+# sidecars are SYNTHETIC fixtures (client/fixtures/chain/README.md), so the ingest is
+# asked to read them (`syntheticSidecars`), which only a test build can be.
 var ingests: seq[IngestResult]
 for d in captureDirs:
-  ingests.add ingestSnapshot(IngestConfig(outDir: workDir, snapshotDir: d))
+  let bound = boundCopy(d, "chainprov")
+  ingests.add ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: workDir, snapshotDir: bound,
+                                          syntheticSidecars: true))
+  removeDir bound
 var ing: IngestResult
 for r in ingests:
   if r.chain == "aztec-testnet": ing = r
@@ -541,9 +555,11 @@ suite "2 — past the retention horizon, and saying so":
     check "empty for now and not permanently" in body
     check "empty permanently" notin body
     # AND THE PERMANENT CASE IS STILL REACHABLE, so neither check above is
-    # passing because the wording was simply removed from the product.
+    # passing because the wording was simply removed from the product. Its
+    # subject was `not-first-in-block` until L6 (intra-block replay) made that
+    # member REPAIRABLE (Data-Contract §5.2); `body-unavailable` is permanent.
     check "permanent answer rather than a failed fetch" in
-      availabilityNote(taAbsent, "not-first-in-block", false)
+      availabilityNote(taAbsent, "body-unavailable", false)
     check "permanent answer rather than a failed fetch" in
       availabilityNote(taAbsent, "", false)
     # AND SO IS THE STRANDED WORDING. The four flips above are each other's
@@ -1275,7 +1291,7 @@ suite "6 — a watched snapshot says something true about both ends":
   proc detailOf(snapDir: string): string =
     let tree = snapDir / "tree"
     createDir(tree)
-    discard ingestSnapshot(IngestConfig(outDir: tree, snapshotDir: snapDir))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree, snapshotDir: snapDir))
     chainInfo(newDataRoot(tree), "watched").provenanceDetail
 
   let wd = getTempDir() / ("bt-watched-" & $getCurrentProcessId())
@@ -1436,7 +1452,7 @@ suite "7 — a slug belongs to one producer":
     ## A tree with the committed mainnet-shaped capture ingested under its own slug.
     let tree = dir / "tree"
     createDir(tree)
-    discard ingestSnapshot(IngestConfig(outDir: tree,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree,
                                         snapshotDir: chainFixtures / "aztec-testnet"))
     tree
 
@@ -1609,7 +1625,7 @@ suite "8 — a curated chain publishes only transactions that open, or say why t
   var curatedIngests: seq[IngestResult]
   for d in captureDirs:
     curatedIngests.add ingestSnapshot(
-      IngestConfig(outDir: cd, snapshotDir: d, scope: isCurated))
+      IngestConfig(debugDigest: testDigester, outDir: cd, snapshotDir: d, scope: isCurated))
   let curatedRoot = newDataRoot(cd)
 
   test "the SAME captures under isFull publish transactions that do not open":
@@ -1800,7 +1816,7 @@ suite "8 — a curated chain publishes only transactions that open, or say why t
     removeDir(rd); createDir(rd)
     let tree = rd / "tree"
     createDir(tree)
-    discard ingestSnapshot(IngestConfig(outDir: tree,
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree,
                                         snapshotDir: mixedSnapshot(rd),
                                         scope: isCurated))
     let d = chainInfo(newDataRoot(tree), "mixed").provenanceDetail
@@ -1862,7 +1878,7 @@ suite "8 — a curated chain publishes only transactions that open, or say why t
     removeDir(sd); createDir(sd)
     let tree = sd / "tree"
     createDir(tree)
-    let ing = ingestSnapshot(IngestConfig(outDir: tree,
+    let ing = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree,
                                           snapshotDir: silentSnapshot(sd),
                                           scope: isCurated))
     ck ing.transactions == 0                    # not vacuous: it really is empty
@@ -1986,7 +2002,7 @@ suite "8 — a curated chain publishes only transactions that open, or say why t
     createDir(tree)
     var raised = false
     try:
-      discard ingestSnapshot(IngestConfig(outDir: tree, snapshotDir: snapDir,
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree, snapshotDir: snapDir,
                                           scope: isCurated))
     except ValueError as e:
       raised = true
@@ -1997,7 +2013,7 @@ suite "8 — a curated chain publishes only transactions that open, or say why t
     # refusal above is a scoping decision, not a claim that the data is bad.
     let fullTree = rd / "full"
     createDir(fullTree)
-    let ing = ingestSnapshot(IngestConfig(outDir: fullTree, snapshotDir: snapDir))
+    let ing = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: fullTree, snapshotDir: snapDir))
     ck ing.transactions == 1
     ck ing.withTrace == 0
 
@@ -2175,7 +2191,7 @@ suite "9 — the home page features a session that can actually be shown":
 
     proc ingestOutcome(label: string): string =
       try:
-        discard ingestSnapshot(IngestConfig(outDir: bite / ("out-" & label),
+        discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: bite / ("out-" & label),
                                             snapshotDir: snapDir))
         "accepted"
       except ValueError as e:
@@ -2359,7 +2375,7 @@ suite "9 — the home page features a session that can actually be shown":
     let rd = getTempDir() / ("bt-nofeature-" & $getCurrentProcessId())
     removeDir(rd); createDir(rd)
     for d in captureDirs:
-      discard ingestSnapshot(IngestConfig(outDir: rd, snapshotDir: d))
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: rd, snapshotDir: d))
     let realOnly = newDataRoot(rd)
     # Not vacuous: the tree HAS openable sessions, it simply has none to
     # headline. Without this the test would pass over an empty tree.
@@ -2688,7 +2704,7 @@ suite "11 — the banner states what a reader needs and not how it was captured"
     discard generate(DemoConfig(outDir: mutOut, seed: "chain-prov-unfrozen",
                                 traceFixturePath: fixture,
                                 traceSourcesDir: fixtureSources))
-    let mutIng = ingestSnapshot(IngestConfig(outDir: mutOut, snapshotDir: mutDir))
+    let mutIng = ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: mutOut, snapshotDir: mutDir))
     let mutDetail = chainInfo(newDataRoot(mutOut), mutIng.chain).provenanceDetail
     let frozenDetail = chainInfo(root, RealChain).provenanceDetail
     # Non-vacuity first: both really did produce the dated sentence, and the
@@ -2872,7 +2888,7 @@ suite "12 — a source-level capture publishes source; a rung-3 one publishes no
   proc treeOf(snapDir: string): string =
     let tree = snapDir / "tree"
     removeDir(tree); createDir(tree)
-    discard ingestSnapshot(IngestConfig(outDir: tree, snapshotDir: snapDir))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree, snapshotDir: snapDir))
     tree
 
   proc theManifest(tree: string): JsonNode =
@@ -3215,10 +3231,20 @@ suite "12 — a source-level capture publishes source; a rung-3 one publishes no
     let md = getTempDir() / ("bt-pos-mut-" & $getCurrentProcessId())
     removeDir(md); createDir(md)
     copyDir(snapshotDir, md / "cap")
+    # The committed sidecar is a SYNTHETIC fixture, so the ingest below is asked to
+    # read it (`syntheticSidecars`); otherwise it would ignore the sidecar, as
+    # production does, and never read the column under test.
     let side = md / "cap" / "artifact-resolution.json"
+    ck parseJson(readFile(side))["measuredBy"]{"synthetic"} == %true
     var doc = parseJson(readFile(side))
     var mutated = 0
     for e in doc["transactions"]:
+      # Its entries predate `executedClassFrom`; the source a pinned writer states
+      # (`node-at-block`) is stated, so the binder does not doubt the row and the
+      # positions column is read (as `bound_capture.bindCapture` does).
+      if e{"artifacts"} != nil and e["artifacts"].kind == JArray:
+        for a in e["artifacts"]:
+          if a{"executedClassFrom"}.getStr.len == 0: a["executedClassFrom"] = %"node-at-block"
       let p = e{"positions"}
       if p == nil or p.kind != JObject: continue
       # Drop one entry from a single column — the smallest lie the file can tell.
@@ -3229,8 +3255,8 @@ suite "12 — a source-level capture publishes source; a rung-3 one publishes no
     var raised = false
     var msg = ""
     try:
-      discard ingestSnapshot(IngestConfig(outDir: md / "tree",
-                                          snapshotDir: md / "cap"))
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: md / "tree",
+                                          snapshotDir: md / "cap", syntheticSidecars: true))
     except ValueError as e:
       raised = true
       msg = e.msg
@@ -3241,7 +3267,7 @@ suite "12 — a source-level capture publishes source; a rung-3 one publishes no
   test "assertion count":
     # Written from a run, and deliberately independent of how many transactions
     # the frozen captures happen to hold.
-    expectCount(79)   # 6+4+6+6+10+11+2+6+3+4+3+5 + 11 + 2
+    expectCount(80)   # 6+4+6+6+10+11+2+6+3+4+3+5 + 11 + 3
 
 # ───────────────────────────────────────────────────────────────────────────
 # SUITE 13 — WHAT A TRANSACTION LIST LETS A VISITOR TELL ABOUT SOURCE
@@ -3396,7 +3422,7 @@ suite "13 — a transaction list says which transactions can be debugged fully":
       "transactions": [row]}))
     let tree = dest / "tree"
     removeDir(tree); createDir(tree)
-    discard ingestSnapshot(IngestConfig(outDir: tree, snapshotDir: dest))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree, snapshotDir: dest))
     tree
 
   proc publishedNative(tree: string): JsonNode =
@@ -3593,7 +3619,9 @@ suite "13 — a transaction list says which transactions can be debugged fully":
     # The positive control for the negative claim: the strong state DOES make a
     # claim, and it is the one the chain can actually back.
     ck sourcesState(covAll) == "Sources available"
-    ck sourcesNote(covAll).contains("matches the code that ran on the chain")
+    ck sourcesNote(covAll).contains("bytecode, artifact hash and class ID match the chain")
+    # …and says, in the same note, what the chain does NOT back (SEC-962).
+    ck sourcesNote(covAll).contains("source text and debug information shown here are not checked against it")
 
   test "the single-publisher caveat is stated wherever it is true":
     # The residual weakness lives on its own axis and is not rounded away: on
@@ -3820,7 +3848,8 @@ suite "13 — a transaction list says which transactions can be debugged fully":
     ck not subject.positioned
     # The note leads with what the reader GETS, then says the source is real.
     ck sourcesNote(subject).contains("not its source code")
-    ck sourcesNote(subject).contains("matches what ran on the chain")
+    ck sourcesNote(subject).contains("bytecode, artifact hash and class ID match the chain")
+    ck sourcesNote(subject).contains("source text and debug information are not checked against it")
     # No surface claims the strong word — §9 owns `verified`.
     ck not sourcesNote(subject).toLowerAscii.contains("verified")
 
@@ -3943,8 +3972,101 @@ suite "13 — a transaction list says which transactions can be debugged fully":
     ck sourcesNote(unpositioned).contains("not its source code")
     ck not sourcesNote(positioned).contains("not its source code")
 
+  test "SEC-962: the tree patcher turns the previous wording into today's, byte for byte":
+    # The previous sourcesNote (a6aa34ee) for the two arms that changed, kept here verbatim, so the
+    # pages rendered with it (the Aztec openings) can be brought to today's wording without a
+    # re-render, and a patched page is exactly the page a fresh render writes.
+    proc previousNote(v: SourceCoverageView): string =
+      if v.state notin {scAll, scPartial}: return sourcesNote(v)
+      if not v.positioned:
+        result = "You will see the contract's instructions here, not its source " &
+                 "code. The source for this " &
+                 (if v.contracts == 1: "contract" else: "code") &
+                 " has been published and matches what ran on the chain"
+        if v.origins.len > 0: result.add " (from " & v.origins.join(", ") & ")"
+        result.add ", but this transaction was recorded before that could be checked, " &
+                   "so its steps are not linked to any source lines. Nothing here can " &
+                   "be re-recorded: Aztec stops serving a transaction's contents soon " &
+                   "after it settles."
+        return
+      result = sourcesNote(v).replace(
+        "The bytecode, artifact hash and class ID match the chain; the source text and " &
+        "debug information shown here are not checked against it.",
+        "It matches the code that ran on the chain.")
+    let views = [
+      SourceCoverageView(state: scAll, contracts: 2, resolved: 2, positioned: true,
+                         corroboration: scSingleDistributor, origins: @["npm"]),
+      SourceCoverageView(state: scPartial, contracts: 3, resolved: 1, positioned: true,
+                         corroboration: scNoClaim),
+      SourceCoverageView(state: scAll, contracts: 1, resolved: 1, positioned: true,
+                         corroboration: scCorroborated, origins: @["aztec-packages", "npm"]),
+      SourceCoverageView(state: scAll, contracts: 1, resolved: 1, positioned: false,
+                         corroboration: scSingleDistributor,
+                         origins: @["protocol-contracts@6.0.0", "npm"]),
+      SourceCoverageView(state: scAll, contracts: 3, resolved: 3, positioned: false,
+                         corroboration: scNoClaim),
+      SourceCoverageView(state: scPartial, contracts: 2, resolved: 1, positioned: false,
+                         corroboration: scSingleDistributor, origins: @["npm"]),
+      SourceCoverageView(state: scNone, contracts: 2, resolved: 0)]
+    # A page carries the note as text AND as a title attribute; the e-mail shield has already
+    # written an address-shaped `@` as `&#64;` in the openings.
+    proc page(note: string): string =
+      let n = note.replace("@", "&#64;")
+      "<p class=\"note\">" & n & "</p>\n<span title=\"" & n & "\">badge</span>\n"
+    let dir = getTempDir() / "sec962-reword-" & $getCurrentProcessId()
+    createDir(dir)
+    var list: seq[string]
+    for i, v in views:
+      writeFile(dir / ("p" & $i & ".html"), page(previousNote(v)))
+      list.add "p" & $i & ".html"
+    writeFile(dir / "list.txt", list.join("\n") & "\n")
+    let tool = currentSourcePath().parentDir / ".." / ".." / "tools" / "deploy" / "reword-sources.mjs"
+    let run = proc (extra: string): int =
+      execCmdEx("node " & quoteShell(tool) & " " & quoteShell(dir) & " " &
+                quoteShell(dir / "list.txt") & extra).exitCode
+    ck run(" --check") == 1                  # the previous wording is there to change
+    ck run("") == 0
+    for i, v in views:
+      ck readFile(dir / ("p" & $i & ".html")) == page(sourcesNote(v))
+    ck run(" --check") == 0                  # and nothing is left to change
+    # A previous sentence in a shape the rule does not know is refused, and nothing is written.
+    writeFile(dir / "odd.html", "<p>has been published and matches what ran on the chain; odd</p>")
+    writeFile(dir / "list.txt", "p0.html\nodd.html\n")
+    let p0 = readFile(dir / "p0.html")
+    ck run("") == 65
+    ck readFile(dir / "p0.html") == p0 and readFile(dir / "odd.html").contains("odd")
+    # NOTHING OUTSIDE THE TREE IS READ, WRITTEN OR USED AS A TEMP FILE. A victim page outside ROOT
+    # that a key reaches by an absolute path, `..`, a symlinked page or a symlinked directory is
+    # refused before anything is written; a leftover `.reword-tmp` symlink is removed, not followed.
+    let outside = getTempDir() / "sec962-outside-" & $getCurrentProcessId()
+    createDir(outside)
+    let victim = outside / "victim.html"
+    let previous = page(previousNote(views[0]))
+    proc arm(listBody: string): (int, bool) =
+      writeFile(victim, previous)
+      writeFile(dir / "list.txt", listBody & "\n")
+      let e = run("")
+      (e, readFile(victim) == previous and not fileExists(victim & ".reword-tmp"))
+    createSymlink(victim, dir / "link.html")
+    createSymlink(outside, dir / "sub")
+    for key in [victim, "../" & outside.lastPathPart & "/victim.html", "link.html", "sub/victim.html"]:
+      let (e, intact) = arm(key)
+      ck e == 65                             # absolute, "..", symlinked page, symlinked parent
+      ck intact
+    writeFile(dir / "t.html", previous)
+    createSymlink(victim, dir / "t.html.reword-tmp")
+    let (e, intact) = arm("t.html")
+    ck e == 0
+    ck intact                                # the planted temp link was removed, not written through
+    ck readFile(dir / "t.html") == page(sourcesNote(views[0]))
+    removeDir(outside)
+    removeDir(dir)
+
   test "assertion count":
-    expectCount(138)
+    # 138, + 2 for the SEC-962 wording asserted in place of the previous one, + 12 for the
+    # patcher: 2 check-mode exits, 1 apply, 7 pages byte-equal to today's render, 2 for the refusal,
+    # + 11 for its confinement: 4 escaping keys x (refused, victim intact), and the temp-link arm's 3.
+    expectCount(138 + 2 + 12 + 11)
 
 # ───────────────────────────────────────────────────────────────────────────
 # SUITE 14 — ONE CHAIN, TWO RECORDERS, NEITHER MISFILED
@@ -4048,7 +4170,7 @@ suite "14 — one chain carries containers from two recorders, each filed as its
       "something to normalise away; cleared " & $cleared
   let oneTree = rd / "one"
   createDir(oneTree)
-  discard ingestSnapshot(IngestConfig(outDir: oneTree, snapshotDir: baseCap))
+  discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: oneTree, snapshotDir: baseCap))
   let oneManifests = manifestsByTx(oneTree)
   # Captured NOW: the last test re-ingests the mixed capture into `oneTree` and
   # rewrites this file, so a later read would not be the control's inventory.
@@ -4127,7 +4249,7 @@ suite "14 — one chain carries containers from two recorders, each filed as its
 
   let mixedTree = rd / "mixed"
   createDir(mixedTree)
-  discard ingestSnapshot(IngestConfig(outDir: mixedTree, snapshotDir: mixedCap))
+  discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: mixedTree, snapshotDir: mixedCap))
   let mixedManifests = manifestsByTx(mixedTree)
 
   let framesBuild = recorderBuildHash("aztec-avm", "l3-" & FramesCommit[0 .. 9] & "…")
@@ -4269,7 +4391,7 @@ suite "14 — one chain carries containers from two recorders, each filed as its
     var msg = ""
     try:
       # `oneTree` already carries the incumbent pin and its 25 containers.
-      discard ingestSnapshot(IngestConfig(outDir: oneTree, snapshotDir: repinCap))
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: oneTree, snapshotDir: repinCap))
     except ValueError as e:
       raised = true
       msg = e.msg
@@ -4287,12 +4409,12 @@ suite "14 — one chain carries containers from two recorders, each filed as its
     # guard that refused a re-ingest of the same snapshot would make the
     # determinism check impossible to run. This is the arm that proves the
     # refusal keys on the recorder rather than on the slug being occupied.
-    discard ingestSnapshot(IngestConfig(outDir: oneTree, snapshotDir: snapshotDir))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: oneTree, snapshotDir: snapshotDir))
     ck true
     # …and it stays green over the MIXED capture too, whose snapshot-wide
     # provenance is still the incumbent and whose second recorder is stated per
     # container — which is the shape this whole change exists to make publishable.
-    discard ingestSnapshot(IngestConfig(outDir: oneTree, snapshotDir: mixedCap))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: oneTree, snapshotDir: mixedCap))
     ck true
     let reg = parseJson(readFile(oneTree / "registry" / "chains.v1.json"))
     var builds: seq[string]
@@ -4375,7 +4497,7 @@ suite "ING-3 — a refusal is not an absence":
     let src = ing3Snapshot(name, txs)
     let tree = src / "tree"
     createDir(tree)
-    discard ingestSnapshot(IngestConfig(outDir: tree, snapshotDir: src))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree, snapshotDir: src))
     tree
 
   # The two statements that share the word `absent`.
@@ -4518,7 +4640,7 @@ suite "ING-3 — a refusal is not an absence":
     var raised = false
     var message = ""
     try:
-      discard ingestSnapshot(IngestConfig(outDir: tree, snapshotDir: src))
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree, snapshotDir: src))
     except ValueError as e:
       raised = true
       message = e.msg
@@ -4540,7 +4662,7 @@ suite "ING-3 — a refusal is not an absence":
     createDir(okTree)
     var okRaised = false
     try:
-      discard ingestSnapshot(IngestConfig(outDir: okTree, snapshotDir: okSrc))
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: okTree, snapshotDir: okSrc))
     except ValueError:
       okRaised = true
     ck not okRaised
@@ -4609,7 +4731,7 @@ suite "ING-3 — a refusal is not an absence":
                 "recorded for it."}])
     let classTree = refusedSrc / "tree"
     createDir(classTree)
-    discard ingestSnapshot(IngestConfig(outDir: classTree, snapshotDir: refusedSrc))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: classTree, snapshotDir: refusedSrc))
     let classSummary = parseJson(readFile(
       classTree / "d" / "classes" / "g" / "1" / "summary.json"))
     ck "AvmToolchainRegression" in $classSummary["refusals"]["runtimeClassesSeen"]
@@ -4789,7 +4911,7 @@ suite "the chain states its own history boundary, and both verdicts come from on
     ck not doc["window"].hasKey("replayableFrom")
     writeFile(ctlSnapshot / "snapshot.json", $doc)
     createDir(ctlTree)
-    discard ingestSnapshot(IngestConfig(outDir: ctlTree, snapshotDir: ctlSnapshot))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: ctlTree, snapshotDir: ctlSnapshot))
     let ctlRow = parseJson(readFile(
       ctlTree / "registry" / ("chains.v" & $ContractVersion & ".json")))[
         "chains"][RealChain]
@@ -5025,7 +5147,7 @@ suite "17 — \"At tip\" is a measurement, not a badge colour":
   proc staleOf(snapDir: string): bool =
     let tree = snapDir / "tree"
     createDir(tree)
-    discard ingestSnapshot(IngestConfig(outDir: tree, snapshotDir: snapDir))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree, snapshotDir: snapDir))
     chainInfo(newDataRoot(tree), "freshness").stale
 
   let fd = getTempDir() / ("bt-freshness-" & $getCurrentProcessId())
@@ -5113,7 +5235,7 @@ suite "18 — who called what, from the snapshot to the row":
   proc rowOf(snapDir: string): TxRow =
     let tree = snapDir / "tree"
     createDir(tree)
-    discard ingestSnapshot(IngestConfig(outDir: tree, snapshotDir: snapDir))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree, snapshotDir: snapDir))
     let r = newDataRoot(tree)
     txRow(r, chainInfo(r, "roles"), "0x" & repeat('c', 40))
 
@@ -5257,7 +5379,7 @@ suite "19 — a block's system transactions are listed beside its transactions, 
   proc blockBody(snapDir: string): string =
     let tree = snapDir / "tree"
     createDir(tree)
-    discard ingestSnapshot(IngestConfig(outDir: tree, snapshotDir: snapDir))
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: tree, snapshotDir: snapDir))
     markup(renderRoute(newDataRoot(tree), blockUrl("system", BlockHash)).body)
 
   let sdir = getTempDir() / ("bt-system-" & $getCurrentProcessId())
@@ -5357,7 +5479,12 @@ suite "a retired upstream makes a repairable refusal unrepairable":
     # live chain's rows to say its traces can never arrive.
     ck refusalReasonDurability("not-attempted") == "repairable"
     ck refusalReasonDurability("runtime-refused") == "repairable"
-    ck refusalReasonDurability("not-first-in-block") == "permanent"
+    # RETIRED AS PERMANENT, 2026-12-19 (Data-Contract §5.2, L6, intra-block
+    # replay): the runtime replays a transaction at any index of its block,
+    # so `not-first-in-block` is repairable and a page grades its rows as
+    # awaiting re-decision. `body-unavailable` is the permanent subject now.
+    ck refusalReasonDurability("not-first-in-block") == "repairable"
+    ck refusalReasonDurability("body-unavailable") == "permanent"
     # And the registry names chains, not members.
     #
     # `aztec` AND `aztec-testnet` ARE DELIBERATELY OUT OF IT, and the dead
@@ -5381,15 +5508,26 @@ suite "a retired upstream makes a repairable refusal unrepairable":
       ck absenceKind(member, false) == akNotAttempted
       ck absenceKind(member, true) == akStranded
     # A PERMANENT member is unmoved by retirement — it was never repairable,
-    # so there is nothing for the retirement to overrule.
-    ck absenceKind("not-first-in-block", false) == akUnobservable
-    ck absenceKind("not-first-in-block", true) == akUnobservable
+    # so there is nothing for the retirement to overrule. (The subject was
+    # `not-first-in-block` until L6 made it repairable; it now reads as the
+    # other repairable members do.)
+    ck absenceKind("body-unavailable", false) == akUnobservable
+    ck absenceKind("body-unavailable", true) == akUnobservable
+    ck absenceKind("not-first-in-block", false) == akNotAttempted
     # A chain-absent execution carries no member and keeps claiming nothing
     # about us; the Aztec private half is a statement about the CHAIN.
     ck absenceKind("", true) == akUnobservable
     # An id this build does not recognise still claims nothing. The retirement
     # overrules a durability this build READ; it cannot supply one it never had.
     ck absenceKind("no-such-member", true) == akUnstated
+    # A trace that is recorded and on its way needs nothing from the network any more.
+    ck absenceKind("trace-pending", false) == akOnItsWay
+    ck absenceKind("trace-pending", true) == akOnItsWay
+    ck availabilityState(taAbsent, "trace-pending", true) == "Trace on its way"
+    ck availabilityLabel(taAbsent, "trace-pending", false) == "Trace on its way"
+    let onItsWay = availabilityNote(taAbsent, "trace-pending", true)
+    ck "its trace is recorded" in onItsWay
+    ck "No trace" notin onItsWay
 
   test "the page stops promising a later it cannot deliver":
     let live = availabilityNote(taAbsent, "not-attempted", false)
@@ -5458,8 +5596,12 @@ suite "a retired upstream makes a repairable refusal unrepairable":
     # not in a skipped assertion. Both loops are expanded below, because a loop
     # over a set that turned out to be empty is exactly what this counter is
     # for (Verification-Harness-Traps §4b).
-    #   9 — 3 member classifications + 6 chains in/out of the registry
-    #   8 — the pair: 4 (2 members x live/retired) + 2 permanent + absent + unstated
+    #  10 — 4 member classifications + 6 chains in/out of the registry (L6
+    #       made `not-first-in-block` repairable, so `body-unavailable` joined
+    #       as the permanent subject: 9 -> 10)
+    #   9 — the pair: 4 (2 members x live/retired) + 2 permanent + the retired
+    #       member reading as repairable + absent + unstated (L6: 8 -> 9)
+    #   6 — a trace on its way: its kind on both networks, 2 wordings, 2 on its note
     #   6 — live/dead differ, the claim present then absent, 3 badge readings
     #   3 — the retired sentence's shape
     #   3 — the registry is populated: length, the list itself, 1 note for the
@@ -5469,4 +5611,313 @@ suite "a retired upstream makes a repairable refusal unrepairable":
     #   5 — the two registries do not contradict each other: the compile-time
     #       verdict, both lists non-empty, 1 non-membership for the one retired
     #       chain, and the live list holds the reused slug
-    expectCount(9 + 8 + 6 + 3 + 3 + 5)
+    expectCount(10 + 9 + 6 + 6 + 3 + 3 + 5)
+
+# ───────────────────────────────────────────────────────────────────────────
+# SUITE 20 — THE BADGE COUNTS THE CLASSES THE SOURCE-DISPLAY RULE WITHHOLDS
+#
+# Whether a class's source may be shown is read from its `/src` pointer and the bundle
+# that pointer names (`reader.withheldClasses`, Static-Site-Architecture.md §2.1a),
+# and `sourceCoverage` is given the withheld classes. A resolved class that is
+# withheld is shown at the bytecode level, whatever its recording positioned. The
+# transaction object carries no display decision, so a member in it that looks like
+# one is not read.
+#
+# NO MOCKS: the subjects are `native` objects in the shape `ingest.nim` publishes,
+# folded by the shipping `sourceCoverage` and rendered by the shipping
+# `sourcesState` / `sourcesNote` / `sourcesClass`. The end-to-end half, from a
+# published tree through `txView`, is suite 21.
+suite "20 — a class the rule withholds is shown at the bytecode level":
+  asserted = 0
+
+  proc nativeWith(n: int, txMarker = newJNull()): JsonNode =
+    var arts = newJArray()
+    for i in 0 ..< n:
+      var a = %*{"address": "0x" & $i, "contractClassId": "0xc" & $i, "resolved": true,
+                 "origin": "an explorer FeeJuice", "corroboration": "single-distributor",
+                 "measuredPostHoc": false}
+      if txMarker.kind != JNull: a["sourceShown"] = txMarker
+      arts.add a
+    %*{"replay": {"sourceLevel": true, "stepsPositioned": 86, "stepsUnpositioned": 0,
+                  "artifacts": arts}}
+
+  test "a resolved, positioned class the rule withholds does not read as source":
+    # Whatever the transaction object says about it: a `sourceShown` there is not read.
+    for marker in [%true, newJNull()]:
+      let v = sourceCoverage(nativeWith(1, marker), ["0xc0"])
+      ck v.state == scAll                   # the bytecode still resolved
+      ck sourcesState(v) != "Sources available"
+      ck sourcesState(v) == "Bytecode only"
+      ck sourcesClass(v) == "muted"
+      let note = sourcesNote(v)
+      ck not note.contains("Source code is shown")
+      ck note.contains("bytecode, artifact hash and class ID match the chain")
+      ck note.contains("not its source code")
+      # Page text rules: no reserved word, no characters the page escaper rewrites.
+      ck not note.toLowerAscii.contains("verified") and
+         not note.toLowerAscii.contains("pinned")
+      ck not note.contains("@") and not note.contains("&") and not note.contains("\"")
+
+  test "CONTROL: the same class, not withheld, reads as source even if the tx object says otherwise":
+    let v = sourceCoverage(nativeWith(1, %false))
+    ck sourcesState(v) == "Sources available"
+    ck sourcesNote(v).contains("Source code is shown")
+
+  test "one shown class beside one withheld is partial, counted by what is shown":
+    let v = sourceCoverage(nativeWith(2), ["0xc1"])
+    ck v.state == scAll
+    ck sourcesState(v) == "Sources partial"
+    ck sourcesNote(v).contains("Source code is shown for 1 of the 2")
+
+  test "assertion count":
+    # 2 markers x 9, the control's 2, the partial arm's 3.
+    expectCount(2 * 9 + 2 + 3)
+
+# ───────────────────────────────────────────────────────────────────────────
+# SUITE 21 — THE SOURCE PANE, THE CALL TRACE AND THE BADGE READ THE CLASS DECISION
+# FROM THE POINTER (`reader.gateTraceView`, `resolveDisplayedSourceBundle`,
+# `chain/source_display`). The address code page reaches bundles through the same SDK
+# call (`reader.sourceBundleAt`); this capture's rows name no role for the contract
+# address, so its code page lists no code and that half has no subject here.
+#
+# A class is shown at source level only when its `/src` pointer exists and names a
+# bundle that states an admissible binding and pin. An older tree, whose bundle
+# states no binding, is shown at the bytecode level: no source in the pane, no
+# function names, paths or lines in the call trace, and no source badge.
+#
+# NO MOCKS: the committed `aztec-testnet-frames` capture, bound the way a runtime
+# that states the binding writes it (`replay/src/artifact_resolution.ts`
+# `sourceBundlesFor`, with the 5.3.0-nightly pin `tools/chain/source-display.json`
+# records), ingested by the real `ingestSnapshot` and read by the shipping
+# `debugSessionFor`, `traceView` and `txView`. Each case then edits one published
+# object, which is the subject.
+const
+  GateChain = "aztec-testnet-frames"
+  GateTx = "0x0a807e4e9909fc66ceeb52e4192406077a06ce378ab9e00717555fbd41b50592"
+  GateClass = "0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4"
+
+proc gateTree(tag: string, bound: bool, asCommitted = false): string =
+  ## `bound` binds the copy (`bindCapture`); otherwise its binding is removed
+  ## (`unbindCapture`), which is the capture as its runtime wrote it. `asCommitted`
+  ## ingests the committed capture with neither edit.
+  let src = chainFixtures / GateChain
+  let inDir = getTempDir() / ("bt-gate-in-" & tag)
+  result = getTempDir() / ("bt-gate-out-" & tag)
+  removeDir inDir
+  removeDir result
+  copyDir(src, inDir)
+  if not asCommitted:
+    if bound: bindCapture(inDir) else: unbindCapture(inDir)
+  discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: result, snapshotDir: inDir))
+  removeDir inDir
+
+proc unboundCopyOf(tag: string): string =
+  ## A copy of the committed capture with its binding removed (`unbindCapture`): the
+  ## capture as its runtime wrote it, for a run that must withhold the class. The caller
+  ## removes it.
+  result = getTempDir() / ("bt-gate-unbound-" & tag)
+  removeDir result
+  copyDir(chainFixtures / GateChain, result)
+  unbindCapture(result)
+
+proc noirDocuments(outDir: string): int =
+  let s = debugSessionFor(newDataRoot(outDir), GateChain, GateTx)
+  if s.editor.availability != srcSourceLevel: return 0
+  for d in s.editor.documents:
+    if d.path.endsWith(".nr"): inc result
+
+proc publishedTxFile(outDir: string): string =
+  for p in walkDirRec(outDir / "d" / GateChain / "tx"):
+    if p.extractFilename == GateTx & ".json": return p
+  ""
+
+proc gateFrameNames(outDir: string): string =
+  ## The call frames the trace view hands every pane, as one string.
+  let root = newDataRoot(outDir)
+  let t = traceView(root, chainInfo(root, GateChain), GateTx)
+  if t.callFrames == nil: "" else: $t.callFrames
+
+proc gateBadge(outDir: string): string =
+  let root = newDataRoot(outDir)
+  sourcesState(txView(root, chainInfo(root, GateChain), GateTx).sources)
+
+proc unbindPublishedBundle(outDir: string) =
+  ## Make the published bundle look like one written before the rule: no binding.
+  ## It is published as a producer publishes one, under the id of its own bytes,
+  ## and the pointer names it by that id and path, so the bundle is judged for its
+  ## binding and not refused because its bytes no longer hash to its id (SEC-962).
+  let dir = outDir / "src" / GateChain / GateClass
+  var bundles: seq[string]
+  for f in walkDirRec(dir):
+    if f.extractFilename != "current.json": bundles.add f
+  for f in bundles:
+    var b = parseJson(readFile(f))
+    b["debug"].delete("binding")
+    b["debug"].delete("pin")
+    let bytes = b.pretty & "\n"
+    let id = toLowerAscii($secureHash(bytes))
+    writeFile(dir / (id & ".json"), bytes)
+    writeFile(dir / "current.json", pretty(%*{"chain": GateChain, "codeHash": GateClass,
+      "sourceBundleId": "sha1:" & id,
+      "bundle": "src/" & GateChain & "/" & GateClass & "/" & id & ".json"}) & "\n")
+
+proc readdressTrace(outDir: string) =
+  ## Copy the transaction's published trace objects, unchanged, to the address the
+  ## published pointers now give (Trace-Artifacts.md §2.1a), as a producer that
+  ## wrote a shown class's frames under a decision that withholds it would. A reader
+  ## derives that address and no other, so without this the edited tree has no trace
+  ## where the reader looks, and the reader's own stripping would never be reached.
+  let reg = parseJson(readFile(outDir / "registry" / "chains.v1.json"))["chains"][GateChain]
+  let isa = reg{"vm"}{"instructionSet"}.getStr
+  let judged = sourceDisplayInScope(GateChain, reg["recorder"]["id"].getStr,
+                                    (if isa.len > 0: @[isa] else: @[]))
+  var hashes: seq[string]
+  for e in parseJson(readFile(publishedTxFile(outDir)))["codeEdges"]:
+    hashes.add e["codeHash"].getStr
+  let decision = decisionFromPointers(GateChain, hashes, judged, false,
+                                      fileReader([outDir]))
+  doAssert decision.error.len == 0, decision.error
+  for mp in walkDirRec(outDir / "t"):
+    if mp.extractFilename != "manifest.json": continue
+    var m = parseJson(readFile(mp))
+    if m["tx"].getStr != GateTx: continue
+    let tid = deriveTraceArtifactId(m["executionInputId"].getStr,
+      m["recorder"]["id"].getStr, m["recorder"]["build"].getStr,
+      reg["profile"]["hash"].getStr, reg["traceSchema"].getStr, decision.id)
+    let sh = traceShards(tid)
+    let dst = outDir / "t" / sh.a / sh.b / tid
+    if dst == mp.parentDir: return
+    copyDir(mp.parentDir, dst)
+    m["traceArtifactId"] = %tid
+    writeFile(dst / "manifest.json", m.pretty & "\n")
+    return
+  doAssert false, "no published trace for " & GateTx
+
+suite "21 — the source pane reads the class decision":
+  asserted = 0
+
+  test "CONTROL: a bound class shows its source, its frame names and its badge":
+    let outDir = gateTree("ok", bound = true)
+    defer: removeDir outDir
+    ck noirDocuments(outDir) > 0
+    ck "FeeJuice::public_dispatch" in gateFrameNames(outDir)
+    ck gateBadge(outDir) != "Bytecode only"
+
+  test "the capture as its runtime wrote it, which states no binding, shows none of them":
+    let outDir = gateTree("asis", bound = false)
+    defer: removeDir outDir
+    ck noirDocuments(outDir) == 0
+    ck "FeeJuice::public_dispatch" notin gateFrameNames(outDir)
+    ck gateBadge(outDir) == "Bytecode only"
+
+  test "the committed capture, bound to the pinned release, shows all three":
+    # As committed: `tools/chain/bind-pinned-records.mjs` stated the pinned binding on
+    # its FeeJuice records, with debug information re-derived from the release.
+    let outDir = gateTree("committed", bound = false, asCommitted = true)
+    defer: removeDir outDir
+    ck noirDocuments(outDir) > 0
+    ck "FeeJuice::public_dispatch" in gateFrameNames(outDir)
+    ck gateBadge(outDir) != "Bytecode only"
+
+  test "a transaction object that states a decision is not read":
+    let outDir = gateTree("txonly", bound = true)
+    defer: removeDir outDir
+    let p = publishedTxFile(outDir)
+    var tx = parseJson(readFile(p))
+    for a in tx["native"]["replay"]["artifacts"]:
+      if a{"contractClassId"}.getStr == GateClass: a["sourceShown"] = %false
+    writeFile(p, tx.pretty & "\n")
+    ck noirDocuments(outDir) > 0
+    ck gateBadge(outDir) != "Bytecode only"
+
+  test "an absent pointer hides the pane, the frame names and the badge":
+    let outDir = gateTree("nopointer", bound = true)
+    defer: removeDir outDir
+    removeFile outDir / "src" / GateChain / GateClass / "current.json"
+    ck noirDocuments(outDir) == 0
+    ck "FeeJuice::public_dispatch" notin gateFrameNames(outDir)
+    ck gateBadge(outDir) == "Bytecode only"
+
+  test "an older tree, whose bundle states no binding, is at the bytecode level":
+    # The positions and the call frames were published for a shown class, as a tree
+    # written before the rule carries them: the reader strips them itself.
+    let outDir = gateTree("older", bound = true)
+    defer: removeDir outDir
+    unbindPublishedBundle(outDir)
+    readdressTrace(outDir)
+    ck noirDocuments(outDir) == 0
+    let frames = gateFrameNames(outDir)
+    ck "FeeJuice::public_dispatch" notin frames
+    ck "/fee_juice_contract/" notin frames
+    ck BytecodeFrameName in frames
+    ck gateBadge(outDir) == "Bytecode only"
+
+  test "a transaction that names no executed class shows no frame name from debug information":
+    # Its published frames still carry the bound class's names, as an older tree's do;
+    # with no code edge, no class is shown, so the reader strips them.
+    let outDir = gateTree("noedges", bound = true)
+    defer: removeDir outDir
+    let p = publishedTxFile(outDir)
+    var tx = parseJson(readFile(p))
+    tx["codeEdges"] = newJArray()
+    writeFile(p, tx.pretty & "\n")
+    readdressTrace(outDir)
+    let frames = gateFrameNames(outDir)
+    ck "FeeJuice::public_dispatch" notin frames
+    ck BytecodeFrameName in frames
+
+  test "a later full generation that withholds the class withdraws it from the pane":
+    # A published object is never deleted, so the first generation's pointer is still
+    # in the tree; the second generation, from the capture stating no binding, replaces
+    # it with a withdrawal.
+    let outDir = gateTree("full-withdraw", bound = true)
+    let unbound = unboundCopyOf("full-withdraw")
+    defer:
+      removeDir outDir
+      removeDir unbound
+    ck noirDocuments(outDir) > 0
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, generation: "2",
+                                        snapshotDir: unbound))
+    ck noirDocuments(outDir) == 0
+    ck "FeeJuice::public_dispatch" notin gateFrameNames(outDir)
+    ck gateBadge(outDir) == "Bytecode only"
+
+  test "a delta that withholds the class its base admits withdraws it from the pane":
+    let served = gateTree("delta-withdraw", bound = true)
+    let delta = getTempDir() / "bt-gate-out-delta-withdraw-delta"
+    let unbound = unboundCopyOf("delta-withdraw")
+    removeDir delta
+    defer:
+      removeDir served
+      removeDir delta
+      removeDir unbound
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: delta, baseDir: served, generation: "2",
+                                        snapshotDir: unbound))
+    # The delta published over its base, as the caller merges them.
+    for p in walkDirRec(delta):
+      let rel = relativePath(p, delta)
+      createDir parentDir(served / rel)
+      copyFile(p, served / rel)
+    ck noirDocuments(served) == 0
+    ck "FeeJuice::public_dispatch" notin gateFrameNames(served)
+    ck gateBadge(served) == "Bytecode only"
+
+  test "a pointer that does not name one bundle by both its id and its path shows no source":
+    for (tag, edit) in [
+        ("noid", proc (cur: JsonNode) = cur.delete("sourceBundleId")),
+        ("nopath", proc (cur: JsonNode) = cur.delete("bundle")),
+        ("two", proc (cur: JsonNode) =
+           cur["bundle"] = %("src/" & GateChain & "/" & GateClass & "/" &
+                             repeat("0", 40) & ".json"))]:
+      let outDir = gateTree("pointer-" & tag, bound = true)
+      defer: removeDir outDir
+      let p = outDir / "src" / GateChain / GateClass / "current.json"
+      var cur = parseJson(readFile(p))
+      edit(cur)
+      writeFile(p, cur.pretty & "\n")
+      ck noirDocuments(outDir) == 0
+      ck gateBadge(outDir) == "Bytecode only"
+
+  test "assertion count":
+    # The second 3 is the committed (bound) capture's arm.
+    expectCount(3 + 3 + 3 + 2 + 3 + 5 + 2 + 4 + 3 + 3 * 2)

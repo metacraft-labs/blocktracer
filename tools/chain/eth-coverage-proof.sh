@@ -447,9 +447,15 @@ node tools/chain/eth-ingest-range.mjs \
   --publish-bin "$BIN/blocktracer-publish" --no-publish > "$F/b-ingest.log" 2>&1
 rc3i=$?
 check "$rc3i" "cycle B files and ingests the union" "rc=$rc3i"
+# The container scan of the tree over the store first (SEC-962): the publisher switches no
+# chain without its passing verdict. Run apart from the publisher so the trace below holds
+# the publisher's renames only (`scanned-publish.mjs --scan-only`, the scan every caller runs).
+node tools/chain/scanned-publish.mjs --scan-cache "$F/scan-cache" --scan-only "$F/verdict.json" -- \
+  --tree "$F/state/tree" --backend local --dest "$F/store" > "$F/b-scan.log" 2>&1
+check "$?" "cycle B's tree passes the container scan" "see $F/b-scan.log"
 strace -f -qq -e trace=rename -o "$F/trace.log" \
   "$BIN/blocktracer-publish" --tree "$F/state/tree" --backend local --dest "$F/store" \
-  --writer coverage-proof-3 > "$F/b-publish.log" 2>&1
+  --writer coverage-proof-3 --container-scan-verdict "$F/verdict.json" > "$F/b-publish.log" 2>&1
 rc3p=$?
 check "$rc3p" "cycle B publishes the union" "rc=$rc3p"
 

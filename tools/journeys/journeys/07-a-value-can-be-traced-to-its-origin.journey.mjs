@@ -487,8 +487,8 @@ const ASK_ENGINE = async () => {
  * when the engine has replied to IT; the page hears the same stops on its own
  * transport, asks where the session is, and repaints — after. READ_CONTROLS
  * taken on return read the pane at whichever stop the page had reached, with
- * its origin badges still being filled in (codetracer-pm
- * issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+ * its origin badges still being filled in (see
+ * `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
  *
  * So: a position answer after `mark` (the walk reached the page at all); then
  * the last answered tick holding still — there is no single "last stop" line

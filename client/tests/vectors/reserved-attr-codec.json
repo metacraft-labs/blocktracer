@@ -1,0 +1,96 @@
+{
+ "about": "encodeReservedAttr / decodeReservedAttr (client/src/debugger/session_view.nim). Read by client/tests/test_reserved_attr.nim under both the C and the JS backend, so server and client cannot drift.",
+ "pairs": [
+  {
+   "plain": "",
+   "encoded": ""
+  },
+  {
+   "plain": "src/main.nr",
+   "encoded": "src/main.nr"
+  },
+  {
+   "plain": "bt-data",
+   "encoded": "bt%2Ddata"
+  },
+  {
+   "plain": "BT-Data.nr",
+   "encoded": "BT%2DData.nr"
+  },
+  {
+   "plain": "a%20b",
+   "encoded": "a%2520b"
+  },
+  {
+   "plain": "bt-data%bt-data",
+   "encoded": "bt%2Ddata%25bt%2Ddata"
+  },
+  {
+   "plain": "bt--data",
+   "encoded": "bt--data"
+  },
+  {
+   "plain": "xbt-datax",
+   "encoded": "xbt%2Ddatax"
+  },
+  {
+   "plain": "100%",
+   "encoded": "100%25"
+  },
+  {
+   "plain": "bt_data",
+   "encoded": "bt_data"
+  },
+  {
+   "plain": "bt-dat",
+   "encoded": "bt-dat"
+  },
+  {
+   "plain": "src/bt-data/lib.nr::bt-data",
+   "encoded": "src/bt%2Ddata/lib.nr::bt%2Ddata"
+  },
+  {
+   "plain": "%2D",
+   "encoded": "%252D"
+  },
+  {
+   "plain": "%25",
+   "encoded": "%2525"
+  },
+  {
+   "plain": "50% of bt-data, %2D and %25",
+   "encoded": "50%25 of bt%2Ddata, %252D and %2525"
+  },
+  {
+   "plain": "%2d",
+   "encoded": "%252d"
+  },
+  {
+   "plain": "%252D",
+   "encoded": "%25252D"
+  },
+  {
+   "plain": "Bt-DaTa",
+   "encoded": "Bt%2DDaTa"
+  },
+  {
+   "plain": "BT-DATA",
+   "encoded": "BT%2DDATA"
+  },
+  {
+   "plain": "-%-bt-data-%2D-%2d-",
+   "encoded": "-%25-bt%2Ddata-%252D-%252d-"
+  }
+ ],
+ "invalid": [
+  "%",
+  "%2",
+  "%2d",
+  "%41",
+  "a%20b",
+  "%%",
+  "%2Dx%",
+  "%2D%2d",
+  "%25%2"
+ ]
+}

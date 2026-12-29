@@ -46,6 +46,7 @@
 // other sporks' nodes, so the registry's `historyFloor` reason says which it is.
 
 import { execFile } from 'node:child_process';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync,
          writeFileSync } from 'node:fs';
 import { createHash } from 'node:crypto';
@@ -63,7 +64,7 @@ import {
 import {
   RECORDER, PRESTATE_STRATEGY, POSITION_LANGUAGE, POSITION_STREAM_SCHEMA,
   CALLTRACE_STREAM_SCHEMA, INSTRUCTION_SET, VERIFICATION, costVectorForRow, executionsForRow,
-  reachReasonFor, rolesForRow,
+  reachReasonFor, publishedFloorProbe, rolesForRow,
 } from './lib/flow-producer-facts.mjs';
 
 const run = promisify(execFile);
@@ -317,7 +318,7 @@ async function main() {
       kind: 'live-capture',
       chain: CHAIN_SLUG,
       label: 'Real Flow mainnet data',
-      endpoint: anyTranscript.accessNode,
+      // NO `endpoint`: no node URL or host is ever published (Chain-Data-Ingestion §4.9).
       recorder: recorderProvenance(RECORDER, recorderBinary),
       prestateStrategy: PRESTATE_STRATEGY,
       reachReason: reachReasonFor(floor),
@@ -334,7 +335,7 @@ async function main() {
       tool: HERE,
       runtimeCommit: recorderCommit,
       replayEngine: [...recordings.values()][0].verdict.flowGoVersion,
-      floorProbe: floor,
+      floorProbe: publishedFloorProbe(floor), // the node it asked is not published (§4.9)
       containerVersion: [...recordings.values()][0].c.version,
       containerFlags: [...recordings.values()][0].c.flags,
     },
@@ -501,7 +502,7 @@ async function main() {
     measuredBy: { tool: HERE,
                   resolver: 'contract code registers of the replayed state, through the recorder',
                   runtimeCommit: recorderCommit },
-    endpoint: anyTranscript.accessNode,
+    // NO `endpoint`: no node URL or host is ever published (Chain-Data-Ingestion §4.9).
     counts: {
       transactionsConsidered: traced.length,
       transactionsWithSourceBundle: traced.length,
@@ -516,6 +517,7 @@ async function main() {
   });
   // Recounted here, after the sources: a discarded bundle changes a row.
   snapshot.counts = recountSnapshot(snapshot);
+  assertPublishableProvenance(snapshot, 'tools/chain/produce-flow-snapshot.mjs'); // §4.9, the write-time gate
   writeJson('snapshot.json', snapshot);
 
   console.log(`${HERE}: wrote ${out}`);

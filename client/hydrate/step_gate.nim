@@ -20,9 +20,9 @@
 ## store went `dsIdle`, the toolbar was painted live — and the `next` that
 ## caused it was still pending in the tracker. The visitor's next click passed
 ## every check the page makes and was discarded by `requestStep` as a duplicate:
-## no request, no error, the session simply did not move (codetracer-pm
-## `2026-12-05-blocktracer-a-live-looking-step-control-drops-the-click-while-
-## the-last-move-is-still-arriving.md`).
+## no request, no error, the session simply did not move. A step control
+## that looked live had dropped the click while the last move was still
+## arriving.
 ##
 ## ## Why the page tracks the wire instead of asking the tracker
 ##

@@ -50,7 +50,7 @@
   ],
 
   "format": "blocktracer/snapshot-contract@1",
-  "spec": "codetracer-specs/BlockTracer/Data-Contract.md §5",
+  "spec": "Data-Contract §5, the snapshot data contract",
   "reader": "src/blocktracer/chain/ingest.nim",
 
   "rules": {
@@ -94,6 +94,10 @@
       "section": "§5.2",
       "statement": "`blocks` is newest first: every entry's height is at most its predecessor's. §5.2 has stated the order since it was written and nothing enforced it, so a producer that enumerated oldest-first published a tree whose order was the opposite of the one the contract promised."
     },
+    "S5-BLOCK-REPLACES": {
+      "section": "§5.2",
+      "statement": "A block that states `replaces` names, as a block identifier, the block the producer recorded at that height before it installed this one, which is never the block itself. An archive accepts another block at a height it already holds only under this member, so a chain that restarted is still refused."
+    },
     "S5-RECORDER-LABEL-UNIQUE": {
       "section": "§5.2",
       "statement": "Two recorder commits in one snapshot that shorten to one version label are refused; the label is what the build hash is derived from."
@@ -108,7 +112,7 @@
     },
     "S5-CONTAINER-BYTES": {
       "section": "§5.2",
-      "statement": "`containerBytes` is a measurement of the container the row names and must equal its size on disk; it is republished on the overlay row, so a figure that does not is a published number about a file nobody measured."
+      "statement": "`containerBytes` is a measurement of the container the row names and must equal its size on disk; it is republished on the overlay row, so a figure that does not is a published number about a file nobody measured. A row that also states `containerSha256` names the container's exact bytes and a file with other bytes is refused the same way; such a row names its sources file's bytes in `sourcesSha256`, or by its absence that it had none, and a sources file that is not those bytes is refused too. A row without `containerSha256` is checked by size alone."
     },
     "S5-REASON-REQUIRED": {
       "section": "§5.2",
@@ -126,6 +130,10 @@
       "section": "§5.2",
       "statement": "A chain-absent row carries the sentence and NOT the member; the closed set is a set of things this pipeline did."
     },
+    "S5-NOT-FIRST-IN-BLOCK-RETIRED": {
+      "section": "§5.2a",
+      "statement": "On `@4`, no row carries `outcome` or `refusalReason` `not-first-in-block`; a row that does is refused, naming the row. `@1`–`@3` rows carrying it are read and graded re-decidable."
+    },
     "S5-OUTCOME-CLOSED": {
       "section": "§5.2",
       "statement": "`transactions[].outcome` is drawn from a closed set, verbatim; a value outside it is refused naming the whole set, because §5.2's three populations are disjoint BY CONSTRUCTION only if every outcome belongs to one of them — an unrecognised token is a fourth, unpoliced bucket in which the rules that range over the populations silently do not fire."
@@ -141,6 +149,18 @@
     "S5-BUNDLE-NONEMPTY": {
       "section": "§5.4",
       "statement": "A source bundle with no files is refused rather than published and then recommended."
+    },
+    "S5-SOURCE-RECORDER-KNOWN": {
+      "section": "§5.4",
+      "statement": "A capture the source-display rule judges (`tools/chain/source-display.json` `scope`: its chain, an instruction set it states, or its recorder) is refused unless its recorder is one that table lists, because only those recorders write the binding records the rule reads."
+    },
+    "S5-REBUILD-ARTIFACTS-AGREE": {
+      "section": "§5.2",
+      "statement": "A `rebuildRecords` entry that names `artifacts` names each with the same sha256 its record file states under that key (Source-Resolution §4.0); a capture whose entry and record disagree is refused rather than published under either."
+    },
+    "S5-SOURCE-BINDING-AGREE": {
+      "section": "§5.4",
+      "statement": "Every record a judged capture carries for one contract class — each artifact entry and its source bundle — states the same `binding`, `bindingRefusal`, `pin` and `origin`, and each member it states has its shape; a capture whose records of a class disagree is refused rather than published under either."
     },
     "S5-INSTRUCTIONS-AGREE": {
       "section": "§5.4",
@@ -181,6 +201,14 @@
     "S5-SIDECAR-CHAIN": {
       "section": "§5.4",
       "statement": "A sidecar that names a chain must name this snapshot's; attaching one chain's answers to another's transactions is refused."
+    },
+    "S5-SIDECAR-DECIDED-CLASS": {
+      "section": "§5.4",
+      "statement": "A transaction known only through the artifact-resolution sidecar takes, for a class the capture decided from its own entries elsewhere, that decision: its sidecar entry must state the decided bundle's artifact hash and debug digest, the runtime's `admitted: true` and the decided binding, or the capture is refused, because a class's source pointer enters every transaction's trace address and one transaction cannot withhold a class the capture shows elsewhere."
+    },
+    "S5-CLASS-DECISIONS-DISAGREE": {
+      "section": "§5.4",
+      "statement": "Two transactions of one judged capture that decide the same contract class differently from their own records — one shows it at source level and another withholds it, or they state different bindings or pins — refuse the capture by name, in either order and before anything is published; the ingest never picks one, because a class's source pointer is one per class and enters the trace address of every transaction that executed it."
     },
     "S5-RECORDER-STATED": {
       "section": "§5.3",
@@ -254,7 +282,7 @@
     "from a stated set rather than from whatever a snapshot says."
   ],
   "prestateStrategies": {
-    "source": "codetracer-specs/BlockTracer/Chain-Support-Matrix.md §1.4",
+    "source": "Chain-Support-Matrix §1.4, the table of prestate strategies",
     "tokens": [
       "version-addressed",
       "self-contained",
@@ -333,7 +361,11 @@
       "src/blocktracer/chain/contract_rules.nim",
       "src/blocktracer/chain/refusal_reasons.nim",
       "src/blocktracer/chain/retired_networks.nim",
-      "src/blocktracer/chain/snapshot_format.nim",
+      "src/blocktracer/chain/snapshot_format.nim", "src/blocktracer/chain/source_display.nim",
+      "src/blocktracer/chain/rebuild_records.nim",
+      "src/blocktracer/chain/display_decision.nim",
+      "src/blocktracer/chain/bundle_choice.nim",
+      "src/blocktracer/chain/rederive.nim",
       "src/blocktracer_chain_ingest.nim",
       "src/blocktracer_conformance.nim",
       "src/blocktracer_client_conformance.nim"
@@ -410,8 +442,22 @@
                      "holds": "one entry per catch of a supervised watch, each naming the build that was running"},
         "artifactResolution": {"required": false, "access": "optional",
                                "holds": "where the artifact-resolution sidecar is, if this capture has one"},
+        "rebuildRecords": {"required": false, "access": "optional",
+                           "holds": "the rebuild records this capture carries (Source-Resolution §4.0): one entry per unit naming the record's file and its sha256. A record is read ONLY through this list; a file the list does not name, or one whose sha256 differs from its entry, counts as no record. Absent means the capture carries none"},
         "addressHistory": {"required": false, "access": "optional", "enforcedBy": "S5-ADDRESS-HISTORY-BELOW-WINDOW",
                            "holds": "the chain's own history, below the window, for addresses the rows already page: one object per address, published as one more segment of that address's history, the oldest, whose entries are listed and open no trace. Absent means the address pages show the window only — §5.2"}
+      }
+    },
+
+    "snapshot.rebuildRecords[]": {
+      "section": "§5.2",
+      "members": {
+        "unit": {"required": false, "access": "optional", "holds": "the unit the record is for, e.g. `<addr>::<module>` for a Move module or a class id for an Aztec class"},
+        "path": {"required": false, "access": "optional", "holds": "the snapshot-relative path of the record file; one outside the snapshot directory counts as no record"},
+        "sha256": {"required": false, "access": "optional", "holds": "the sha256 of the record file, as 64 hex digits"},
+        "artifacts": {"required": false, "access": "optional",
+                      "keys": "open — artifact keys such as `sourceMap:<unit>`, each `{path, sha256}`: the artifact's file in the tree and its sha256, which must equal the record's own `artifacts[key].sha256` (S5-REBUILD-ARTIFACTS-AGREE). A source map positions steps only when its file is present and hashes to that digest; §5.1's default for it is `sourcemaps/<chain>/<unit-id>.json`",
+                      "holds": "the debug artifacts of this unit the snapshot carries as files"}
       }
     },
 
@@ -452,8 +498,6 @@
                   "holds": "the display name a banner shows; the reader supplies a neutral one when absent"},
         "runtimeCommit": {"required": false, "access": "optional",
                           "holds": "the chain's DEFAULT recorder commit, for rows that name none of their own"},
-        "endpoint": {"required": false, "access": "optional",
-                     "holds": "the node this capture was taken against, republished verbatim"},
         "capturedAt": {"required": false, "access": "optional",
                        "holds": "the instant the capture stopped, republished verbatim"},
         "nodeVersion": {"required": false, "access": "optional",
@@ -461,8 +505,10 @@
         "l1ChainId": {"required": false, "access": "optional",
                       "holds": "the settlement chain's id where the chain has one; meaningless on a chain with no L1, and therefore never required"},
         "recorder": {"required": true, "access": "optional", "enforcedBy": "S5-RECORDER-STATED",
+                     "sinceToken": "blocktracer/chain-snapshot@3",
                      "holds": "who recorded this capture's executions, and in what trace schema — §5.3"},
         "prestateStrategy": {"required": true, "access": "optional", "enforcedBy": "S5-PRESTATE-STATED",
+                             "sinceToken": "blocktracer/chain-snapshot@3",
                              "holds": "how the producer obtained the state each execution ran against, from Chain-Support-Matrix.md §1.4's closed set — §5.3"},
         "ordering": {"required": false, "access": "optional", "enforcedBy": "S5-ORDERING-CLOSED",
                      "holds": "the quantity that sequences this chain's transactions, from the closed set `blockIndex` / `checkpoint` / `globalVersion`. Absent means `blockIndex`, which is what every tree published before the member existed was built as — §5.3"},
@@ -529,6 +575,8 @@
                         "holds": "this block's own archive root, on a chain whose `parentArchiveRoot` names the parent by ARCHIVE ROOT rather than by hash (Aztec): the reader publishes as the parent the block whose `archiveRoot` that is, and keeps the stated value when no block in the capture has it"},
         "timestamp": {"required": false, "access": "optional",
                       "holds": "unix seconds; a block with none contributes nothing to the published coverage span rather than an invented date"},
+        "replaces": {"required": false, "access": "optional", "enforcedBy": "S5-BLOCK-REPLACES",
+                     "holds": "the identifier of the block the producer recorded at this height before it installed this one (a reorg it adopted); stated only by a producer that swapped the block, never by one that recorded it first"},
         "systemTransactions": {"required": false, "access": "optional", "enforcedBy": "S5-SYSTEM-TRANSACTIONS",
                                "holds": "the identifiers of the transactions the PROTOCOL ran in this block whose identifiers repeat from block to block, so they cannot be rows; in the chain's execution order, in the encoding of `transactions`. Republished verbatim on the block object and counted in no denominator. Absent and empty both mean this block settled none — §5.2"}
       }
@@ -578,6 +626,12 @@
         "containerBytes": {"required": true, "access": "required",
                            "onRows": "traced only",
                            "holds": "the container's size, republished on the overlay row"},
+        "containerSha256": {"required": false, "access": "optional", "enforcedBy": "S5-CONTAINER-BYTES",
+                            "onRows": "traced only, where the producer states it",
+                            "holds": "the sha256 of the container's exact bytes; a file with another digest is refused as one of another size"},
+        "sourcesSha256": {"required": false, "access": "optional", "enforcedBy": "S5-CONTAINER-BYTES",
+                          "onRows": "traced only, where the producer states containerSha256 and a sources file was there",
+                          "holds": "the sha256 of the sources file's exact bytes; read beside a container at another moment, it could be another block's"},
         "effects": {"required": true, "access": "required",
                     "onRows": "traced only",
                     "holds": "what the replay reproduced of what the block published"},
@@ -586,9 +640,11 @@
                       "holds": "the replay's own measurements of the recording it wrote"},
         "recordedBy": {"required": false, "access": "optional",
                        "holds": "this row's own recorder commit, which outranks every other source"},
-        "cost": {"required": true, "access": "required",
+        "cost": {"required": true, "access": "optional", "enforcedBy": "S5-COST-VECTOR",
+                 "sinceToken": "blocktracer/chain-snapshot@3",
                  "holds": "what this transaction cost, as Static-Site-Architecture.md §2.3's VECTOR — one entry per fee dimension, verbatim"},
-        "executions": {"required": true, "access": "required",
+        "executions": {"required": true, "access": "optional", "enforcedBy": "S5-EXECUTIONS-NAMED",
+                       "sinceToken": "blocktracer/chain-snapshot@3",
                        "holds": "the independently-debuggable executions this transaction holds, each named by the producer's own selector — §5.3"},
         "sourceBundles": {"required": false, "access": "optional",
                           "holds": "where this row's source bundle is; §5.1's default applies when it is silent"},
@@ -600,6 +656,10 @@
                       "holds": "where this row's call frames are; §5.1's default applies when it is silent"},
         "artifacts": {"required": false, "access": "optional",
                       "holds": "what the recording resolved per contract; ABSENT and EMPTY are different answers and the tree keeps them apart"},
+        "contractReferenceBlock": {"required": false, "access": "optional",
+                                   "holds": "the block the recording resolved each contract's class as of; a row that states it records its executed classes against a block, and its `artifacts` pin them only when it is the row's own `blockNumber` (Source-Resolution §4.4)"},
+        "executedClassUnpinned": {"required": false, "access": "optional",
+                                  "holds": "`true` when the producer found the row's executed classes not recorded pinned to its block: every class of the row is bound `unbound` and its source display is withheld (`executed-class-unpinned`)"},
         "bodyRetained": {"required": false, "access": "optional",
                          "holds": "whether the node still served this transaction's body at capture"},
         "effectVisible": {"required": false, "access": "optional",
@@ -703,7 +763,20 @@
         "contractClassId": {"required": false, "access": "optional", "holds": "the class it ran, which a source bundle is keyed by"},
         "resolved": {"required": false, "access": "optional", "holds": "whether an artifact was proved for it"},
         "origin": {"required": false, "access": "optional", "holds": "where that artifact came from"},
-        "corroboration": {"required": false, "access": "optional", "holds": "how many independent distributors served the same debug symbols"}
+        "corroboration": {"required": false, "access": "optional", "holds": "how many independent distributors served the same debug symbols"},
+        "binding": {"required": false, "access": "optional", "holds": "what this class's debug information is bound to (Source-Resolution §4.4: rebuilt, pinned-package or unbound). Where tools/chain/source-display.json judges the capture, only `pinned-package` with a listed `pin` is shown at source level, and every record of the class must state the same one (S5-SOURCE-BINDING-AGREE); an absent member states nothing, which is the bytecode-level view"},
+        "bindingRefusal": {"required": false, "access": "optional", "holds": "why a binding was refused, e.g. `debug-conflict`; any value withholds the class's source"},
+        "artifactHash": {"required": false, "access": "optional", "holds": "the chain's commitment to the artifact; a sidecar entry supplies a missing binding only when it states the same one (Source-Resolution §4.4)"},
+        "debugDigest": {"required": false, "access": "optional", "holds": "a digest over the debug symbols and file map; a sidecar entry supplies a missing binding only when it states the same one"},
+        "pin": {"required": false, "access": "optional", "holds": "the lockfile pin a `pinned-package` binding rests on: `{name, version, integrity}`, with integrity one full sha512"}
+      }
+    },
+    "snapshot.transactions[].artifacts[].pin": {
+      "section": "§5.2",
+      "members": {
+        "name": {"required": false, "access": "optional", "holds": "the package the lockfile pins"},
+        "version": {"required": false, "access": "optional", "holds": "the exact version it pins"},
+        "integrity": {"required": false, "access": "optional", "holds": "the sha512 integrity it records for that release"}
       }
     },
 
@@ -756,7 +829,19 @@
         "agreeingDistributors": {"required": false, "access": "optional",
                                  "holds": "who agreed on the debug symbols; an absent list publishes as the empty one"},
         "language": {"required": false, "access": "optional",
-                     "holds": "the language THIS bundle's positions are written in, which is what makes a bundle and its language unable to disagree. The reader names none on the producer's behalf: a bundle that states none publishes none, and the manifest beside it claims none — §5.3"}
+                     "holds": "the language THIS bundle's positions are written in, which is what makes a bundle and its language unable to disagree. The reader names none on the producer's behalf: a bundle that states none publishes none, and the manifest beside it claims none — §5.3"},
+        "binding": {"required": false, "access": "optional", "holds": "what this bundle's debug information is bound to (Source-Resolution §4.4: rebuilt, pinned-package or unbound). Where tools/chain/source-display.json judges the capture, only `pinned-package` with a listed `pin` is shown at source level, and every record of the class must state the same one (S5-SOURCE-BINDING-AGREE); an absent member states nothing, which is the bytecode-level view"},
+        "bindingRefusal": {"required": false, "access": "optional", "holds": "why a binding was refused, e.g. `debug-conflict`; any value withholds the class's source"},
+        "pin": {"required": false, "access": "optional", "holds": "the lockfile pin a `pinned-package` binding rests on: `{name, version, integrity}`, with integrity one full sha512"}
+      }
+    },
+    "sidecar:sources.bundles[].pin": {
+      "section": "§5.4",
+      "sameShapeAs": "snapshot.transactions[].artifacts[].pin",
+      "members": {
+        "name": {"required": false, "access": "optional", "holds": "the package the lockfile pins"},
+        "version": {"required": false, "access": "optional", "holds": "the exact version it pins"},
+        "integrity": {"required": false, "access": "optional", "holds": "the sha512 integrity it records for that release"}
       }
     },
 
@@ -810,7 +895,15 @@
     "sidecar:calltrace.frame[]": {
       "section": "§5.4",
       "members": {
-        "name": {"required": false, "access": "optional", "holds": "the frame's name, used in a refusal"},
+        "name": {"required": false, "access": "optional", "holds": "the frame's name, used in a refusal. Where tools/chain/source-display.json judges the capture and the frame's class is not published at source level, a frame that carries a `path`, a `line`, arguments, or a name that is not one of the table's `recorderFrameNames` is published under the bytecode-level label `<internal call>` instead"},
+        "step": {"required": false, "access": "optional", "holds": "the step the frame opens at; with `endStep` and `depth` it attributes each step of the position stream to the class of the deepest frame that names a contract and spans it, so a step keeps a position only in a file published for that class"},
+        "endStep": {"required": false, "access": "optional", "holds": "the step the frame closes at, or `null` for a frame open to the end of the recording"},
+        "depth": {"required": false, "access": "optional", "holds": "the frame's nesting depth, which decides the deepest frame spanning a step"},
+        "path": {"required": false, "access": "optional", "holds": "the source file the frame's function is in, from debug information; published as `null` for a frame whose class may not be shown at source level"},
+        "line": {"required": false, "access": "optional", "holds": "the line of the frame's function, from debug information; published as `null` on the same terms as `path`"},
+        "args": {"required": false, "access": "optional", "holds": "the frame's arguments; published empty on the same terms as `path`"},
+        "contractAddress": {"required": false, "access": "optional", "holds": "the contract the frame executes in, which names the class whose source-display decision governs the frame; a frame naming no resolved class is treated as one that may not be shown"},
+        "foldWhy": {"required": false, "access": "optional", "holds": "why the fold rule closed this frame; cleared, with the other fold marks, on a frame whose class may not be shown at source level, and `foldedFrames`/`foldedSteps` recomputed"},
         "foldedBy": {"required": false, "access": "optional", "holds": "which fold rule closed this frame"},
         "hiddenSteps": {"required": false, "access": "optional", "holds": "steps behind this frame's triangle"},
         "hiddenDescendants": {"required": false, "access": "optional", "holds": "frames behind it; zero on a folded frame is refused"}
@@ -836,7 +929,9 @@
     "sidecar:artifact-resolution.measuredBy": {
       "section": "§5.4",
       "members": {
-        "runtimeCommit": {"required": false, "access": "optional", "holds": "the resolver build, republished per transaction"}
+        "runtimeCommit": {"required": false, "access": "optional", "holds": "the resolver build, republished per transaction. Where tools/chain/source-display.json judges a transaction, the sidecar is read for it only when this names a revision tools/chain/sidecar-runtimes.json lists; otherwise it is ignored and reported"},
+        "flakeInput": {"required": false, "access": "optional", "holds": "the flake input whose runtime wrote the sidecar. When present, the sidecar is read only when tools/chain/sidecar-runtimes.json lists runtimeCommit under this input"},
+        "synthetic": {"required": false, "access": "optional", "holds": "absent or `null` for a resolver's answer; any other value marks the sidecar a SYNTHETIC test fixture, not an answer about a real chain (the committed client/fixtures/chain sidecars carry `true`). A production ingest reads nothing from a sidecar carrying this member, whatever its value and wherever the rule's scope lies, and reports it; only a test build asked to (IngestConfig.syntheticSidecars, under -d:btSyntheticSidecars) reads one marked `true`, in place of the trust-table check on runtimeCommit"}
       }
     },
     "sidecar:artifact-resolution.transactions[]": {
@@ -857,7 +952,26 @@
         "contractClassId": {"required": false, "access": "optional", "holds": "the class it ran"},
         "resolved": {"required": false, "access": "optional", "holds": "whether an artifact was proved for it"},
         "origin": {"required": false, "access": "optional", "holds": "where that artifact came from"},
-        "corroboration": {"required": false, "access": "optional", "holds": "how many independent distributors agreed"}
+        "corroboration": {"required": false, "access": "optional", "holds": "how many independent distributors agreed"},
+        "executedClassFrom": {"required": false, "access": "optional",
+                              "holds": "where the executed class id came from: `capture` (the row's own block-pinned record) or `node-at-block` (a query pinned to the row's block), Source-Resolution §4.4. On a row with no pinned `artifacts` record of its own, ABSENT OR ANY OTHER VALUE binds nothing at source level: the row's source display is withheld (`executed-class-unpinned`). Over a pinned record the entry needs none, and must name the class the record names for its address; one naming another class withholds the row whatever this member says"},
+        "classSource": {"required": false, "access": "optional",
+                        "holds": "on a class the node no longer served, how it was recomputed from a pinned artifact (Source-Resolution §4.4): the release, the artifact, its tarball hashes and the read-only store install with its NAR hash, as the runtime's recomputation unit answered it; republished verbatim. Absent for a class the node served"},
+        "binding": {"required": false, "access": "optional", "holds": "what this class's debug information is bound to (Source-Resolution §4.4: rebuilt, pinned-package or unbound). Where tools/chain/source-display.json judges the capture, only `pinned-package` with a listed `pin` is shown at source level, and every record of the class must state the same one (S5-SOURCE-BINDING-AGREE); an absent member states nothing, which is the bytecode-level view"},
+        "bindingRefusal": {"required": false, "access": "optional", "holds": "why a binding was refused, e.g. `debug-conflict`; any value withholds the class's source"},
+        "artifactHash": {"required": false, "access": "optional", "holds": "the chain's commitment to the artifact; the entry supplies a binding the capture does not state only when this equals the capture's, on its artifact entry and its source bundle"},
+        "debugDigest": {"required": false, "access": "optional", "holds": "the digest over the debug symbols and file map, compared with the capture's the same way"},
+        "admitted": {"required": false, "access": "optional", "holds": "whether the runtime that resolved the class admitted its debug information; an entry without it, or with any value but `true`, supplies no binding. The current tools/chain/source-display.json must admit the pin as well"},
+        "pin": {"required": false, "access": "optional", "holds": "the lockfile pin a `pinned-package` binding rests on: `{name, version, integrity}`, with integrity one full sha512"}
+      }
+    },
+    "sidecar:artifact-resolution.transactions[].artifacts[].pin": {
+      "section": "§5.4",
+      "sameShapeAs": "snapshot.transactions[].artifacts[].pin",
+      "members": {
+        "name": {"required": false, "access": "optional", "holds": "the package the lockfile pins"},
+        "version": {"required": false, "access": "optional", "holds": "the exact version it pins"},
+        "integrity": {"required": false, "access": "optional", "holds": "the sha512 integrity it records for that release"}
       }
     },
     "sidecar:artifact-resolution.transactions[].positions": {

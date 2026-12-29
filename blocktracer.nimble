@@ -58,8 +58,14 @@ task test, "Run the conformance + publisher + Client SDK test suites":
   exec "node tools/fixtures/check-recordings-policy.mjs"
   exec "node tools/fixtures/prepare-recordings.mjs"
   exec "nim c -r --hints:off tests/tcontract.nim"
+  exec "nim c -r --hints:off tests/tblake3.nim"
+  exec "nim js -r --hints:off tests/tblake3.nim"
+  exec "nim c -r --hints:off tests/tislandescape.nim"
   exec "nim c -r --hints:off tests/tepochshards.nim"
   exec "nim c -r --hints:off tests/tpublish.nim"
+  # A publish stopped between its objects and its pointer, then a changed row: which bytes
+  # the store serves afterwards. The real delta ingest over a base and the real publisher.
+  exec "nim c -r --hints:off tests/tstoppedpublish.nim"
   # M12a: the consumer-side conformance suite for @blocktracer/client. It needs
   # no debugger on the Nim path — the handoff to the CodeTracer Embed SDK is a
   # separate suite (tests/tembedhandoff.nim, `just sdk-test-embed`), because the

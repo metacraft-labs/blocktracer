@@ -2,8 +2,8 @@
 ##
 ## `viewmodel` — the barrel for BlockTracer's own ViewModel layer.
 ##
-## [Front-End-Architecture.md](../../../codetracer-specs/BlockTracer/Front-End-Architecture.md)
-## §2's layer 3 holds two families side by side in one reactive graph: the Embed
+## The front-end architecture specification
+## (§2) has its layer 3 hold two families side by side in one reactive graph: the Embed
 ## SDK's, which know about traces and steps and frames, and these, which know
 ## about chains and transactions and published data. This module is the second
 ## family's single import.

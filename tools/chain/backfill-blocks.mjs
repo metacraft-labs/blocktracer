@@ -57,12 +57,14 @@
 //        [--url https://aztec-testnet.drpc.org] [--checkpoint 100] [--dry-run]
 
 import { readFileSync, writeFileSync, renameSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { join } from 'node:path';
 
-import { assertRefusalsAreClosed, refuseNotFirstInBlock,
-         classifyRefusal } from './lib/refusal.mjs';
+import { assertRefusalsAreClosed, classifyRefusal, positionInBlock } from './lib/refusal.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
-import { assertReadableSnapshotFormat } from './lib/snapshot-format.mjs';
+import { headerAnswerProblem, transactionsAnswerProblem } from './lib/block-answer.mjs';
+import { assertReadableSnapshotFormat, settleHeldFormat, assertWritableSnapshot }
+  from './lib/snapshot-format.mjs';
 // §5.3's cost vector and execution partition, stated by the producer that knows them.
 import { costVectorForRow, executionsForRow } from './lib/producer-facts.mjs';
 
@@ -161,12 +163,15 @@ function save() {
   // ING-3's gate, the same one `follow-chain.mjs` applies at its own save: a snapshot may
   // not be written holding a transaction that is untraced for no stated reason.
   assertRefusalsAreClosed(snap.transactions);
+  settleHeldFormat(snap);                 // L6: `@3` only while a legacy row is left
+  assertWritableSnapshot(snap, snapPath);
   const tmp = `${snapPath}.tmp`;
   // INDENT 1, WHICH IS `follow-chain.mjs`'s `saveSnapshot` AND NOT A TASTE.
   // These files are 40,000 lines; a repair that re-indented one would land a
   // whole-file diff in which the fifty rows that actually changed cannot be
   // found, and a reviewer's only way to check that a frozen capture survived
   // is to read the diff.
+  assertPublishableProvenance(snap, 'tools/chain/backfill-blocks.mjs'); // §4.9, the write-time gate
   writeFileSync(tmp, JSON.stringify(snap, null, 1) + '\n');
   renameSync(tmp, snapPath);
 }
@@ -192,18 +197,19 @@ const recount = recountSnapshot;
 
 let addedBlocks = 0;
 let addedTxs = 0;
+let stoppedAt = null;
 let sinceCheckpoint = 0;
 
 for (let n = from; n <= to; n++) {
   if (known.has(n)) continue;
   const head = await rpc('node_getBlock', [n]);
-  if (!head) {
-    // A height the node does not serve is reported and skipped, never written
-    // as an empty block: an invented row is indistinguishable from a real
-    // block that settled nothing, and one of those two is a lie.
-    console.error(`  block ${n}: not served, skipped`);
-    continue;
-  }
+  // A block is recorded only from answers FOR it (lib/block-answer.mjs). One that cannot be had
+  // STOPS the run there, by name: this run records nothing at or above it, and a later run resumes
+  // at it. Run at the record's head, that keeps the record below the hole. Run BELOW the record
+  // (a repair of a missed range), the record already holds blocks above it, so the hole stays
+  // between them until a run fills it: the run exits 75 and says so, and its report lists the gap.
+  const hp = headerAnswerProblem(n, head);
+  if (hp) { stoppedAt = { block: n, why: hp }; break; }
   const mana = String(head.header.totalManaUsed);
   const row = {
     number: n,
@@ -218,7 +224,9 @@ for (let n = from; n <= to; n++) {
   };
   if (!/^0x0*$/.test(mana)) {
     const full = await rpc('node_getBlock', [n, { includeTransactions: true }]);
-    for (const [i, eff] of (full?.body?.txEffects ?? []).entries()) {
+    const tp = transactionsAnswerProblem(n, head, full);
+    if (tp) { stoppedAt = { block: n, why: tp }; break; }
+    for (const [i, eff] of full.body.txEffects.entries()) {
       row.transactions.push(eff.txHash);
       if (seen.has(eff.txHash)) continue;
       // Recorded traceless, with the reason, and never omitted — the explorer
@@ -226,9 +234,10 @@ for (let n = from; n <= to; n++) {
       // sentences are the follower's own, because they describe the same two
       // situations and a second wording of them would be a second thing to keep
       // true.
-      const why = i !== 0
-        ? refuseNotFirstInBlock({ blockNumber: n, txIndexInBlock: i,
-                                  where: 'backfill-blocks.mjs' })
+      //
+      // AT ANY INDEX since L6: an index > 0 row was `refuseNotFirstInBlock` here, a member
+      // now retired (`chain-snapshot@4` prohibits it) because the runtime replays any index.
+      const why =
         // WAS `refuseBodyUnavailable`, WHOSE SENTENCE ENDS "it can no longer be
         // re-executed" — measured false on 2026-09-10. The node's pruning is real
         // and it is not the only publisher: the keyless `TxFileStore` serves the
@@ -236,10 +245,10 @@ for (let n = from; n <= to; n++) {
         // 343 historic transactions through it. A repair tool that writes no
         // container has not met an obstacle, it has not looked, and that is the
         // one thing `not-attempted` means.
-        : { outcome: 'not-attempted', ...classifyRefusal({
+        { outcome: 'not-attempted', ...classifyRefusal({
             condition: 'historic-range-not-replayed',
             where: 'backfill-blocks.mjs',
-            narrative: `This transaction is first in block ${n}, so it can be re-executed `
+            narrative: `This transaction is ${positionInBlock(n, i)}, so it can be re-executed `
               + `from published data: the node no longer serves its body, but the keyless `
               + `transaction file store does. This record was REPAIRED rather than `
               + `captured — the tool that wrote it re-reads block metadata and replays `
@@ -290,4 +299,14 @@ console.log(JSON.stringify({
   added: { blocks: addedBlocks, transactions: addedTxs },
   contiguous: gaps.length === 0,
   gaps,
+  stoppedAt,
 }, null, 2));
+if (stoppedAt) {
+  const above = heights.filter((x) => x > stoppedAt.block);
+  console.error(above.length === 0
+    ? `backfill-blocks: stopped at block ${stoppedAt.block}: ${stoppedAt.why}; nothing at or above it was recorded`
+    : `backfill-blocks: stopped at block ${stoppedAt.block}: ${stoppedAt.why}; this run recorded nothing at or above it, `
+      + `but the record already holds ${above.length} block(s) above it (from ${above[0]}), so it has a hole from block `
+      + `${stoppedAt.block} until a run fills it (see gaps)`);
+  process.exitCode = 75;
+}

@@ -63,7 +63,9 @@
 ## keeps `putMany` on the same right side of that.
 
 import std/[os, osproc, strutils, posix, times, streams, hashes, tables, json, md5,
-            strtabs]
+            strtabs, sets]
+
+import ./cache_policy
 
 type
   StoredMeta* = object
@@ -97,6 +99,17 @@ type
       ## silently — a directory has no per-file metadata, which is exactly why the
       ## Cloudflare Pages half of the delivery path needs a `_headers` rule and why
       ## that is `Chain-Delivery` DEL-1b's deliverable and not this one's.
+    createOnly*: bool
+      ## Write the object only if the key is still absent: an exclusive create
+      ## (`O_CREAT | O_EXCL` locally, `put-object --if-none-match '*'` on S3/R2). The
+      ## publisher sets it for `/t/**` containers and manifests, which are never
+      ## overwritten: one that APPEARED in the store after the run read it back is
+      ## not replaced, and `putMany` raises `ObjectAppearedError` naming it (SEC-962).
+
+  ObjectAppearedError* = object of CatchableError
+    ## A `createOnly` item whose key exists by the time it is written. `keys` names
+    ## every such item of the call; none of them was overwritten.
+    keys*: seq[string]
 
   ObjectStore* = ref object of RootObj
 
@@ -158,6 +171,19 @@ method putIfMatch*(s: ObjectStore, key, data, etag: string): bool {.base.} =
 method put*(s: ObjectStore, key, data: string) {.base.} =
   raise newException(CatchableError, "ObjectStore.put not implemented")
 
+method supportsConditionalSwitch*(s: ObjectStore): bool {.base.} =
+  ## Whether this origin can switch `d/{chain}/current.json` by compare-and-swap:
+  ## `fetchTagged` returns the ETag of the bytes it read, and `putIfMatch` /
+  ## `putIfAbsent` write only while the stored object still carries that tag (or is
+  ## still absent), evaluated atomically by the origin. The publisher refuses an
+  ## origin that answers false (Static-Site-Architecture.md §2.1a). An origin
+  ## answers true only where its API documents that semantics.
+  false
+
+method originKind*(s: ObjectStore): string {.base.} =
+  ## A name for this kind of origin, for messages.
+  "an object store with no conditional write"
+
 method putIfAbsent*(s: ObjectStore, key, data: string): bool {.base.} =
   ## Create `key` with `data` only if it does not exist. Returns true iff this
   ## caller created it. MUST be atomic — the single-writer lease relies on it.
@@ -178,12 +204,25 @@ method listMeta*(s: ObjectStore, prefix: string): Table[string, StoredMeta] {.ba
   for k in s.list(prefix):
     result[k] = StoredMeta(etag: "", size: -1, md5Known: false)
 
+proc raiseAppeared*(keys: seq[string]) =
+  ## Raise `ObjectAppearedError` for `keys` (none of them was written).
+  var e = newException(ObjectAppearedError, $keys.len & " object(s) written create-only " &
+    "already exist and were not overwritten: " & keys.join(", "))
+  e.keys = keys
+  raise e
+
 method putMany*(s: ObjectStore, items: seq[BulkItem]) {.base.} =
   ## Write every item. MUST be all-or-raise: a caller that gets a return has the
   ## right to treat every key as present, because the next thing it does is flip
-  ## a pointer that references them.
+  ## a pointer that references them. A `createOnly` item whose key exists is not
+  ## written, and the call raises `ObjectAppearedError` once the others are.
+  var appeared: seq[string]
   for it in items:
-    s.put(it.key, readFile(it.srcPath))
+    if it.createOnly:
+      if not s.putIfAbsent(it.key, readFile(it.srcPath)): appeared.add it.key
+    else:
+      s.put(it.key, readFile(it.srcPath))
+  if appeared.len > 0: raiseAppeared(appeared)
 
 method listMetaMany*(s: ObjectStore, prefixes: seq[string]): Table[string, StoredMeta] {.base.} =
   ## `listMeta` over several prefixes, merged. A backend whose calls are expensive
@@ -206,6 +245,8 @@ method getMany*(s: ObjectStore, keys: seq[string]):
 type
   LocalObjectStore* = ref object of ObjectStore
     root*: string   ## directory the keys are stored under
+    headersRead: bool
+    headersNoted: HashSet[string]   ## the paths `_headers` has a rule for
 
 proc newLocalObjectStore*(root: string): LocalObjectStore =
   createDir root
@@ -213,6 +254,14 @@ proc newLocalObjectStore*(root: string): LocalObjectStore =
 
 proc pathOf(s: LocalObjectStore, key: string): string = s.root / key
 proc localPath*(s: LocalObjectStore, key: string): string = s.root / key
+
+method supportsConditionalSwitch*(s: LocalObjectStore): bool =
+  ## A directory: `putIfMatch` compares the MD5 of the stored bytes under an
+  ## `O_EXCL` side file and `putIfAbsent` is an `O_CREAT | O_EXCL` create, so
+  ## two processes on this host cannot both pass the compare.
+  true
+
+method originKind*(s: LocalObjectStore): string = "a local directory"
   ## The file a key lives in, for a signal handler that may only `unlink`.
 
 method exists*(s: LocalObjectStore, key: string): bool =
@@ -235,6 +284,27 @@ method fetch*(s: LocalObjectStore, key: string): tuple[data: string, outcome: Fe
   except CatchableError:
     ("", foUnreadable)
 
+proc noteHeaders(s: LocalObjectStore, key: string, contentEncoding = "") =
+  ## Record what the object is served with in `_headers`, once it is written: its
+  ## `cacheControlFor`, once for each key, and its encoding. Appended, never rewritten, so
+  ## no earlier rule is lost. `putMany` below says why the file exists.
+  let hp = s.root / "_headers"
+  if not s.headersRead:
+    s.headersRead = true
+    if fileExists(hp):
+      for line in lines(hp):
+        if line.startsWith("/"): s.headersNoted.incl line
+  let cc = cacheControlFor(key)
+  let path = "/" & key.strip(chars = {'/'})
+  if cc.len == 0 and contentEncoding.len == 0: return
+  if s.headersNoted.containsOrIncl(path) and contentEncoding.len == 0: return
+  var rule = path & "\n"
+  if contentEncoding.len > 0: rule.add "  Content-Encoding: " & contentEncoding & "\n"
+  if cc.len > 0: rule.add "  Cache-Control: " & cc & "\n"
+  let f = open(hp, fmAppend)
+  defer: f.close()
+  f.write rule
+
 method put*(s: LocalObjectStore, key, data: string) =
   ## Atomic replace: write a sibling temp then rename over the target, so a reader
   ## never sees a half-written object (matters most for the `current.json` flip).
@@ -243,6 +313,7 @@ method put*(s: LocalObjectStore, key, data: string) =
   let tmp = p & ".tmp." & $getpid() & "." & $epochTime().int64
   writeFile(tmp, data)
   moveFile(tmp, p)
+  s.noteHeaders(key)
 
 method fetchTagged*(s: LocalObjectStore, key: string):
     tuple[data: string, outcome: FetchOutcome, etag: string] =
@@ -280,6 +351,7 @@ method putIfAbsent*(s: LocalObjectStore, key, data: string): bool =
   if data.len > 0:
     discard posix.write(fd, data.cstring, data.len)
   discard posix.close(fd)
+  s.noteHeaders(key)
   true
 
 method putMany*(s: LocalObjectStore, items: seq[BulkItem]) =
@@ -316,19 +388,18 @@ method putMany*(s: LocalObjectStore, items: seq[BulkItem]) =
   ## column zero followed by indented `Header: value` lines. Netlify reads the
   ## same shape. Writing our own would make the file useless to the one consumer
   ## that would read it.
-  var headers: seq[string]
+  var appeared: seq[string]
   for it in items:
-    if it.contentEncoding.len > 0:
-      headers.add "/" & it.key.strip(chars = {'/'})
-      headers.add "  Content-Encoding: " & it.contentEncoding
-    s.put(it.key, readFile(it.srcPath))
-  if headers.len > 0:
-    # APPENDED, never rewritten. `putMany` is called once per Content-Encoding
-    # group and once per chain, so a rewrite would leave only the last group's
-    # rules — which is the silent half of the very defect this guards.
-    let hp = s.root / "_headers"
-    let prior = if fileExists(hp): readFile(hp) else: ""
-    writeFile(hp, prior & headers.join("\n") & "\n")
+    if it.createOnly:
+      # An exclusive create (`putIfAbsent`, O_EXCL): a key that exists now is not
+      # replaced, and is reported once the rest are written.
+      if not s.putIfAbsent(it.key, readFile(it.srcPath)):
+        appeared.add it.key
+        continue
+    else:
+      s.put(it.key, readFile(it.srcPath))
+    if it.contentEncoding.len > 0: s.noteHeaders(it.key, it.contentEncoding)
+  if appeared.len > 0: raiseAppeared(appeared)
 
 method del*(s: LocalObjectStore, key: string) =
   let p = s.pathOf(key)
@@ -381,6 +452,19 @@ proc newS3ObjectStore*(bucket: string, prefix = "", endpoint = "",
   S3ObjectStore(bucket: bucket, prefix: prefix, endpoint: endpoint, awsBin: awsBin,
                 parallelism: max(1, parallelism),
                 transferConcurrency: max(1, transferConcurrency))
+
+method supportsConditionalSwitch*(s: S3ObjectStore): bool =
+  ## S3 and R2 both evaluate `If-Match` / `If-None-Match` on PutObject atomically:
+  ## a stale ETag or an existing key answers 412 PreconditionFailed, and S3 answers
+  ## a concurrent conditional write with 409 (`putIfMatch` takes both as a lost
+  ## race). Amazon S3: https://docs.aws.amazon.com/AmazonS3/latest/userguide/conditional-writes.html
+  ## ("If the ETag doesn't match, the write operation fails with a 412 Precondition
+  ## Failed response"). Cloudflare R2: https://developers.cloudflare.com/r2/api/s3/api/
+  ## (PutObject supports If-Match and If-None-Match; "The conditional headers on
+  ## PutObject ... are evaluated atomically").
+  true
+
+method originKind*(s: S3ObjectStore): string = "an S3-compatible object store"
 
 proc fullKey(s: S3ObjectStore, key: string): string =
   if s.prefix.len > 0: s.prefix.strip(chars = {'/'}) & "/" & key else: key
@@ -511,9 +595,14 @@ method fetch*(s: S3ObjectStore, key: string): tuple[data: string, outcome: Fetch
   if isNotFound(head): return ("", foAbsent)
   ("", foUnreadable)
 
+proc cacheControlArgs(key: string): seq[string] =
+  ## The `--cache-control` of every request that writes `key`, or nothing.
+  let cc = cacheControlFor(key)
+  if cc.len > 0: @["--cache-control", cc] else: @[]
+
 method put*(s: S3ObjectStore, key, data: string) =
   let (outp, code) = s.run(@["s3", "cp", "-",
-    "s3://" & s.bucket & "/" & s.fullKey(key)] & s.endpointArgs(), input = data)
+    "s3://" & s.bucket & "/" & s.fullKey(key)] & cacheControlArgs(key) & s.endpointArgs(), input = data)
   if code != 0:
     raise newException(CatchableError, "aws s3 cp failed for " & key & ": " & outp)
 
@@ -557,7 +646,7 @@ method putIfAbsent*(s: S3ObjectStore, key, data: string): bool =
   defer: removeFile(tmp)
   let (outp, code) = s.run(@["s3api", "put-object", "--bucket", s.bucket,
     "--key", s.fullKey(key), "--if-none-match", "*",
-    "--body", tmp] & s.endpointArgs())
+    "--body", tmp] & cacheControlArgs(key) & s.endpointArgs())
   if code == 0: return true
   # ── AND THE DISCRIMINATOR MUST NOT BE A BARE SUBSTRING ─────────────────────
   #
@@ -626,7 +715,7 @@ method putIfMatch*(s: S3ObjectStore, key, data, etag: string): bool =
   defer: removeFile(tmp)
   let (outp, code) = s.run(@["s3api", "put-object", "--bucket", s.bucket,
     "--key", s.fullKey(key), "--if-match", "\"" & etag & "\"",
-    "--body", tmp] & s.endpointArgs())
+    "--body", tmp] & cacheControlArgs(key) & s.endpointArgs())
   if code == 0: return true
   if isPreconditionFailure(outp) or "(ConditionalRequestConflict)" in outp:
     return false
@@ -860,14 +949,42 @@ method putMany*(s: S3ObjectStore, items: seq[BulkItem]) =
   ## every tree this repository publishes today that is exactly one group with no
   ## flag, i.e. byte-for-byte the call this method always made.
   if items.len == 0: return
+  # ── CREATE-ONLY ITEMS GO UP ONE CONDITIONAL PUT EACH (SEC-962) ──────────────
+  #
+  # A recursive `cp` overwrites whatever is at the key, so an item that must not
+  # replace an object that appeared after the publisher read the store back is sent
+  # as `put-object --if-none-match '*'` from its own (seekable) file, with its own
+  # headers. A 412 is that object having appeared; it is collected and raised once
+  # the rest are written, and any other failure raises at once.
+  var appeared: seq[string]
+  for it in items:
+    if not it.createOnly: continue
+    var args = @["s3api", "put-object", "--bucket", s.bucket, "--key", s.fullKey(it.key),
+                 "--if-none-match", "*", "--body", it.srcPath]
+    if it.contentEncoding.len > 0: args.add ["--content-encoding", it.contentEncoding]
+    args.add cacheControlArgs(it.key)
+    let (outp, code) = s.run(args & s.endpointArgs())
+    if code == 0: continue
+    if isPreconditionFailure(outp):
+      appeared.add it.key
+      continue
+    raise newException(CatchableError, "aws s3api put-object --if-none-match failed for " &
+      it.key & " (exit " & $code & "): " & outp.strip())
+  defer:
+    if appeared.len > 0: raiseAppeared(appeared)
+  # Grouped by BOTH headers, because each is a property of the whole `cp` command.
   var byEncoding = initOrderedTable[string, seq[BulkItem]]()
   for it in items:
-    if not byEncoding.hasKey(it.contentEncoding):
-      byEncoding[it.contentEncoding] = @[]
-    byEncoding[it.contentEncoding].add it
+    if it.createOnly: continue
+    let g = it.contentEncoding & "\t" & cacheControlFor(it.key)
+    if not byEncoding.hasKey(g):
+      byEncoding[g] = @[]
+    byEncoding[g].add it
   let dest = "s3://" & s.bucket & "/" &
     (if s.prefix.len > 0: s.prefix.strip(chars = {'/'}) & "/" else: "")
-  for enc, group in byEncoding:
+  for groupKey, group in byEncoding:
+    let enc = group[0].contentEncoding
+    let cc = cacheControlFor(group[0].key)
     let stage = getTempDir() / "bt-bulk-" & $getpid() & "-" & $epochTime().int64 & "-" &
                 $(cast[uint](group[0].key.hash) mod 1_000_000'u)
     createDir stage
@@ -881,6 +998,7 @@ method putMany*(s: S3ObjectStore, items: seq[BulkItem]) =
         copyFile(it.srcPath, dst)
     var args = @["s3", "cp", stage, dest, "--recursive", "--only-show-errors"]
     if enc.len > 0: args.add ["--content-encoding", enc]
+    if cc.len > 0: args.add ["--cache-control", cc]
     let (outp, code) = s.run(args & s.endpointArgs(), env = s.transferEnv())
     if code != 0:
       raise newException(CatchableError,

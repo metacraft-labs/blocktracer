@@ -25,11 +25,11 @@ export const RECORDER = Object.freeze({ id: 'sui-move', traceSchema: 'ctfs/v5' }
 export const PRESTATE_STRATEGY = 'version-addressed';
 
 /**
- * `provenance.identifierEncoding` — per KIND, as Search-And-Routing.md §2 classifies them.
+ * `provenance.identifierEncoding` — per KIND of identifier.
  * A Sui digest (transaction and checkpoint alike) is the base58 spelling of 32 bytes; an
  * address is `0x` + 64 hex. Base58 is case-significant, so its shard key is folded and
- * its leaf preserved (`identifier-encodings.json`); see codetracer-pm
- * issues/2026-10-20-sui-digests-are-base58-not-base64.md for why this is not base64.
+ * its leaf preserved (`identifier-encodings.json`). It is not base64: Sui's RPC returns
+ * digests in base58, and decoding one as base64 does not give 32 bytes.
  */
 export const IDENTIFIER_ENCODING = Object.freeze({
   transaction: 'base58',

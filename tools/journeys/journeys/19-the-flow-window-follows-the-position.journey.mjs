@@ -191,8 +191,8 @@ const wire = (page) => page.evaluate(() => window.__flowWire);
 //
 // The readings below used to follow a fixed 2500 ms at landing and 900 ms per
 // step, a guess at how long the flow answer takes; on a loaded runner the
-// overlay read then was the previous window's (codetracer-pm
-// issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+// overlay read then was the previous window's (see
+// `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
 // The answer is on this journey's own instrument: count the answered flow
 // messages before the gesture, wait for the count to move, and then for the
 // overlay lines to hold still. The budget is a tolerance — a gesture the

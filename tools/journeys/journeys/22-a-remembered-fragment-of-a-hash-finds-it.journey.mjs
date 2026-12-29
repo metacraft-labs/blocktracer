@@ -80,8 +80,8 @@ export const assertions = 11;
  * This waited for the URL to leave `/search` and swallowed the timeout. A miss
  * never navigates, so every miss spent the whole 15 s and then read the slot
  * at whatever instant the budget ran out — on a slow index read, before the
- * slot was written (codetracer-pm
- * issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+ * slot was written (see
+ * `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
  * `waitForSearchOutcome` ends on either answer: the page left `/search`, or
  * the slot carries a terminal state. A hit that navigated is then waited to
  * `load`, so the page read below is the one it arrived at.

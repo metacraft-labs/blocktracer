@@ -9,7 +9,7 @@
     "--rpc",
     "{{RPC}}",
     "--recorder",
-    "/home/zahary/m/blocktracer-all-blockchains/codetracer-evm-recorder-del5/target/debug/codetracer-evm-recorder",
+    "<local>/codetracer-evm-recorder",
     "--recorder-commit",
     "94eb5eefb6ec88bc48a5bc02f274a4a642743fb9",
     "--tx",

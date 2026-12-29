@@ -147,6 +147,20 @@
    "forbid": ["immutable"]
   },
   {
+   "id": "sitemap-index",
+   "match": "sitemap.xml",
+   "why": "The merged index over every chain's parts, rewritten when a part appears (§2.9: Mutable=yes, 300 s + SWR; Publishing-And-Caching §2.5 S9).",
+   "expect": { "max-age": 300, "stale-while-revalidate": 86400 },
+   "forbid": ["immutable"]
+  },
+  {
+   "id": "sitemap-parts",
+   "match": "sitemap/**",
+   "why": "Per-chain parts: lists.xml and the open epoch's part grow (§2.9: Mutable=yes, 300 s + SWR; Publishing-And-Caching §2.5 S9).",
+   "expect": { "max-age": 300, "stale-while-revalidate": 86400 },
+   "forbid": ["immutable"]
+  },
+  {
    "id": "sitemaps",
    "match": "sitemaps/**",
    "why": "Generation member, crawler-facing (§2.9: 1y immutable, while referenced).",
@@ -178,6 +192,9 @@
   }
  ],
  "orderSanity": [
+  ["sitemap.xml", "sitemap-index"],
+  ["sitemap/aztec/e0.xml", "sitemap-parts"],
+  ["sitemap/site.xml", "sitemap-parts"],
   ["d/some-chain/current.json", "chain-current"],
   ["d/some-chain/g/7/root.json", "generation"],
   ["d/some-chain/g/7/height/0.json", "generation"],

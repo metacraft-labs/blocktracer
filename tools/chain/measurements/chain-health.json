@@ -1,13 +1,14 @@
 {
  "format": "blocktracer/chain-health@1",
  "tool": "tools/chain/chain-health.mjs",
- "generatedAt": "2026-09-27T22:59:35.187Z",
+ "generatedAt": "2026-12-20T18:59:10.408Z",
  "checksRequested": [
   "H-READ-NONE",
   "H-SOURCE-ABSENT",
   "H-SOURCE-RATCHET",
   "H-OUTCOME-REASON-JOINT",
   "H-RECORDER-UNATTRIBUTED",
+  "H-EXECUTED-CLASS-UNPINNED",
   "H-CONTAINER-UNREADABLE",
   "H-CONTAINER-SCHEMA-SKEW",
   "H-STEPS-DISAGREE",
@@ -44,17 +45,86 @@
    "what": "the replay engine this repository ships to a visitor - `pkg/db_backend_bg.wasm`, fetched and asserted by sha256",
    "audience": "a visitor's browser: this is the program that actually steps a published recording on the site",
    "accepts": [
-    3
+    7
    ],
    "refusesByName": [],
-   "statedBy": "codetracer src/db-backend/src/ctfs_trace_reader/meta_dat.rs - `SUPPORTED_VERSIONS: &[u16] = &[3]`; its sibling src/backend-manager/src/meta_dat.rs states `SUPPORTED_META_DAT_VERSIONS: &[u16] = &[3]`",
+   "acceptsContainerVersions": [
+    5,
+    6
+   ],
+   "statedBy": "codetracer `cloud` at d5f5a277e - IDENTIFIED BY THE ASSET NAMES ITS OWN DEPLOY PRINTED, not by taking the newest green run: `deploy-web-codetracer.yml` run 42678301097 (2026-11-09T18:54Z, branch `cloud`) logs `db_backend_bg.d696b18d6a833e78.wasm` AND `db_backend.c461d0bd5e11ddda.js`, which are exactly the two content-addressed names this repository now pins. The run before it (42581367228, 2026-11-09T07:45Z, f90e46782) published `db_backend_bg.90cef1e00df2a214.wasm`, a DIFFERENT wasm under the same js name - that is the discrimination, and it is why the revision is not merely 'the latest deploy'. At d5f5a277e (2026-11-09 20:53:49 +0200, merge of #916): `src/db-backend/src/ctfs_trace_reader/meta_dat.rs` states `META_DAT_VERSION: u16 = 7` with `SUPPORTED_VERSIONS: &[u16] = &[META_DAT_VERSION]`, so ONE version and no range; and `src/db-backend/src/ctfs_trace_reader/ctfs_container.rs` states `CTFS_VERSION: u8 = 5`, `CTFS_VERSION_V6: u8 = 6` with `check_container_version` accepting exactly those two. Both sets are therefore UNCHANGED from the superseded `be148ba3…` reading: this is a re-pin within one reader generation, not a format move, and the entry's verdict fields are restated rather than revised.",
+   "confirmedOnTheArtifact": "MEASURED ON THE ARTEFACT'S OWN BYTES, 2026-11-15, by the method this file prescribes: `grep -a`, NEVER `-I`. The asset was fetched by its content-addressed name `assets/db_backend_bg.d696b18d6a833e78.wasm` from https://web-codetracer.pages.dev by `update-engine-pin.sh`, which reads the hashed names out of the deployment's own entry document and checks each name's hex against the bytes; sha256 and byte count both match `readFrom`: d696b18d6a833e786eb70692f71769b7598d419037173b2da0457d0567c6ddd0, 18,445,028 bytes. NEEDLES, with controls, and the table is IDENTICAL to the superseded reading's, which is the evidence that this is the same reader generation. Positive controls: `InMemoryBlockSource` (2), `bad magic bytes` (2). The `meta.dat` gate's own wording, which tells the two generations apart: the v7 refusal `version 6 predates the event kinds 14-23` (1) is PRESENT and the v6 refusal `so the two cannot be read as each other` (0) is ABSENT; ` is not readable: this reader reads version ` (2) is present in both. The compact loader and the global-line-index correction are all still present: `a compact container must be loaded whole` (1), `known profiles: 0 = full, 1 = compact` (1), `known schemes: 0 = none, 1 = zstd` (1), `unsupported CTFS container` (1), `predates the global line index correction` (2), `Global Line Index` (2), `flags_ext` (2). Negative controls absent: `zzz-no-such-needle-zzz` (0), `definitely-not-a-reader-string-7f3a` (0). ASKED OF THE ENGINE, which is the evidence; the needles corroborate it. `tools/deploy/engine-opens.mjs` (`vfs_write_file` + `load_trace_from_vfs`, the pair `client/hydrate/worker.js` uses) over the prepared containers present on disk, 2026-11-15: **14 OPENED, 0 REFUSED, every one of them container 6 / `meta.dat` 7** - eight under `client/fixtures/chain/aztec-testnet/ct/` and six under `client/fixtures/chain/aztec-testnet-frames/ct/`, sizes 26,846 to 174,196 bytes, each reported with its own profile (1, the compact profile). WHAT THIS READING DOES NOT COVER, SAID PLAINLY RATHER THAN IMPLIED BY A ROUND NUMBER: it is 14 of the 52 containers the full corpus holds, because `--corpus` regenerates the inventory and the aztec-testnet recordings replay against a chain that no longer answers as the fixtures expect - the run blocked on a replay child with 0.81 s of CPU over 26 minutes and was stopped rather than left to look like a slow pass. No container-5 subject exists on disk, so `acceptsContainerVersions: [5, 6]` is carried from the source reading above and from the unchanged needle table, NOT measured here; and the `meta.dat` 6 refusal is likewise carried, not re-measured, because every prepared container is at 7. CI asserts the whole-corpus figures (`--expect-opened 52 --expect-refused 3`), which are left untouched deliberately: the engine's acceptance is unchanged on both axes, so changing those numbers without measuring them would be the transcription this entry exists to refuse.",
    "readFrom": {
     "repo": "codetracer",
-    "revision": "afe86214b",
-    "on": "2026-09-28",
-    "pin": "842c7164dd667085719705b15488f7d5ced1302afde7a5146bc52d08c7634120"
+    "revision": "d5f5a277e",
+    "on": "2026-11-15",
+    "pin": "d696b18d6a833e786eb70692f71769b7598d419037173b2da0457d0567c6ddd0",
+    "bytes": 18445028,
+    "supersedes": {
+     "repo": "codetracer",
+     "revision": "bc96593dd",
+     "on": "2026-11-07",
+     "pin": "d0f745178f9658ec98a78d6faf863e5dd9609cc5bc4504d69a157a27f37bbdd9",
+     "bytes": 18446061,
+     "supersedes": {
+      "repo": "codetracer",
+      "revision": "c0408ecad",
+      "on": "2026-10-28",
+      "accepts": [
+       7
+      ],
+      "acceptsContainerVersions": [
+       5,
+       6
+      ],
+      "pin": "be148ba358bcddcbaff939aa2dd6304c03f8671103b754d887c6c2ed7980ea4d",
+      "bytes": 18049772,
+      "statedBy": "codetracer `cloud` at c0408ecad - the revision whose deploy (\"Deploy ide.codetracer.com\" run 40739946948, 2026-10-28) published the pinned asset - states `src/db-backend/src/ctfs_trace_reader/meta_dat.rs`: `META_DAT_VERSION: u16 = 7` with `SUPPORTED_VERSIONS: &[u16] = &[META_DAT_VERSION]`, so ONE version and no range; and `src/db-backend/src/ctfs_trace_reader/ctfs_container.rs`: `CTFS_VERSION = 5`, `CTFS_VERSION_V6 = 6`, `check_container_version` accepting exactly those two. `cloud` = `dev` at that revision (the agents-to-dev-2026-10-27 promotion), so the writer/reader skew the previous reading warned about - `agents` reading 7 while `cloud` read 6 - is closed: this repository's fixture preparation regenerates its containers at `meta.dat` 7 and the shared chain writer (`codetracer-trace-format-nim` e15374866) writes 7. The previous reading, its warning and its own predecessor are kept under `readFrom.supersedes`.",
+      "confirmedOnTheArtifact": "MEASURED ON THE ARTEFACT'S OWN BYTES, 2026-10-28, by the method this file prescribes: `grep -a`, NEVER `-I`. The asset was fetched by its content-addressed name `assets/db_backend_bg.be148ba358bcddcb.wasm` from https://web-codetracer.pages.dev (by `just engine-pin-update`, which checks the name's hex against the bytes) and its sha256 and byte count both match `readFrom`: be148ba358bcddcbaff939aa2dd6304c03f8671103b754d887c6c2ed7980ea4d, 18,049,772 bytes. NEEDLES, with controls. Positive controls, present in this engine and its predecessor alike: `InMemoryBlockSource` (2), `bad magic bytes` (2). The `meta.dat` gate's own wording, which tells the two generations apart: the v7 refusal `version 6 predates the event kinds 14-23` (1) is PRESENT, and the v6 refusal `so the two cannot be read as each other` (0) is ABSENT; ` is not readable: this reader reads version ` (2) is present in both. Still present, so the compact loader and the global-line-index correction did not regress: `a compact container must be loaded whole` (1), `known profiles: 0 = full, 1 = compact` (1), `known schemes: 0 = none, 1 = zstd` (1), `unsupported CTFS container` (1), `predates the global line index correction` (2), `Global Line Index` (2), `flags_ext` (2). Negative controls absent: `zzz-no-such-needle-zzz` (0), `definitely-not-a-reader-string-7f3a` (0). ASKED OF THE ENGINE, which is the evidence; the needles corroborate it. `tools/deploy/engine-opens.mjs` (`vfs_write_file` + `load_trace_from_vfs`, the pair `client/hydrate/worker.js` uses) over the generated fixture corpus, 2026-10-28: at blocktracer 98fa6fd, before preparation regenerated `meta.dat`, this engine OPENED 0 and REFUSED 55 - all 52 containers at container 6 / `meta.dat` 6 with \"meta.dat: version 6 is not readable: this reader reads version 7 only\", plus the three ASCII placeholders - while the predecessor (9f332ae0, still fetchable that day) opened 52 and refused 3 over the same bytes. After the regeneration this engine opens all 52 (container 6 / `meta.dat` 7) and refuses the 3 placeholders, which CI asserts (`--expect-opened 52 --expect-refused 3`).",
+      "whyItIsHereRatherThanDeleted": "the pin moved on 2026-11-07 to the engine codetracer dev bc96593dd publishes, with the same gates; this is the engine it moved from, kept so the move reads as a change rather than as a fresh assertion",
+      "supersedes": {
+       "repo": "codetracer",
+       "revision": "571c64cca",
+       "on": "2026-10-12",
+       "accepts": [
+        6
+       ],
+       "acceptsContainerVersions": [
+        5,
+        6
+       ],
+       "pin": "9f332ae0ddfabe6b1b9224a3ce1fca3401cda2163cad291b553d3382d724921f",
+       "bytes": 17821148,
+       "statedBy": "THE SOURCE READING AND THE ARTEFACT NOW AGREE, and that is new as of 2026-10-12 - the entry below records why the old warning on this field was needed and why it no longer is. codetracer `cloud` at 571c64cca - the revision whose deploy published the pinned asset - states `src/db-backend/src/ctfs_trace_reader/meta_dat.rs`: `META_DAT_VERSION: u16 = 6` with `SUPPORTED_VERSIONS: &[u16] = &[META_DAT_VERSION]`, so ONE version and no range; and `src/db-backend/src/ctfs_trace_reader/ctfs_container.rs`: `CTFS_VERSION = 5`, `CTFS_VERSION_V6 = 6`, `check_container_version` accepting exactly those two. THE AXIS THAT IS NOW AHEAD OF THE ENGINE IS THE WRITER'S, NOT THE READER'S: codetracer `agents` reads `META_DAT_VERSION = 7` and codetracer-trace-format-nim `agents` WRITES 7 (landed 2026-10-12). `cloud` and `dev` read 6. So quoting 'the latest' of each repository produces a writer and a reader that cannot talk to each other, and a corpus written today with the newest Nim writer would be refused at open by the engine deployed today. The old warning on this field, kept because it is the reason the field is worded this way at all: on 2026-09-28 the quoted checkout stood 350 commits BEHIND `origin/dev` and read `&[3]`, so the source said the engine was older than it was. The failure mode has inverted - the risk is no longer a stale checkout understating the engine, it is a moving writer overtaking it.",
+       "confirmedOnTheArtifact": "MEASURED ON THE ARTEFACT'S OWN BYTES, 2026-10-12, and the method is the one this file already prescribes: match with `grep -a` and NEVER add `-I` - it overrides `-a` whatever the order and reports every needle absent with rc 1, which reads exactly like a clean measurement. The asset was fetched by its content-addressed name `assets/db_backend_bg.9f332ae0ddfabe6b.wasm` from https://web-codetracer.pages.dev and its sha256 and byte count both matched `readFrom` exactly: 9f332ae0ddfabe6b1b9224a3ce1fca3401cda2163cad291b553d3382d724921f, 17,821,148 bytes. NEEDLES, with controls. Present in both this reader and its predecessor, so the probe can find reader strings at all: `InMemoryBlockSource` (2), `bad magic bytes` (2). New-reader-only, all four of CCP-5's compact loader, all PRESENT where the predecessor had zero: `a compact container must be loaded whole` (1), `known profiles: 0 = full, 1 = compact` (1), `known schemes: 0 = none, 1 = zstd` (1), `unsupported CTFS container` (1). Also present, pinning the global-line-index correction this engine carries and the predecessor did not: `predates the global line index correction` (2), `Global Line Index` (2), `flags_ext` (2). Negative controls absent: `zzz-no-such-needle-zzz` (0), `definitely-not-a-reader-string-7f3a` (0). ONE NEEDLE WENT THE OTHER WAY AND IT IS NOT A PROBE FAILURE: `unsupported CTFS version`, a positive control in the predecessor's table, is 0 here - the v6 rewrite reworded it, and ` is not readable: this reader reads version ` is present (2) in its place. That is why a probe needs more than one positive control. VERDICT: the engine a visitor runs now carries the compact-profile loader, accepts container {5,6} and `meta.dat` 6 only. The predecessor's verdict - `accepts: [3]`, no compact loader - is kept under `readFrom.supersedes` and cannot be re-measured, because those bytes are no longer served under any name. NOW ASKED OF THE ENGINE RATHER THAN INFERRED FROM IT, and the needle table above is kept as the corroborating reading rather than the evidence. `tools/deploy/engine-opens.mjs` pushes a container into the engine's own in-memory VFS with `vfs_write_file` and calls `load_trace_from_vfs` - the same pair `client/hydrate/worker.js` uses - in node, with no browser and no DAP round trip, so the answer is a boolean this engine returned about these bytes. Over all 55 committed `.ct` files on 2026-10-12: 10 OPENED, every one of them container 5 / `meta.dat` 6; 45 REFUSED, of which 42 are container 3 / `meta.dat` 3 and three are the ASCII placeholders with no CTFS magic. A real published container fetched from blocktracer-dev.pages.dev (`/t/vl/3h/vl3h7u4w62wz3p4c44gpikxtbt/trace.ct`, container 3 / `meta.dat` 3) was refused too, so the verdict is about what is SERVED and not only about what is committed. The figures are asserted in CI (`--expect-opened 10 --expect-refused 45`) and the tool has its own selftest, whose arms include the discrimination one: both populations in a single run, which is the only arm that would notice the tool answering from the first subject or sharing one VFS directory between subjects.",
+       "note": "THE SKEW DID NOT GO AWAY, IT CHANGED SIGN, and that is what this consumer is here to make visible. Before 2026-10-12 the shipped engine was OLD ENOUGH to decode the published container-3 / `meta.dat`-3 corpus, and the recorded worry was that it decoded those containers while placing every source position one line high - accepting is not the same as reading correctly. It now REFUSES them outright, on both axes: container 3 is not in {5,6} and `meta.dat` 3 is not in [6]. Read byte by byte over this repository's committed corpus on 2026-10-12 - 52 containers plus three ASCII placeholders with no CTFS magic: 42 at container 3 / `meta.dat` 3, REFUSED; 10 at container 5 / `meta.dat` 6, ACCEPTED. The ten are `fixtures/trace/tour/*` and `fixtures/trace/noir_space_ship`, which is the demo chain's corpus, and they are the only recordings this engine can open. A refusal is a better failure than a one-line-high decode, and it is still a failure: the forty-two are the chain recordings, and replacing them is the publish CCP-6 is waiting on. The sweep reports the skew and does not adjudicate it; what changed is that the skew is now visible to a visitor as a recording that will not open, rather than invisible as a position that is quietly wrong.",
+       "whyItIsHereRatherThanDeleted": "the pin moved on 2026-10-28 together with the generated corpus; this is the engine the corpus was regenerated away from, kept so the move reads as a change rather than as a fresh assertion",
+       "supersedes": {
+        "revision": "afe86214b",
+        "on": "2026-09-28",
+        "accepts": [
+         3
+        ],
+        "pin": "842c7164dd667085719705b15488f7d5ced1302afde7a5146bc52d08c7634120",
+        "bytes": 18096653,
+        "whyItIsHereRatherThanDeleted": "its bytes are no longer served under any name, so its reading cannot be reproduced; the previous verdict is kept as a citation so the 2026-10-12 move can be read as a change rather than as a fresh assertion"
+       }
+      }
+     },
+     "accepts": [
+      7
+     ],
+     "acceptsContainerVersions": [
+      5,
+      6
+     ],
+     "statedBy": "codetracer `cloud` at bc96593dd - the revision whose deploy (\"Deploy ide.codetracer.com\" run 42349214620, 2026-11-07) published the pinned asset - states the same two gates as its predecessor: `src/db-backend/src/ctfs_trace_reader/meta_dat.rs` `META_DAT_VERSION: u16 = 7` with `SUPPORTED_VERSIONS: &[u16] = &[META_DAT_VERSION]`, and `src/db-backend/src/ctfs_trace_reader/ctfs_container.rs` `CTFS_VERSION = 5`, `CTFS_VERSION_V6 = 6`. Between c0408ecad and bc96593dd `ctfs_container.rs` is unchanged and `meta_dat.rs` gains only bounds on declared record counts (`CountExceedsInput`), refusing a count the remaining bytes cannot hold instead of reading past it; the accepted versions do not move. `cloud` = `dev` at that revision (the agents-to-dev-2026-11-01 promotion, PR #903, plus hotfixes #912 and #913). The previous reading is kept under `readFrom.supersedes`.",
+     "confirmedOnTheArtifact": "MEASURED ON THE ARTEFACT'S OWN BYTES, 2026-11-07, by the method this file prescribes: `grep -a`, NEVER `-I`. The asset was fetched by its content-addressed name `assets/db_backend_bg.d0f745178f9658ec.wasm` from https://web-codetracer.pages.dev (by `just engine-pin-update`, which checks the name's hex against the bytes) and its sha256 and byte count both match `readFrom`: d0f745178f9658ec98a78d6faf863e5dd9609cc5bc4504d69a157a27f37bbdd9, 18,446,061 bytes. NEEDLES, with controls, every count equal to the predecessor's: positive controls `InMemoryBlockSource` (2), `bad magic bytes` (2); the v7 refusal `version 6 predates the event kinds 14-23` (1) PRESENT and the v6 refusal `so the two cannot be read as each other` (0) ABSENT; ` is not readable: this reader reads version ` (2); `a compact container must be loaded whole` (1), `known profiles: 0 = full, 1 = compact` (1), `known schemes: 0 = none, 1 = zstd` (1), `unsupported CTFS container` (1), `predates the global line index correction` (2), `Global Line Index` (2), `flags_ext` (2). New in this engine: `record(s) of at least` (1), the count-bounds refusal. Negative controls absent: `zzz-no-such-needle-zzz` (0), `definitely-not-a-reader-string-7f3a` (0). ASKED OF THE ENGINE, which is the evidence: `tools/deploy/engine-opens.mjs` over the prepared corpus at blocktracer 50efc45 OPENED 52 (container 6 / `meta.dat` 7) and REFUSED 3 (the three ASCII placeholders), the figures CI asserts, and `tools/deploy/engine-opens-selftest.mjs` passed all 10 arms against it.",
+     "note": "THE SKEW IS CLOSED FOR THE GENERATED CORPUS, AND THIS CONSUMER STAYS TO SHOW WHEN IT REOPENS. The engine a visitor runs reads container {5,6} and `meta.dat` 7 only. Every container this repository prepares is checked against exactly these two sets by `tools/fixtures/prepare-recordings.mjs`, which refuses a skewed one by file name, so the next format move fails preparation instead of shipping recordings that will not open. The previous reading (the `9f332ae0` engine, `meta.dat` 6) recorded the skew changing sign once already; its note is kept in the `readFrom.supersedes` chain.",
+     "whyItIsHereRatherThanDeleted": "the CodeTracer Pages project rotated past these bytes between 2026-11-07 and 2026-11-15 and they are no longer served under any name, so this reading cannot be reproduced; it is kept as a citation so the 2026-11-15 move reads as a change rather than as a fresh assertion. THE PIN IT REPLACED IS GONE TOO: assets/db_backend.d7e166166c4d32d9.js and assets/db_backend.fb379c28fa65ca04.js both answer 200 with the same 10,514-byte SPA entry document (sha256 127477e685a0c3ea…), so no revert reaches a fetchable engine."
+    }
    },
-   "note": "ACCEPTING IS NOT THE SAME AS READING CORRECTLY, and this consumer is the reason the finding cannot be folded into one verdict. The pinned reader's analysis of version 3 is that its line-only step positions are packed one line high relative to the current rule. If that analysis is right, this consumer does not refuse those containers - it decodes them, and every source position it produces is one line off. The sweep reports the skew and does not adjudicate the analysis: settling which consumer is right is not this repository's call to make alone, and it is recorded under `carried` as such."
+   "note": "THE SKEW REMAINS CLOSED ACROSS A RE-PIN, AND THAT IS THE FIRST TIME THIS ENTRY HAS RECORDED ONE THAT CHANGED NOTHING. The engine a visitor runs still reads container {5,6} and `meta.dat` 7 only; the move from `be148ba3…` to `d696b18d…` is a new build of the same reader generation, confirmed on three independent readings that agree - the source constants at the publishing revision, a needle table identical to the superseded one, and 14 of 14 containers opened by the engine itself. Every container this repository prepares is checked against exactly these two sets by `tools/fixtures/prepare-recordings.mjs`, which refuses a skewed one by file name. WHY THE RE-PIN HAPPENED AT ALL: the pinned bytes stopped being served, so every `journeys` job in CI failed at `fetch-engine.sh` on a 200 that was the SPA entry document rather than the engine - and `chain-health-selftest.mjs`'s arm tying this entry's `readFrom.pin` to `engine-pin.txt` is what forced this reading to be retaken instead of the pin moving alone. The previous reading is kept under `readFrom.supersedes`."
   }
  ],
  "carried": [
@@ -78,7 +148,7 @@
   }
  ],
  "corpus": {
-  "snapshots": 9,
+  "snapshots": 10,
   "totals": {
    "rowsExamined": 999,
    "tracedRows": 46,
@@ -89,17 +159,17 @@
    "containersOpened": 0,
    "containersRefused": 0,
    "sourceLevelRows": 2,
-   "stepsPositionedRows": 5,
+   "stepsPositionedRows": 6,
    "sourceBundleRows": 5,
    "artifacts": 39,
    "artifactsResolved": 5,
-   "attributedRows": 45,
-   "unattributedRows": 1,
+   "attributedRows": 46,
+   "unattributedRows": 0,
    "jointScopeRows": 926,
    "declaredRungs": {
     "1": 1,
-    "2": 2,
-    "3": 41,
+    "2": 3,
+    "3": 40,
     "none": 2
    },
    "containerSchemaCensus": {},
@@ -119,13 +189,13 @@
   "checkCoverage": {
    "H-SOURCE-ABSENT": {
     "ranIn": 7,
-    "notRunIn": 2,
+    "notRunIn": 3,
     "reasons": [
      "the scope is empty — 0 row(s) in this tree are subject to it, so it measured nothing"
     ]
    },
    "H-OUTCOME-REASON-JOINT": {
-    "ranIn": 4,
+    "ranIn": 5,
     "notRunIn": 5,
     "reasons": [
      "the scope is empty — 0 row(s) in this tree are subject to it, so it measured nothing"
@@ -133,63 +203,70 @@
    },
    "H-RECORDER-UNATTRIBUTED": {
     "ranIn": 7,
-    "notRunIn": 2,
+    "notRunIn": 3,
+    "reasons": [
+     "the scope is empty — 0 row(s) in this tree are subject to it, so it measured nothing"
+    ]
+   },
+   "H-EXECUTED-CLASS-UNPINNED": {
+    "ranIn": 5,
+    "notRunIn": 5,
     "reasons": [
      "the scope is empty — 0 row(s) in this tree are subject to it, so it measured nothing"
     ]
    },
    "H-CONTAINER-UNREADABLE": {
     "ranIn": 0,
-    "notRunIn": 9,
+    "notRunIn": 10,
     "reasons": [
      "No container reader was named. `--container-reader <program>` names one; without it nothing was opened and nothing was refused, so the question was not asked rather than answered well."
     ]
    },
    "H-CONTAINER-SCHEMA-SKEW": {
     "ranIn": 0,
-    "notRunIn": 9,
+    "notRunIn": 10,
     "reasons": [
      "No container reader was named, so no container stated the schema version it was written at and there is nothing to compare either consumer's accepted set against."
     ]
    },
    "H-STEPS-DISAGREE": {
     "ranIn": 0,
-    "notRunIn": 9,
+    "notRunIn": 10,
     "reasons": [
      "No container was opened, so no recording stated a step count of its own for the row's claim to be compared against."
     ]
    },
    "H-CALLS-DISAGREE": {
     "ranIn": 0,
-    "notRunIn": 9,
+    "notRunIn": 10,
     "reasons": [
      "No container was opened, so no recording stated a call count of its own for the row's claim to be compared against."
     ]
    },
    "H-EVENTS-DISAGREE": {
     "ranIn": 0,
-    "notRunIn": 9,
+    "notRunIn": 10,
     "reasons": [
      "No container was opened, so no recording stated an event count of its own for the row's claim to be compared against."
     ]
    },
    "H-PATHS-NOT-IN-BUNDLE": {
     "ranIn": 0,
-    "notRunIn": 9,
+    "notRunIn": 10,
     "reasons": [
      "No container was opened, so no recording stated which paths it interned and there is nothing to look for in the bundle."
     ]
    },
    "H-BUNDLE-LANGUAGE-SKEW": {
     "ranIn": 4,
-    "notRunIn": 5,
+    "notRunIn": 6,
     "reasons": [
      "the scope is empty — 0 row(s) in this tree are subject to it, so it measured nothing"
     ]
    },
    "H-POSITIONS-VALUE-SKEW": {
     "ranIn": 0,
-    "notRunIn": 9,
+    "notRunIn": 10,
     "reasons": [
      "No container was opened, so the recording stated no positions of its own for the sidecar's columns to be compared against."
     ]
@@ -205,7 +282,7 @@
     "notRunIn": 0,
     "reasons": [],
     "scope": "the sweep as a whole",
-    "chainsCompared": 6,
+    "chainsCompared": 7,
     "chainsWithdrawn": []
    }
   },
@@ -223,7 +300,7 @@
     "snapshots": 3,
     "tracedRows": 34,
     "sourceLevelRows": 0,
-    "stepsPositionedRows": 2,
+    "stepsPositionedRows": 3,
     "sourceBundleRows": 2,
     "artifacts": 28,
     "artifactsResolved": 2
@@ -255,6 +332,15 @@
     "artifacts": 0,
     "artifactsResolved": 0
    },
+   "example-version": {
+    "snapshots": 1,
+    "tracedRows": 0,
+    "sourceLevelRows": 0,
+    "stepsPositionedRows": 0,
+    "sourceBundleRows": 0,
+    "artifacts": 0,
+    "artifactsResolved": 0
+   },
    "readable-container": {
     "snapshots": 1,
     "tracedRows": 1,
@@ -277,6 +363,20 @@
  },
  "findings": [
   {
+   "check": "H-EXECUTED-CLASS-UNPINNED",
+   "txHash": "0x00c67f6f41a5870eb280120ccc6e9288a876bc38630aa7a36346cc47753ed18d",
+   "flaggedByProducer": false,
+   "says": "this traced row does not record its executed classes pinned to its block (`contractReferenceBlock` is not its block, or an `artifacts[]` entry names no `contractClassId`), so no artifact can be bound to the code it ran; the producer did not flag it",
+   "path": "client/fixtures/chain/aztec"
+  },
+  {
+   "check": "H-EXECUTED-CLASS-UNPINNED",
+   "txHash": "0x0f191b2da9d6f4ccdb1711dd015edb8755bf551933a74b509860307ee8699dbb",
+   "flaggedByProducer": false,
+   "says": "this traced row does not record its executed classes pinned to its block (`contractReferenceBlock` is not its block, or an `artifacts[]` entry names no `contractClassId`), so no artifact can be bound to the code it ran; the producer did not flag it",
+   "path": "client/fixtures/chain/aztec"
+  },
+  {
    "check": "H-SOURCE-ABSENT",
    "chain": "aztec",
    "says": "not one of this tree's 2 traced row(s) declares recording.sourceLevel — 0 carry positioned steps, 0 name a source bundle, and 0 of 0 artifact(s) resolved",
@@ -294,17 +394,59 @@
    "path": "client/fixtures/chain/aztec"
   },
   {
+   "check": "H-EXECUTED-CLASS-UNPINNED",
+   "txHash": "0x0858d644c60851824141160a69391e304430aabc06ef9ace18d8024b22e67fb2",
+   "flaggedByProducer": false,
+   "says": "this traced row does not record its executed classes pinned to its block (`contractReferenceBlock` is not its block, or an `artifacts[]` entry names no `contractClassId`), so no artifact can be bound to the code it ran; the producer did not flag it",
+   "path": "client/fixtures/chain/aztec-testnet"
+  },
+  {
+   "check": "H-EXECUTED-CLASS-UNPINNED",
+   "txHash": "0x11274b64b0b71aebc39145f1d08ec4d63c5a94a1187f22785e08daf2f668ae05",
+   "flaggedByProducer": false,
+   "says": "this traced row does not record its executed classes pinned to its block (`contractReferenceBlock` is not its block, or an `artifacts[]` entry names no `contractClassId`), so no artifact can be bound to the code it ran; the producer did not flag it",
+   "path": "client/fixtures/chain/aztec-testnet"
+  },
+  {
+   "check": "H-EXECUTED-CLASS-UNPINNED",
+   "txHash": "0x12525d6d2a629f908a9d68aade391624eda2bfe38866d00c06233be7810e795f",
+   "flaggedByProducer": false,
+   "says": "this traced row does not record its executed classes pinned to its block (`contractReferenceBlock` is not its block, or an `artifacts[]` entry names no `contractClassId`), so no artifact can be bound to the code it ran; the producer did not flag it",
+   "path": "client/fixtures/chain/aztec-testnet"
+  },
+  {
+   "check": "H-EXECUTED-CLASS-UNPINNED",
+   "txHash": "0x0d56d91b5096219def8c9e6bf05bd5ab476901ddf322ea228973fcd141f84f35",
+   "flaggedByProducer": false,
+   "says": "this traced row does not record its executed classes pinned to its block (`contractReferenceBlock` is not its block, or an `artifacts[]` entry names no `contractClassId`), so no artifact can be bound to the code it ran; the producer did not flag it",
+   "path": "client/fixtures/chain/aztec-testnet"
+  },
+  {
+   "check": "H-EXECUTED-CLASS-UNPINNED",
+   "txHash": "0x1a064089da812e9b42ad53ef7f3765bcd3a2ceb7a0c3b85b6ee68d1d7799a8e8",
+   "flaggedByProducer": false,
+   "says": "this traced row does not record its executed classes pinned to its block (`contractReferenceBlock` is not its block, or an `artifacts[]` entry names no `contractClassId`), so no artifact can be bound to the code it ran; the producer did not flag it",
+   "path": "client/fixtures/chain/aztec-testnet"
+  },
+  {
+   "check": "H-EXECUTED-CLASS-UNPINNED",
+   "txHash": "0x099baa002af07624ee622e06f0c38b1fcb756311377d7c599e05010bf4256063",
+   "flaggedByProducer": false,
+   "says": "this traced row does not record its executed classes pinned to its block (`contractReferenceBlock` is not its block, or an `artifacts[]` entry names no `contractClassId`), so no artifact can be bound to the code it ran; the producer did not flag it",
+   "path": "client/fixtures/chain/aztec-testnet"
+  },
+  {
    "check": "H-SOURCE-ABSENT",
    "chain": "aztec-testnet",
-   "says": "not one of this tree's 25 traced row(s) declares recording.sourceLevel — 1 carry positioned steps, 1 name a source bundle, and 1 of 19 artifact(s) resolved",
+   "says": "not one of this tree's 25 traced row(s) declares recording.sourceLevel — 2 carry positioned steps, 1 name a source bundle, and 1 of 19 artifact(s) resolved",
    "rates": {
     "tracedRows": 25,
     "sourceLevelRows": 0,
-    "stepsPositionedRows": 1,
+    "stepsPositionedRows": 2,
     "sourceBundleRows": 1,
     "declaredRungs": {
-     "2": 1,
-     "3": 24
+     "2": 2,
+     "3": 23
     },
     "artifacts": 19,
     "artifactsResolved": 1
@@ -327,12 +469,6 @@
     "artifactsResolved": 1
    },
    "path": "client/fixtures/chain/aztec-testnet-frames"
-  },
-  {
-   "check": "H-RECORDER-UNATTRIBUTED",
-   "txHash": "0x20ed5b91fae2fc7e564a062434b305d1c250ecad93da70e8e46e7f124d26185f",
-   "says": "this row names a container and reaches neither its own `recordedBy` nor the snapshot's `provenance.runtimeCommit`, so a defect found in this recording cannot be pinned to the build that wrote it",
-   "path": "client/fixtures/noir-frames"
   },
   {
    "check": "H-SOURCE-ABSENT",
@@ -396,14 +532,14 @@
   }
  ],
  "findingCounts": {
-  "unhealthy": 6,
+  "unhealthy": 13,
   "notMeasured": 1
  },
  "snapshots": [
   {
    "path": "client/fixtures/chain/aztec",
    "chain": "aztec",
-   "snapshotFormat": "blocktracer/chain-snapshot@2",
+   "snapshotFormat": "blocktracer/chain-snapshot@4",
    "summary": {
     "rowsExamined": 88,
     "tracedRows": 2,
@@ -420,6 +556,8 @@
     "artifactsResolved": 0,
     "attributedRows": 2,
     "unattributedRows": 0,
+    "executedClassScopeRows": 2,
+    "executedClassUnpinnedRows": 2,
     "declaredRungs": {
      "3": 2
     },
@@ -452,6 +590,11 @@
      "ran": true,
      "scope": 2,
      "raised": 0
+    },
+    "H-EXECUTED-CLASS-UNPINNED": {
+     "ran": true,
+     "scope": 2,
+     "raised": 2
     },
     "H-CONTAINER-UNREADABLE": {
      "ran": false,
@@ -487,6 +630,18 @@
     }
    },
    "findings": [
+    {
+     "check": "H-EXECUTED-CLASS-UNPINNED",
+     "txHash": "0x00c67f6f41a5870eb280120ccc6e9288a876bc38630aa7a36346cc47753ed18d",
+     "flaggedByProducer": false,
+     "says": "this traced row does not record its executed classes pinned to its block (`contractReferenceBlock` is not its block, or an `artifacts[]` entry names no `contractClassId`), so no artifact can be bound to the code it ran; the producer did not flag it"
+    },
+    {
+     "check": "H-EXECUTED-CLASS-UNPINNED",
+     "txHash": "0x0f191b2da9d6f4ccdb1711dd015edb8755bf551933a74b509860307ee8699dbb",
+     "flaggedByProducer": false,
+     "says": "this traced row does not record its executed classes pinned to its block (`contractReferenceBlock` is not its block, or an `artifacts[]` entry names no `contractClassId`), so no artifact can be bound to the code it ran; the producer did not flag it"
+    },
     {
      "check": "H-SOURCE-ABSENT",
      "chain": "aztec",
@@ -537,8 +692,8 @@
     {"txHash":"0x09a4747dadbf0b2a1ae4c462e60d0da4725614a68a4b20ae82a6fb1370d2324a","outcome":"refused","traced":false,"refusalReason":"runtime-refused","joint":"admissible"},
     {"txHash":"0x2dd44ab6b3bc87562042f357473f5e7c530bc9622b938e7d73cda5dd84a31676","outcome":"refused","traced":false,"refusalReason":"runtime-refused","joint":"admissible"},
     {"txHash":"0x2a1cd76f262f23a4bb7609f7cb1b5b4b967256c73da9c7bae6dc386003ba2d6e","outcome":"private-only","traced":false},
-    {"txHash":"0x00c67f6f41a5870eb280120ccc6e9288a876bc38630aa7a36346cc47753ed18d","outcome":"replayed","traced":true,"declaredRung":3,"container":"ct/0x00c67f6f41a5870eb280120ccc6e9288a876bc38630aa7a36346cc47753ed18d.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x0f191b2da9d6f4ccdb1711dd015edb8755bf551933a74b509860307ee8699dbb","outcome":"replayed","traced":true,"declaredRung":3,"container":"ct/0x0f191b2da9d6f4ccdb1711dd015edb8755bf551933a74b509860307ee8699dbb.ct","attributedBy":"provenance.runtimeCommit"},
+    {"txHash":"0x00c67f6f41a5870eb280120ccc6e9288a876bc38630aa7a36346cc47753ed18d","outcome":"replayed","traced":true,"declaredRung":3,"container":"ct/0x00c67f6f41a5870eb280120ccc6e9288a876bc38630aa7a36346cc47753ed18d.ct","attributedBy":"recordedBy","executedClassUnpinned":true},
+    {"txHash":"0x0f191b2da9d6f4ccdb1711dd015edb8755bf551933a74b509860307ee8699dbb","outcome":"replayed","traced":true,"declaredRung":3,"container":"ct/0x0f191b2da9d6f4ccdb1711dd015edb8755bf551933a74b509860307ee8699dbb.ct","attributedBy":"recordedBy","executedClassUnpinned":true},
     {"txHash":"0x1c7d63a22c19da8abbdc3531c947f0fdb1b0aed9d36c3311de1155bff49974d5","outcome":"private-only","traced":false},
     {"txHash":"0x01c9edb69532b4ba00fe50c0c5be065462dcc2824ce2508a29b648e8336dfa20","outcome":"private-only","traced":false},
     {"txHash":"0x11946e88e1c3b716b667778aff03f807131cdf1ca508404eb428e14260eb5a2a","outcome":"private-only","traced":false},
@@ -599,7 +754,7 @@
   {
    "path": "client/fixtures/chain/aztec-testnet",
    "chain": "aztec-testnet",
-   "snapshotFormat": "blocktracer/chain-snapshot@2",
+   "snapshotFormat": "blocktracer/chain-snapshot@3",
    "summary": {
     "rowsExamined": 866,
     "tracedRows": 25,
@@ -610,15 +765,17 @@
     "containersOpened": 0,
     "containersRefused": 0,
     "sourceLevelRows": 0,
-    "stepsPositionedRows": 1,
+    "stepsPositionedRows": 2,
     "sourceBundleRows": 1,
     "artifacts": 19,
     "artifactsResolved": 1,
     "attributedRows": 25,
     "unattributedRows": 0,
+    "executedClassScopeRows": 25,
+    "executedClassUnpinnedRows": 6,
     "declaredRungs": {
-     "2": 1,
-     "3": 24
+     "2": 2,
+     "3": 23
     },
     "jointScopeRows": 841,
     "containerSchemaCensus": {},
@@ -648,6 +805,11 @@
      "ran": true,
      "scope": 25,
      "raised": 0
+    },
+    "H-EXECUTED-CLASS-UNPINNED": {
+     "ran": true,
+     "scope": 25,
+     "raised": 6
     },
     "H-CONTAINER-UNREADABLE": {
      "ran": false,
@@ -685,17 +847,53 @@
    },
    "findings": [
     {
+     "check": "H-EXECUTED-CLASS-UNPINNED",
+     "txHash": "0x0858d644c60851824141160a69391e304430aabc06ef9ace18d8024b22e67fb2",
+     "flaggedByProducer": false,
+     "says": "this traced row does not record its executed classes pinned to its block (`contractReferenceBlock` is not its block, or an `artifacts[]` entry names no `contractClassId`), so no artifact can be bound to the code it ran; the producer did not flag it"
+    },
+    {
+     "check": "H-EXECUTED-CLASS-UNPINNED",
+     "txHash": "0x11274b64b0b71aebc39145f1d08ec4d63c5a94a1187f22785e08daf2f668ae05",
+     "flaggedByProducer": false,
+     "says": "this traced row does not record its executed classes pinned to its block (`contractReferenceBlock` is not its block, or an `artifacts[]` entry names no `contractClassId`), so no artifact can be bound to the code it ran; the producer did not flag it"
+    },
+    {
+     "check": "H-EXECUTED-CLASS-UNPINNED",
+     "txHash": "0x12525d6d2a629f908a9d68aade391624eda2bfe38866d00c06233be7810e795f",
+     "flaggedByProducer": false,
+     "says": "this traced row does not record its executed classes pinned to its block (`contractReferenceBlock` is not its block, or an `artifacts[]` entry names no `contractClassId`), so no artifact can be bound to the code it ran; the producer did not flag it"
+    },
+    {
+     "check": "H-EXECUTED-CLASS-UNPINNED",
+     "txHash": "0x0d56d91b5096219def8c9e6bf05bd5ab476901ddf322ea228973fcd141f84f35",
+     "flaggedByProducer": false,
+     "says": "this traced row does not record its executed classes pinned to its block (`contractReferenceBlock` is not its block, or an `artifacts[]` entry names no `contractClassId`), so no artifact can be bound to the code it ran; the producer did not flag it"
+    },
+    {
+     "check": "H-EXECUTED-CLASS-UNPINNED",
+     "txHash": "0x1a064089da812e9b42ad53ef7f3765bcd3a2ceb7a0c3b85b6ee68d1d7799a8e8",
+     "flaggedByProducer": false,
+     "says": "this traced row does not record its executed classes pinned to its block (`contractReferenceBlock` is not its block, or an `artifacts[]` entry names no `contractClassId`), so no artifact can be bound to the code it ran; the producer did not flag it"
+    },
+    {
+     "check": "H-EXECUTED-CLASS-UNPINNED",
+     "txHash": "0x099baa002af07624ee622e06f0c38b1fcb756311377d7c599e05010bf4256063",
+     "flaggedByProducer": false,
+     "says": "this traced row does not record its executed classes pinned to its block (`contractReferenceBlock` is not its block, or an `artifacts[]` entry names no `contractClassId`), so no artifact can be bound to the code it ran; the producer did not flag it"
+    },
+    {
      "check": "H-SOURCE-ABSENT",
      "chain": "aztec-testnet",
-     "says": "not one of this tree's 25 traced row(s) declares recording.sourceLevel — 1 carry positioned steps, 1 name a source bundle, and 1 of 19 artifact(s) resolved",
+     "says": "not one of this tree's 25 traced row(s) declares recording.sourceLevel — 2 carry positioned steps, 1 name a source bundle, and 1 of 19 artifact(s) resolved",
      "rates": {
       "tracedRows": 25,
       "sourceLevelRows": 0,
-      "stepsPositionedRows": 1,
+      "stepsPositionedRows": 2,
       "sourceBundleRows": 1,
       "declaredRungs": {
-       "2": 1,
-       "3": 24
+       "2": 2,
+       "3": 23
       },
       "artifacts": 19,
       "artifactsResolved": 1
@@ -704,12 +902,12 @@
    ],
    "readerNotes": [],
    "rows": [
-    {"txHash":"0x0858d644c60851824141160a69391e304430aabc06ef9ace18d8024b22e67fb2","outcome":"replayed","traced":true,"declaredRung":3,"container":"ct/0x0858d644c60851824141160a69391e304430aabc06ef9ace18d8024b22e67fb2.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x11274b64b0b71aebc39145f1d08ec4d63c5a94a1187f22785e08daf2f668ae05","outcome":"replayed","traced":true,"declaredRung":3,"container":"ct/0x11274b64b0b71aebc39145f1d08ec4d63c5a94a1187f22785e08daf2f668ae05.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x12525d6d2a629f908a9d68aade391624eda2bfe38866d00c06233be7810e795f","outcome":"replayed","traced":true,"declaredRung":3,"container":"ct/0x12525d6d2a629f908a9d68aade391624eda2bfe38866d00c06233be7810e795f.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x0d56d91b5096219def8c9e6bf05bd5ab476901ddf322ea228973fcd141f84f35","outcome":"replayed","traced":true,"declaredRung":3,"container":"ct/0x0d56d91b5096219def8c9e6bf05bd5ab476901ddf322ea228973fcd141f84f35.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x1a064089da812e9b42ad53ef7f3765bcd3a2ceb7a0c3b85b6ee68d1d7799a8e8","outcome":"replayed","traced":true,"declaredRung":3,"container":"ct/0x1a064089da812e9b42ad53ef7f3765bcd3a2ceb7a0c3b85b6ee68d1d7799a8e8.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x099baa002af07624ee622e06f0c38b1fcb756311377d7c599e05010bf4256063","outcome":"replayed","traced":true,"declaredRung":3,"container":"ct/0x099baa002af07624ee622e06f0c38b1fcb756311377d7c599e05010bf4256063.ct","attributedBy":"provenance.runtimeCommit"},
+    {"txHash":"0x0858d644c60851824141160a69391e304430aabc06ef9ace18d8024b22e67fb2","outcome":"replayed","traced":true,"declaredRung":3,"container":"ct/0x0858d644c60851824141160a69391e304430aabc06ef9ace18d8024b22e67fb2.ct","attributedBy":"recordedBy","executedClassUnpinned":true},
+    {"txHash":"0x11274b64b0b71aebc39145f1d08ec4d63c5a94a1187f22785e08daf2f668ae05","outcome":"replayed","traced":true,"declaredRung":3,"container":"ct/0x11274b64b0b71aebc39145f1d08ec4d63c5a94a1187f22785e08daf2f668ae05.ct","attributedBy":"recordedBy","executedClassUnpinned":true},
+    {"txHash":"0x12525d6d2a629f908a9d68aade391624eda2bfe38866d00c06233be7810e795f","outcome":"replayed","traced":true,"stepsPositioned":86,"declaredRung":2,"container":"ct/0x12525d6d2a629f908a9d68aade391624eda2bfe38866d00c06233be7810e795f.ct","attributedBy":"recordedBy","executedClassUnpinned":true},
+    {"txHash":"0x0d56d91b5096219def8c9e6bf05bd5ab476901ddf322ea228973fcd141f84f35","outcome":"replayed","traced":true,"declaredRung":3,"container":"ct/0x0d56d91b5096219def8c9e6bf05bd5ab476901ddf322ea228973fcd141f84f35.ct","attributedBy":"recordedBy","executedClassUnpinned":true},
+    {"txHash":"0x1a064089da812e9b42ad53ef7f3765bcd3a2ceb7a0c3b85b6ee68d1d7799a8e8","outcome":"replayed","traced":true,"declaredRung":3,"container":"ct/0x1a064089da812e9b42ad53ef7f3765bcd3a2ceb7a0c3b85b6ee68d1d7799a8e8.ct","attributedBy":"recordedBy","executedClassUnpinned":true},
+    {"txHash":"0x099baa002af07624ee622e06f0c38b1fcb756311377d7c599e05010bf4256063","outcome":"replayed","traced":true,"declaredRung":3,"container":"ct/0x099baa002af07624ee622e06f0c38b1fcb756311377d7c599e05010bf4256063.ct","attributedBy":"recordedBy","executedClassUnpinned":true},
     {"txHash":"0x24d614b8632ac82cc558ac4f4fe5fa2c7a7baa92309f4d74769f0ca47979c10c","outcome":"not-attempted","traced":false,"refusalReason":"not-attempted","joint":"admissible"},
     {"txHash":"0x2007f32e485cd6e65c967d44cde27813fe892acd456b80d74ed317c5fcbaa26b","outcome":"pruned","traced":false,"refusalReason":"not-attempted","joint":"admissible"},
     {"txHash":"0x109ae86e85c4a2a6e9a116485eea8f92ec65e68090d8e730236c8d8b593e350f","outcome":"pruned","traced":false,"refusalReason":"not-attempted","joint":"admissible"},
@@ -736,26 +934,26 @@
     {"txHash":"0x286d4a18bfa11545614947d78064e9b0e44f4597d53930e3add4f8c86cf9a0f6","outcome":"pruned","traced":false,"refusalReason":"not-attempted","joint":"admissible"},
     {"txHash":"0x15822b11e42fc3cba3314b039cdef02f275b654678280ef0707a695425ec4461","outcome":"pruned","traced":false,"refusalReason":"not-attempted","joint":"admissible"},
     {"txHash":"0x2d9e556f5c15c977625454f38bb3a43748f18cc5cf59ce88951d18baccf18d70","outcome":"pruned","traced":false,"refusalReason":"not-attempted","joint":"admissible"},
-    {"txHash":"0x27d610455b1e99c5a0e7f943a4b763e71426931d22c2c461b5b3e723de2a91fb","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x27d610455b1e99c5a0e7f943a4b763e71426931d22c2c461b5b3e723de2a91fb.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x08f8ab52d0960e45e0a88e65b3f55a9c4960eb5040afa43b47e285b8f0c11f35","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x08f8ab52d0960e45e0a88e65b3f55a9c4960eb5040afa43b47e285b8f0c11f35.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x06a360069f3559b71a30ec624e8eb374935052d44d8c101ed0c9d76c46272dbb","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x06a360069f3559b71a30ec624e8eb374935052d44d8c101ed0c9d76c46272dbb.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x1d82a85bc32b566430e0ffe18b2ee467fcb91b18b3f80e870cbefbddef13aa9a","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x1d82a85bc32b566430e0ffe18b2ee467fcb91b18b3f80e870cbefbddef13aa9a.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x02f7fc42d3090fdf535a16ff969410c8aec7afc4ff9524232de84d52ed8f6b18","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x02f7fc42d3090fdf535a16ff969410c8aec7afc4ff9524232de84d52ed8f6b18.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x073f3dcc6e49572930d1e5f40deb56390b2f6bec642ab921191fbff4df7b0112","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x073f3dcc6e49572930d1e5f40deb56390b2f6bec642ab921191fbff4df7b0112.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x009fb0c0fc8ef1d2ea15322e0f9b57b3d40bd5e3cbecb91a307d2ae9fb6ef53a","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x009fb0c0fc8ef1d2ea15322e0f9b57b3d40bd5e3cbecb91a307d2ae9fb6ef53a.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x1d8942ed6d4c54f9cd0ae4797596f277588bd51e2b9699934346398980b948f0","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x1d8942ed6d4c54f9cd0ae4797596f277588bd51e2b9699934346398980b948f0.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x09497f8e778e67fdf221acf22e8a5c0b6fe9fd6447048ad7179534229d2b3508","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x09497f8e778e67fdf221acf22e8a5c0b6fe9fd6447048ad7179534229d2b3508.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x0b1df658f22bccd7c0576dcdcd8afb3fd4b7850b35cfd905c78bbb6c76efdffb","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x0b1df658f22bccd7c0576dcdcd8afb3fd4b7850b35cfd905c78bbb6c76efdffb.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x1ea0937d725ea16a04f54caa62f58ea792cab64346936407c77a9bdedbbbd808","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x1ea0937d725ea16a04f54caa62f58ea792cab64346936407c77a9bdedbbbd808.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x03076d112320c93b3a3ae07a1b84590be7cd7ef0cc761f839b1ab6c7ed40512e","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x03076d112320c93b3a3ae07a1b84590be7cd7ef0cc761f839b1ab6c7ed40512e.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x2a8c1516fb7e4ff8171b03412a4edb250a0920d441930bda2cc768afae0a1d06","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x2a8c1516fb7e4ff8171b03412a4edb250a0920d441930bda2cc768afae0a1d06.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x13bb999979d59c1bb83be2a1b96a1755d84de3db91ac6831d87073015ce054bb","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x13bb999979d59c1bb83be2a1b96a1755d84de3db91ac6831d87073015ce054bb.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x0ef558688f6cb48ff944c1d586de667e802a7fbd52e2fc46714084b32531efa9","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x0ef558688f6cb48ff944c1d586de667e802a7fbd52e2fc46714084b32531efa9.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x1ceda53e94bf491bbc5ffe4a0153251de3f990724e035dc78eafafe8c64c354e","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x1ceda53e94bf491bbc5ffe4a0153251de3f990724e035dc78eafafe8c64c354e.ct","attributedBy":"provenance.runtimeCommit"},
+    {"txHash":"0x27d610455b1e99c5a0e7f943a4b763e71426931d22c2c461b5b3e723de2a91fb","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x27d610455b1e99c5a0e7f943a4b763e71426931d22c2c461b5b3e723de2a91fb.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x08f8ab52d0960e45e0a88e65b3f55a9c4960eb5040afa43b47e285b8f0c11f35","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x08f8ab52d0960e45e0a88e65b3f55a9c4960eb5040afa43b47e285b8f0c11f35.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x06a360069f3559b71a30ec624e8eb374935052d44d8c101ed0c9d76c46272dbb","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x06a360069f3559b71a30ec624e8eb374935052d44d8c101ed0c9d76c46272dbb.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x1d82a85bc32b566430e0ffe18b2ee467fcb91b18b3f80e870cbefbddef13aa9a","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x1d82a85bc32b566430e0ffe18b2ee467fcb91b18b3f80e870cbefbddef13aa9a.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x02f7fc42d3090fdf535a16ff969410c8aec7afc4ff9524232de84d52ed8f6b18","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x02f7fc42d3090fdf535a16ff969410c8aec7afc4ff9524232de84d52ed8f6b18.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x073f3dcc6e49572930d1e5f40deb56390b2f6bec642ab921191fbff4df7b0112","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x073f3dcc6e49572930d1e5f40deb56390b2f6bec642ab921191fbff4df7b0112.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x009fb0c0fc8ef1d2ea15322e0f9b57b3d40bd5e3cbecb91a307d2ae9fb6ef53a","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x009fb0c0fc8ef1d2ea15322e0f9b57b3d40bd5e3cbecb91a307d2ae9fb6ef53a.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x1d8942ed6d4c54f9cd0ae4797596f277588bd51e2b9699934346398980b948f0","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x1d8942ed6d4c54f9cd0ae4797596f277588bd51e2b9699934346398980b948f0.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x09497f8e778e67fdf221acf22e8a5c0b6fe9fd6447048ad7179534229d2b3508","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x09497f8e778e67fdf221acf22e8a5c0b6fe9fd6447048ad7179534229d2b3508.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x0b1df658f22bccd7c0576dcdcd8afb3fd4b7850b35cfd905c78bbb6c76efdffb","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x0b1df658f22bccd7c0576dcdcd8afb3fd4b7850b35cfd905c78bbb6c76efdffb.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x1ea0937d725ea16a04f54caa62f58ea792cab64346936407c77a9bdedbbbd808","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x1ea0937d725ea16a04f54caa62f58ea792cab64346936407c77a9bdedbbbd808.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x03076d112320c93b3a3ae07a1b84590be7cd7ef0cc761f839b1ab6c7ed40512e","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x03076d112320c93b3a3ae07a1b84590be7cd7ef0cc761f839b1ab6c7ed40512e.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x2a8c1516fb7e4ff8171b03412a4edb250a0920d441930bda2cc768afae0a1d06","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x2a8c1516fb7e4ff8171b03412a4edb250a0920d441930bda2cc768afae0a1d06.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x13bb999979d59c1bb83be2a1b96a1755d84de3db91ac6831d87073015ce054bb","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x13bb999979d59c1bb83be2a1b96a1755d84de3db91ac6831d87073015ce054bb.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x0ef558688f6cb48ff944c1d586de667e802a7fbd52e2fc46714084b32531efa9","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x0ef558688f6cb48ff944c1d586de667e802a7fbd52e2fc46714084b32531efa9.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x1ceda53e94bf491bbc5ffe4a0153251de3f990724e035dc78eafafe8c64c354e","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x1ceda53e94bf491bbc5ffe4a0153251de3f990724e035dc78eafafe8c64c354e.ct","attributedBy":"recordedBy"},
     {"txHash":"0x065d6dbbace6b49b25b5bf102dc8a5db451ce96a0982857997e88d4cb0c613a8","outcome":"refused","traced":false,"refusalReason":"runtime-refused","joint":"admissible"},
-    {"txHash":"0x1f1c3008ed59245c4ffd33621e54617e9bdeefbe03b836d17b3697d6760c0e06","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x1f1c3008ed59245c4ffd33621e54617e9bdeefbe03b836d17b3697d6760c0e06.ct","attributedBy":"provenance.runtimeCommit"},
+    {"txHash":"0x1f1c3008ed59245c4ffd33621e54617e9bdeefbe03b836d17b3697d6760c0e06","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x1f1c3008ed59245c4ffd33621e54617e9bdeefbe03b836d17b3697d6760c0e06.ct","attributedBy":"recordedBy"},
     {"txHash":"0x20ed5b91fae2fc7e564a062434b305d1c250ecad93da70e8e46e7f124d26185f","outcome":"replayed","traced":true,"stepsPositioned":86,"sourceBundles":true,"declaredRung":2,"artifacts":1,"artifactsResolved":1,"container":"ct/0x20ed5b91fae2fc7e564a062434b305d1c250ecad93da70e8e46e7f124d26185f.ct","attributedBy":"recordedBy"},
-    {"txHash":"0x2cda2117f68c2028e8ab99eed9a57ed8733f1e762ee615ecd8feb46b14322933","outcome":"divergent","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x2cda2117f68c2028e8ab99eed9a57ed8733f1e762ee615ecd8feb46b14322933.ct","attributedBy":"provenance.runtimeCommit"},
+    {"txHash":"0x2cda2117f68c2028e8ab99eed9a57ed8733f1e762ee615ecd8feb46b14322933","outcome":"divergent","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x2cda2117f68c2028e8ab99eed9a57ed8733f1e762ee615ecd8feb46b14322933.ct","attributedBy":"recordedBy"},
     {"txHash":"0x1a837c37117a177213539ba2bf721b068fffd1c10fb287357b86f5e9392b04fc","outcome":"pruned","traced":false,"refusalReason":"not-attempted","joint":"admissible"},
     {"txHash":"0x0f4f6f550888c2c4c1b97710d4befb89a4efd77f6bbb0661084d48e973ea8373","outcome":"pruned","traced":false,"refusalReason":"not-attempted","joint":"admissible"},
     {"txHash":"0x0faa7ef12188c3f35943f3ba5111111b744a97cb213d5c26e22bca9b3191dc47","outcome":"pruned","traced":false,"refusalReason":"not-attempted","joint":"admissible"},
@@ -1575,7 +1773,7 @@
   {
    "path": "client/fixtures/chain/aztec-testnet-frames",
    "chain": "aztec-testnet-frames",
-   "snapshotFormat": "blocktracer/chain-snapshot@2",
+   "snapshotFormat": "blocktracer/chain-snapshot@4",
    "summary": {
     "rowsExamined": 8,
     "tracedRows": 6,
@@ -1592,6 +1790,8 @@
     "artifactsResolved": 1,
     "attributedRows": 6,
     "unattributedRows": 0,
+    "executedClassScopeRows": 6,
+    "executedClassUnpinnedRows": 0,
     "declaredRungs": {
      "3": 6
     },
@@ -1620,6 +1820,11 @@
      "why": "the scope is empty — 0 row(s) in this tree are subject to it, so it measured nothing"
     },
     "H-RECORDER-UNATTRIBUTED": {
+     "ran": true,
+     "scope": 6,
+     "raised": 0
+    },
+    "H-EXECUTED-CLASS-UNPINNED": {
      "ran": true,
      "scope": 6,
      "raised": 0
@@ -1678,14 +1883,14 @@
    ],
    "readerNotes": [],
    "rows": [
-    {"txHash":"0x0a807e4e9909fc66ceeb52e4192406077a06ce378ab9e00717555fbd41b50592","outcome":"replayed","traced":true,"stepsPositioned":86,"sourceBundles":true,"declaredRung":3,"artifacts":2,"artifactsResolved":1,"container":"ct/0x0a807e4e9909fc66ceeb52e4192406077a06ce378ab9e00717555fbd41b50592.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x0843f42e2d1624f2b0566c73e16a88265e645a7957282ce228b91bd20b07f9cf","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x0843f42e2d1624f2b0566c73e16a88265e645a7957282ce228b91bd20b07f9cf.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x04a620e2b845ac6627d2eda7d2d8f286f4a8ee727f8f6990e7b34218a9fbbfb8","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x04a620e2b845ac6627d2eda7d2d8f286f4a8ee727f8f6990e7b34218a9fbbfb8.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x00689495de42670d932a5722e480f6bd7513825e27ecfc73065346060197285d","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":2,"artifactsResolved":0,"container":"ct/0x00689495de42670d932a5722e480f6bd7513825e27ecfc73065346060197285d.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x2a9eb99835b8ab098bd9880bbba92ebf840e251d9c44c51eb737ceb032490863","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x2a9eb99835b8ab098bd9880bbba92ebf840e251d9c44c51eb737ceb032490863.ct","attributedBy":"provenance.runtimeCommit"},
+    {"txHash":"0x0a807e4e9909fc66ceeb52e4192406077a06ce378ab9e00717555fbd41b50592","outcome":"replayed","traced":true,"stepsPositioned":86,"sourceBundles":true,"declaredRung":3,"artifacts":2,"artifactsResolved":1,"container":"ct/0x0a807e4e9909fc66ceeb52e4192406077a06ce378ab9e00717555fbd41b50592.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x0843f42e2d1624f2b0566c73e16a88265e645a7957282ce228b91bd20b07f9cf","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x0843f42e2d1624f2b0566c73e16a88265e645a7957282ce228b91bd20b07f9cf.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x04a620e2b845ac6627d2eda7d2d8f286f4a8ee727f8f6990e7b34218a9fbbfb8","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x04a620e2b845ac6627d2eda7d2d8f286f4a8ee727f8f6990e7b34218a9fbbfb8.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x00689495de42670d932a5722e480f6bd7513825e27ecfc73065346060197285d","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":2,"artifactsResolved":0,"container":"ct/0x00689495de42670d932a5722e480f6bd7513825e27ecfc73065346060197285d.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x2a9eb99835b8ab098bd9880bbba92ebf840e251d9c44c51eb737ceb032490863","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x2a9eb99835b8ab098bd9880bbba92ebf840e251d9c44c51eb737ceb032490863.ct","attributedBy":"recordedBy"},
     {"txHash":"0x1f9b05bbd01097f9585afa11a60950823815ef587fe30e5b0cfabf58eacdf98f","outcome":"private-only","traced":false},
     {"txHash":"0x11d0bb0f57329746e30f1a473a55ac58e4c0c3df9eb7e5e648e3f6282c10fbde","outcome":"private-only","traced":false},
-    {"txHash":"0x27e48c9c66661851a5437df2a8b8155877af1f1ceb34c2407f66fa7789f09b14","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x27e48c9c66661851a5437df2a8b8155877af1f1ceb34c2407f66fa7789f09b14.ct","attributedBy":"provenance.runtimeCommit"}
+    {"txHash":"0x27e48c9c66661851a5437df2a8b8155877af1f1ceb34c2407f66fa7789f09b14","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x27e48c9c66661851a5437df2a8b8155877af1f1ceb34c2407f66fa7789f09b14.ct","attributedBy":"recordedBy"}
    ]
   },
   {
@@ -1706,8 +1911,10 @@
     "sourceBundleRows": 1,
     "artifacts": 1,
     "artifactsResolved": 1,
-    "attributedRows": 0,
-    "unattributedRows": 1,
+    "attributedRows": 1,
+    "unattributedRows": 0,
+    "executedClassScopeRows": 1,
+    "executedClassUnpinnedRows": 0,
     "declaredRungs": {
      "2": 1
     },
@@ -1739,7 +1946,12 @@
     "H-RECORDER-UNATTRIBUTED": {
      "ran": true,
      "scope": 1,
-     "raised": 1
+     "raised": 0
+    },
+    "H-EXECUTED-CLASS-UNPINNED": {
+     "ran": true,
+     "scope": 1,
+     "raised": 0
     },
     "H-CONTAINER-UNREADABLE": {
      "ran": false,
@@ -1776,11 +1988,6 @@
    },
    "findings": [
     {
-     "check": "H-RECORDER-UNATTRIBUTED",
-     "txHash": "0x20ed5b91fae2fc7e564a062434b305d1c250ecad93da70e8e46e7f124d26185f",
-     "says": "this row names a container and reaches neither its own `recordedBy` nor the snapshot's `provenance.runtimeCommit`, so a defect found in this recording cannot be pinned to the build that wrote it"
-    },
-    {
      "check": "H-SOURCE-ABSENT",
      "chain": "aztec-testnet",
      "says": "not one of this tree's 1 traced row(s) declares recording.sourceLevel — 1 carry positioned steps, 1 name a source bundle, and 1 of 1 artifact(s) resolved",
@@ -1799,13 +2006,13 @@
    ],
    "readerNotes": [],
    "rows": [
-    {"txHash":"0x20ed5b91fae2fc7e564a062434b305d1c250ecad93da70e8e46e7f124d26185f","outcome":"replayed","traced":true,"stepsPositioned":86,"sourceBundles":true,"declaredRung":2,"artifacts":1,"artifactsResolved":1,"container":"ct/0x20ed5b91fae2fc7e564a062434b305d1c250ecad93da70e8e46e7f124d26185f.ct","attributedBy":null}
+    {"txHash":"0x20ed5b91fae2fc7e564a062434b305d1c250ecad93da70e8e46e7f124d26185f","outcome":"replayed","traced":true,"stepsPositioned":86,"sourceBundles":true,"declaredRung":2,"artifacts":1,"artifactsResolved":1,"container":"ct/0x20ed5b91fae2fc7e564a062434b305d1c250ecad93da70e8e46e7f124d26185f.ct","attributedBy":"recordedBy"}
    ]
   },
   {
    "path": "conformance-kit/template/complete",
    "chain": "example-chain",
-   "snapshotFormat": "blocktracer/chain-snapshot@2",
+   "snapshotFormat": "blocktracer/chain-snapshot@4",
    "summary": {
     "rowsExamined": 6,
     "tracedRows": 3,
@@ -1822,6 +2029,8 @@
     "artifactsResolved": 1,
     "attributedRows": 3,
     "unattributedRows": 0,
+    "executedClassScopeRows": 0,
+    "executedClassUnpinnedRows": 0,
     "declaredRungs": {
      "3": 1,
      "none": 2
@@ -1832,6 +2041,7 @@
      "example-lang": 1
     },
     "checksNotRun": [
+     "H-EXECUTED-CLASS-UNPINNED",
      "H-CONTAINER-UNREADABLE",
      "H-CONTAINER-SCHEMA-SKEW",
      "H-STEPS-DISAGREE",
@@ -1856,6 +2066,10 @@
      "ran": true,
      "scope": 3,
      "raised": 0
+    },
+    "H-EXECUTED-CLASS-UNPINNED": {
+     "ran": false,
+     "why": "the scope is empty — 0 row(s) in this tree are subject to it, so it measured nothing"
     },
     "H-CONTAINER-UNREADABLE": {
      "ran": false,
@@ -1883,7 +2097,7 @@
     },
     "H-BUNDLE-LANGUAGE-SKEW": {
      "ran": true,
-     "scope": 1,
+     "scope": 2,
      "raised": 0
     },
     "H-POSITIONS-VALUE-SKEW": {
@@ -1905,7 +2119,7 @@
   {
    "path": "conformance-kit/template/minimal",
    "chain": "example-floor",
-   "snapshotFormat": "blocktracer/chain-snapshot@2",
+   "snapshotFormat": "blocktracer/chain-snapshot@4",
    "summary": {
     "rowsExamined": 1,
     "tracedRows": 0,
@@ -1922,6 +2136,8 @@
     "artifactsResolved": 0,
     "attributedRows": 0,
     "unattributedRows": 0,
+    "executedClassScopeRows": 0,
+    "executedClassUnpinnedRows": 0,
     "declaredRungs": {},
     "jointScopeRows": 1,
     "containerSchemaCensus": {},
@@ -1929,6 +2145,7 @@
     "checksNotRun": [
      "H-SOURCE-ABSENT",
      "H-RECORDER-UNATTRIBUTED",
+     "H-EXECUTED-CLASS-UNPINNED",
      "H-CONTAINER-UNREADABLE",
      "H-CONTAINER-SCHEMA-SKEW",
      "H-STEPS-DISAGREE",
@@ -1950,6 +2167,10 @@
      "raised": 0
     },
     "H-RECORDER-UNATTRIBUTED": {
+     "ran": false,
+     "why": "the scope is empty — 0 row(s) in this tree are subject to it, so it measured nothing"
+    },
+    "H-EXECUTED-CLASS-UNPINNED": {
      "ran": false,
      "why": "the scope is empty — 0 row(s) in this tree are subject to it, so it measured nothing"
     },
@@ -1993,6 +2214,103 @@
    ]
   },
   {
+   "path": "conformance-kit/template/version-ordered",
+   "chain": "example-version",
+   "snapshotFormat": "blocktracer/chain-snapshot@4",
+   "summary": {
+    "rowsExamined": 1,
+    "tracedRows": 0,
+    "untracedRows": 1,
+    "chainAbsentRows": 0,
+    "unclassifiedRows": 0,
+    "containersNamed": 0,
+    "containersOpened": 0,
+    "containersRefused": 0,
+    "sourceLevelRows": 0,
+    "stepsPositionedRows": 0,
+    "sourceBundleRows": 0,
+    "artifacts": 0,
+    "artifactsResolved": 0,
+    "attributedRows": 0,
+    "unattributedRows": 0,
+    "executedClassScopeRows": 0,
+    "executedClassUnpinnedRows": 0,
+    "declaredRungs": {},
+    "jointScopeRows": 1,
+    "containerSchemaCensus": {},
+    "bundleLanguagesUnknown": {},
+    "checksNotRun": [
+     "H-SOURCE-ABSENT",
+     "H-RECORDER-UNATTRIBUTED",
+     "H-EXECUTED-CLASS-UNPINNED",
+     "H-CONTAINER-UNREADABLE",
+     "H-CONTAINER-SCHEMA-SKEW",
+     "H-STEPS-DISAGREE",
+     "H-CALLS-DISAGREE",
+     "H-EVENTS-DISAGREE",
+     "H-PATHS-NOT-IN-BUNDLE",
+     "H-BUNDLE-LANGUAGE-SKEW",
+     "H-POSITIONS-VALUE-SKEW"
+    ]
+   },
+   "checkStatus": {
+    "H-SOURCE-ABSENT": {
+     "ran": false,
+     "why": "the scope is empty — 0 row(s) in this tree are subject to it, so it measured nothing"
+    },
+    "H-OUTCOME-REASON-JOINT": {
+     "ran": true,
+     "scope": 1,
+     "raised": 0
+    },
+    "H-RECORDER-UNATTRIBUTED": {
+     "ran": false,
+     "why": "the scope is empty — 0 row(s) in this tree are subject to it, so it measured nothing"
+    },
+    "H-EXECUTED-CLASS-UNPINNED": {
+     "ran": false,
+     "why": "the scope is empty — 0 row(s) in this tree are subject to it, so it measured nothing"
+    },
+    "H-CONTAINER-UNREADABLE": {
+     "ran": false,
+     "why": "No container reader was named. `--container-reader <program>` names one; without it nothing was opened and nothing was refused, so the question was not asked rather than answered well."
+    },
+    "H-CONTAINER-SCHEMA-SKEW": {
+     "ran": false,
+     "why": "No container reader was named, so no container stated the schema version it was written at and there is nothing to compare either consumer's accepted set against."
+    },
+    "H-STEPS-DISAGREE": {
+     "ran": false,
+     "why": "No container was opened, so no recording stated a step count of its own for the row's claim to be compared against."
+    },
+    "H-CALLS-DISAGREE": {
+     "ran": false,
+     "why": "No container was opened, so no recording stated a call count of its own for the row's claim to be compared against."
+    },
+    "H-EVENTS-DISAGREE": {
+     "ran": false,
+     "why": "No container was opened, so no recording stated an event count of its own for the row's claim to be compared against."
+    },
+    "H-PATHS-NOT-IN-BUNDLE": {
+     "ran": false,
+     "why": "No container was opened, so no recording stated which paths it interned and there is nothing to look for in the bundle."
+    },
+    "H-BUNDLE-LANGUAGE-SKEW": {
+     "ran": false,
+     "why": "the scope is empty — 0 row(s) in this tree are subject to it, so it measured nothing"
+    },
+    "H-POSITIONS-VALUE-SKEW": {
+     "ran": false,
+     "why": "No container was opened, so the recording stated no positions of its own for the sidecar's columns to be compared against."
+    }
+   },
+   "findings": [],
+   "readerNotes": [],
+   "rows": [
+    {"txHash":"0xf2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2f2","outcome":"not-attempted","traced":false,"refusalReason":"not-attempted","joint":"admissible"}
+   ]
+  },
+  {
    "path": "fixtures/chain-artifacts/aztec-testnet",
    "chain": "aztec-testnet",
    "snapshotFormat": "blocktracer/chain-snapshot@1",
@@ -2012,6 +2330,8 @@
     "artifactsResolved": 0,
     "attributedRows": 8,
     "unattributedRows": 0,
+    "executedClassScopeRows": 8,
+    "executedClassUnpinnedRows": 0,
     "declaredRungs": {
      "3": 8
     },
@@ -2041,6 +2361,11 @@
      "why": "the scope is empty — 0 row(s) in this tree are subject to it, so it measured nothing"
     },
     "H-RECORDER-UNATTRIBUTED": {
+     "ran": true,
+     "scope": 8,
+     "raised": 0
+    },
+    "H-EXECUTED-CLASS-UNPINNED": {
      "ran": true,
      "scope": 8,
      "raised": 0
@@ -2098,11 +2423,11 @@
    ],
    "readerNotes": [],
    "rows": [
-    {"txHash":"0x1029a76600a30fd1faaa8f67825e002a6eea112662748e8203bbe0b97990726c","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x1029a76600a30fd1faaa8f67825e002a6eea112662748e8203bbe0b97990726c.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x0b2eee5f7c7f57a3b1eabdf9b52b448a4d9030407c4ce77108580b9a2c6101f1","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x0b2eee5f7c7f57a3b1eabdf9b52b448a4d9030407c4ce77108580b9a2c6101f1.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x2fc91663cb5ee6429d0cedac99a0283f9c2a50775e8260110e58c2c91ea141a1","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x2fc91663cb5ee6429d0cedac99a0283f9c2a50775e8260110e58c2c91ea141a1.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x13b4009bc90f4455805a6731ce63508f3b70d72ca9945bf07fa9ab4d373f0da8","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x13b4009bc90f4455805a6731ce63508f3b70d72ca9945bf07fa9ab4d373f0da8.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x113b1d870995d53463dd4a4f7c24c1277d53df37f181e364d9a248a74aa7bf37","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x113b1d870995d53463dd4a4f7c24c1277d53df37f181e364d9a248a74aa7bf37.ct","attributedBy":"provenance.runtimeCommit"},
+    {"txHash":"0x1029a76600a30fd1faaa8f67825e002a6eea112662748e8203bbe0b97990726c","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x1029a76600a30fd1faaa8f67825e002a6eea112662748e8203bbe0b97990726c.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x0b2eee5f7c7f57a3b1eabdf9b52b448a4d9030407c4ce77108580b9a2c6101f1","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x0b2eee5f7c7f57a3b1eabdf9b52b448a4d9030407c4ce77108580b9a2c6101f1.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x2fc91663cb5ee6429d0cedac99a0283f9c2a50775e8260110e58c2c91ea141a1","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x2fc91663cb5ee6429d0cedac99a0283f9c2a50775e8260110e58c2c91ea141a1.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x13b4009bc90f4455805a6731ce63508f3b70d72ca9945bf07fa9ab4d373f0da8","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x13b4009bc90f4455805a6731ce63508f3b70d72ca9945bf07fa9ab4d373f0da8.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x113b1d870995d53463dd4a4f7c24c1277d53df37f181e364d9a248a74aa7bf37","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x113b1d870995d53463dd4a4f7c24c1277d53df37f181e364d9a248a74aa7bf37.ct","attributedBy":"recordedBy"},
     {"txHash":"0x0f6680977f00ac36af302c43f97c96d622972ace189768d8198e3e13d7107129","outcome":"pruned","traced":false},
     {"txHash":"0x301be18805aa1da6451f32c92d1d3526444173e158d1f179385795c495600953","outcome":"pruned","traced":false},
     {"txHash":"0x1572e883999b6712a5fb0438e0d5295cb07a605114e3a5dfad73d548ef327944","outcome":"pruned","traced":false},
@@ -2113,15 +2438,15 @@
     {"txHash":"0x2d9d8291b09c432d1ef5c54e478c37635c96dec407e42b4cbdd54311db93c107","outcome":"pruned","traced":false},
     {"txHash":"0x295e52e7182c9a59149b89c258c2aa83bd2b135aadb3806ef1a29c9a8db8a9c5","outcome":"pruned","traced":false},
     {"txHash":"0x03930bae88786d190546afb7fcec671b8f357d7b332f8b436c509b97ae5a77c2","outcome":"pruned","traced":false},
-    {"txHash":"0x12495b2b5c99d5e7d4ab37ae084845bf81a8f8302872d60bcc0351c2df02ee00","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x12495b2b5c99d5e7d4ab37ae084845bf81a8f8302872d60bcc0351c2df02ee00.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x0bfaca33e34bb27689896568f5eb3a631c0d202cbe3a0055b3182b30fee8145f","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x0bfaca33e34bb27689896568f5eb3a631c0d202cbe3a0055b3182b30fee8145f.ct","attributedBy":"provenance.runtimeCommit"},
-    {"txHash":"0x1d577f351f6c3334730a6a0ff4150fd3fbb00306eb89add8c2a0f5208ae3d822","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x1d577f351f6c3334730a6a0ff4150fd3fbb00306eb89add8c2a0f5208ae3d822.ct","attributedBy":"provenance.runtimeCommit"}
+    {"txHash":"0x12495b2b5c99d5e7d4ab37ae084845bf81a8f8302872d60bcc0351c2df02ee00","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x12495b2b5c99d5e7d4ab37ae084845bf81a8f8302872d60bcc0351c2df02ee00.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x0bfaca33e34bb27689896568f5eb3a631c0d202cbe3a0055b3182b30fee8145f","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x0bfaca33e34bb27689896568f5eb3a631c0d202cbe3a0055b3182b30fee8145f.ct","attributedBy":"recordedBy"},
+    {"txHash":"0x1d577f351f6c3334730a6a0ff4150fd3fbb00306eb89add8c2a0f5208ae3d822","outcome":"replayed","traced":true,"declaredRung":3,"artifacts":1,"artifactsResolved":0,"container":"ct/0x1d577f351f6c3334730a6a0ff4150fd3fbb00306eb89add8c2a0f5208ae3d822.ct","attributedBy":"recordedBy"}
    ]
   },
   {
    "path": "fixtures/chain-health/readable-container",
    "chain": "readable-container",
-   "snapshotFormat": "blocktracer/chain-snapshot@2",
+   "snapshotFormat": "blocktracer/chain-snapshot@4",
    "summary": {
     "rowsExamined": 1,
     "tracedRows": 1,
@@ -2138,6 +2463,8 @@
     "artifactsResolved": 1,
     "attributedRows": 1,
     "unattributedRows": 0,
+    "executedClassScopeRows": 0,
+    "executedClassUnpinnedRows": 0,
     "declaredRungs": {
      "1": 1
     },
@@ -2146,6 +2473,7 @@
     "bundleLanguagesUnknown": {},
     "checksNotRun": [
      "H-OUTCOME-REASON-JOINT",
+     "H-EXECUTED-CLASS-UNPINNED",
      "H-CONTAINER-UNREADABLE",
      "H-CONTAINER-SCHEMA-SKEW",
      "H-STEPS-DISAGREE",
@@ -2169,6 +2497,10 @@
      "ran": true,
      "scope": 1,
      "raised": 0
+    },
+    "H-EXECUTED-CLASS-UNPINNED": {
+     "ran": false,
+     "why": "the scope is empty — 0 row(s) in this tree are subject to it, so it measured nothing"
     },
     "H-CONTAINER-UNREADABLE": {
      "ran": false,
@@ -2196,7 +2528,7 @@
     },
     "H-BUNDLE-LANGUAGE-SKEW": {
      "ran": true,
-     "scope": 1,
+     "scope": 2,
      "raised": 0
     },
     "H-POSITIONS-VALUE-SKEW": {
@@ -2230,6 +2562,8 @@
     "artifactsResolved": 0,
     "attributedRows": 0,
     "unattributedRows": 0,
+    "executedClassScopeRows": 0,
+    "executedClassUnpinnedRows": 0,
     "declaredRungs": {},
     "jointScopeRows": 0,
     "containerSchemaCensus": {},
@@ -2238,6 +2572,7 @@
      "H-SOURCE-ABSENT",
      "H-OUTCOME-REASON-JOINT",
      "H-RECORDER-UNATTRIBUTED",
+     "H-EXECUTED-CLASS-UNPINNED",
      "H-CONTAINER-UNREADABLE",
      "H-CONTAINER-SCHEMA-SKEW",
      "H-STEPS-DISAGREE",
@@ -2258,6 +2593,10 @@
      "why": "the scope is empty — 0 row(s) in this tree are subject to it, so it measured nothing"
     },
     "H-RECORDER-UNATTRIBUTED": {
+     "ran": false,
+     "why": "the scope is empty — 0 row(s) in this tree are subject to it, so it measured nothing"
+    },
+    "H-EXECUTED-CLASS-UNPINNED": {
      "ran": false,
      "why": "the scope is empty — 0 row(s) in this tree are subject to it, so it measured nothing"
     },

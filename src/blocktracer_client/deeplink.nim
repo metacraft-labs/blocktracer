@@ -5,7 +5,7 @@
 ## ```
 ##
 ## Normative in
-## [Debugger-Integration.md](../../../codetracer-specs/BlockTracer/Debugger-Integration.md)
+## the debugger-integration specification,
 ## §6.0a. Two properties of that section are load-bearing and are enforced here
 ## rather than left to a caller:
 ##

@@ -56,7 +56,7 @@
 ## our own namespace, which is how a registry edit comes to move every published
 ## container.
 
-import std/strutils
+import std/[algorithm, strutils]
 import ./identifier_encoding
 export identifier_encoding
 
@@ -144,6 +144,30 @@ func shardKeyFor*(enc: ChainIdentifierEncoding, kind, identifier: string): strin
   ## path that can be recomputed.
   shardKeyFor(enc.encodingFor(kind), identifier)
 
+func identifierKeyRefusal*(enc: ChainIdentifierEncoding,
+                           kind, identifier: string): string =
+  ## Why `identifier` is not a well-formed `kind` of a chain declaring `enc`, or
+  ## `""` when it is: its payload (`identifierPayload`, the part `shardKeyFor`
+  ## slices) must be non-empty and every character of it in the encoding's declared
+  ## alphabet.
+  ##
+  ## `shardKeyFor` keys whatever it is handed — `0xnot-hex` gets the shard `not-`,
+  ## `ab/cd` a path with a segment more — because a producer only ever hands it an
+  ## id the chain itself issued. A READER that judges ids a published tree states
+  ## (the served-trees check, SEC-962) asks here first, so a malformed id is
+  ## refused rather than keyed where no object can be. It raises where
+  ## `encodingFor` does.
+  let token = enc.encodingFor(kind)
+  let payload = identifierPayload(token, identifier)
+  if payload.len == 0:
+    return "it has no payload in its chain's " & token & " encoding"
+  let alphabet = identifierEncodingRule(token).alphabet
+  for c in payload:
+    if c notin alphabet:
+      return "it is not well formed in its chain's " & token &
+        " encoding (a character outside its alphabet)"
+  ""
+
 # ── THE PATHS WHOSE TWO SEGMENTS HAVE TO AGREE ──────────────────────────────
 #
 # THEY ARE HERE, IN THE CONTRACT, AND NOT ONLY IN THE CLIENT SDK — and the reason
@@ -199,6 +223,10 @@ func traceSelectionPath*(chain, traceSelectionVersion, txHash: string,
     shardKeyFor(enc, KindTransaction, txHash) & "/" &
     identifierKeyForm(enc, KindTransaction, txHash) & ".json"
 
+func traceRecordsDir*(chain: string): string =
+  ## The folder of all versions of the chain's trace records (`traceSelectionPath`).
+  "d/" & chain & "/ts"
+
 func addressIndexPath*(chain, generation, address: string,
                        enc: ChainIdentifierEncoding): string =
   "d/" & chain & "/g/" & generation & "/addr/" &
@@ -226,7 +254,8 @@ func blockIndexShardPath*(chain, generation: string, epoch: int): string =
   "d/" & chain & "/g/" & generation & "/blocks/" & $epoch & ".json"
 
 func txStateShardPath*(chain, generation: string, epoch: int): string =
-  ## `{"chain", "epoch", "states": {<tx key form>: {"canonical", "finality"}}}` for the
+  ## `{"chain", "epoch", "states": {<tx key form>: {"canonical", "finality",
+  ## "inclusion": {"block", "height", "index"}, …}}}` for the
   ## transactions of blocks in `epoch`. Replaces one `txStatePath` object per transaction
   ## for chains ordered by block height.
   "d/" & chain & "/g/" & generation & "/txstate/e" & $epoch & ".json"
@@ -247,6 +276,15 @@ func txStateShardEpoch*(path: string): int =
     if c notin {'0'..'9'}: return -1
   parseInt(digits)
 
+func nearestEpochs*(listed: seq[int], epoch: int): seq[int] =
+  ## `listed`, nearest to `epoch` first: the order in which a transaction's state is
+  ## looked for. Its facts are never rewritten, so they can state the height a
+  ## reorganisation took it from; the state is then with the height it has now.
+  result = listed
+  result.sort(proc (a, b: int): int =
+    result = cmp(abs(a - epoch), abs(b - epoch))
+    if result == 0: result = cmp(b, a))
+
 func genScopedSuffix*(path: string): string =
   ## `d/<chain>/g/<gen>/<suffix>` → `<suffix>`; "" when the path is not generation-scoped.
   let parts = path.split('/')
@@ -266,6 +304,21 @@ func addressSegmentPath*(chain, address, segment: string,
                          enc: ChainIdentifierEncoding): string =
   "d/" & chain & "/seg/" & shardKeyFor(enc, KindAddress, address) & "/" &
     identifierKeyForm(enc, KindAddress, address) & "/" & segment & ".json"
+
+const SegmentDigestWidth* = 32
+  ## Hex digits of the content hash in an address segment's name (Static-Site-Architecture §2.2).
+
+func addressSegmentName*(path: string): tuple[blocks, digest: string] =
+  ## What a segment's PUBLISHED path says: its block range `from-to`, and the content hash in
+  ## its name, "" for a name of the older form `from-to.json`. The range is the cursor in the
+  ## page's URL; the object itself is found by the path the generation lists, never by a range.
+  var name = path[path.rfind('/') + 1 .. ^1]
+  if name.endsWith(".json"): name.setLen(name.len - 5)
+  let cut = name.rfind('-')
+  if cut > 0 and name.len - cut - 1 == SegmentDigestWidth and '-' in name[0 ..< cut] and
+     name[cut + 1 .. ^1].allCharsInSet({'0'..'9', 'a'..'f'}):
+    (name[0 ..< cut], name[cut + 1 .. ^1])
+  else: (name, "")
 
 func blockPath*(chain, blockHash: string,
                 enc: ChainIdentifierEncoding): string =

@@ -141,10 +141,12 @@ type
     akNotAttempted  ## it could have been had; this run did not get it
     akStranded      ## it could have been had, and the network that would serve
                     ## the repair has since been retired
+    akOnItsWay      ## replayed and recorded; the trace file has not arrived yet
+    akReplaced      ## it has no trace, and its block is no longer on the chain
     akUnstated      ## a member this build does not recognise — claim nothing
 
 func absenceKind*(refusalReason: string; networkRetired: bool): AbsenceKind =
-  ## Which of the four an `absent` execution is, from its published member AND
+  ## Which of these an `absent` execution is, from its published member AND
   ## whether the chain's upstream still exists.
   ##
   ## ## `networkRetired` IS REQUIRED AND HAS NO DEFAULT
@@ -185,6 +187,10 @@ func absenceKind*(refusalReason: string; networkRetired: bool): AbsenceKind =
   ## not hold. Guessing `permanent` there would be the confident wrong answer;
   ## guessing `repairable` would promise a trace nobody has evidence for.
   if refusalReason.len == 0: return akUnobservable
+  # BEFORE THE RETIRED NETWORK IS ASKED ABOUT: the replay is finished, so nothing is
+  # needed from the network any more (Static-Site-Architecture §2.3a).
+  if refusalReason == "trace-pending": return akOnItsWay
+  if refusalReason == "block-replaced": return akReplaced     # `entities.withdrawPromise`
   case refusalReasonDurability(refusalReason)
   of "permanent": akUnobservable
   of "repairable":
@@ -226,6 +232,8 @@ proc availabilityLabel*(a: TraceAvailability; refusalReason: string;
     # network is gone. So this falls back to the vocabulary that stays true, and
     # the NOTE carries the why, which is a DIFFERENT why from akUnobservable's.
     of akStranded: "Not observable"
+    of akOnItsWay: "Trace on its way"
+    of akReplaced: "No trace shown"
     of akUnstated: "No trace published"
   of taDivergent: "Debug (divergent)"
 
@@ -393,6 +401,8 @@ proc availabilityState*(a: TraceAvailability; refusalReason: string;
     # network is gone. So this falls back to the vocabulary that stays true, and
     # the NOTE carries the why, which is a DIFFERENT why from akUnobservable's.
     of akStranded: "Not observable"
+    of akOnItsWay: "Trace on its way"
+    of akReplaced: "No trace shown"
     of akUnstated: "No trace published"
   of taDivergent: "Divergent"
 
@@ -605,6 +615,10 @@ proc availabilityNote*(a: TraceAvailability; refusalReason: string;
     # though the producer had misreported its own refusal.
     of akStranded:
       "No trace was produced for this execution, and none can be now: what stopped it was on our side, but the network that would serve the repair has since been retired. The published reason states what this run did not do — it was written while that repair was still possible."
+    of akOnItsWay:
+      "This execution was replayed and its trace is recorded. The trace file is on its way to this site, and a later update adds it."
+    of akReplaced:
+      "The block that held this transaction is no longer on the chain, so no trace is shown for it here."
     of akUnstated:
       "No trace is published for this execution. The published reason states why; this build does not recognise its id, so it makes no claim about whether one can be had."
   of taUnsupported:
@@ -622,18 +636,12 @@ proc availabilityNote*(a: TraceAvailability; refusalReason: string;
 # hide every partially-debuggable transaction behind the same word as a
 # completely opaque one.
 #
-# **Two, and it survives even for a single-contract transaction:
-# `artifactHash` does not commit to source text.** What the three acceptance
-# checks prove is that the BYTECODE which ran is the bytecode in the artifact —
-# `computeArtifactHash` equals the class's `artifactHash`, `public_dispatch` is
-# byte-equal to `packedBytecode`, the class id recomputes. `debug_symbols` and
-# `file_map` are inside the artifact but outside the commitment, so an artifact
-# with every source location rewritten passes all three; that was demonstrated
-# rather than reasoned about. A published decoy makes the same point from the
-# other side: an npm release ships bytecode byte-identical to a deployed class
-# under a DIFFERENT artifact hash with DIFFERENT debug symbols, which a
-# bytecode-only check accepts and which then produces real-looking line numbers
-# out of a different compilation.
+# **Two, and it holds even for a single-contract transaction: the three
+# acceptance checks are about the bytecode.** They establish that the BYTECODE
+# which ran is the bytecode in the artifact — `computeArtifactHash` equals the
+# class's `artifactHash`, `public_dispatch` is byte-equal to `packedBytecode`,
+# the class id recomputes. Whether a class's source text and debug information
+# are shown is decided separately, once per class (SEC-962).
 #
 # So the honest sentence is "source was distributed for this code and it proves
 # out against the chain's commitment to the artifact", which is `available`. The
@@ -674,14 +682,19 @@ proc sourcesState*(v: SourceCoverageView): string =
   ## caller re-resolve.
   case v.state
   of scAll, scPartial:
-    if not v.positioned:
+    if v.resolved > 0 and v.withheld == v.resolved:
+      # EVERY RESOLVED CONTRACT IS SHOWN AT THE BYTECODE LEVEL: its bytecode was
+      # proved, and its source is not the package's own (`SourceCoverageView.withheld`).
+      # Whatever the recording positioned, no source is published for it.
+      "Bytecode only"
+    elif not v.positioned:
       # WHAT THE VISITOR WILL GET, said first. The artifact resolved and the
       # source exists; this recording cannot position a single step against it,
       # so the pane will show instructions. Naming the recording — not the
       # source — is what stops the badge promising a view the container has not
       # got. `sourcesNote` carries the rest, including that the source is real.
       "Source not recorded"
-    elif v.state == scAll: "Sources available"
+    elif v.state == scAll and v.withheld == 0: "Sources available"
     else: "Sources partial"
   of scNone:
     # NOT "No sources". The recording steps perfectly; what it lacks is text,
@@ -715,8 +728,8 @@ proc sourcesClass*(v: SourceCoverageView): string =
   ## words stopped making it.
   case v.state
   of scAll, scPartial:
-    if not v.positioned: "muted"
-    elif v.state == scAll: "ok"
+    if not v.positioned or v.withheld == v.resolved: "muted"
+    elif v.state == scAll and v.withheld == 0: "ok"
     else: "warn"
   of scNone, scNoCode, scUnchecked, scUnrecorded: "muted"
 
@@ -761,23 +774,51 @@ proc sourcesNote*(v: SourceCoverageView): string =
     # a reader who has just been told the source is not here does not then need
     # a paragraph about how strongly it was proved. It answers, in order: what
     # you will see, that the source is real, and why it is not on screen.
+    #
+    # FIRST, A TRANSACTION WITHHELD AS A WHOLE: its record does not pin the class
+    # each contract ran (`SourceCoverageView.txWithheld`), so nothing about any
+    # class's source applies to it.
+    if v.txWithheld.len > 0:
+      return "You will see each contract as instructions here, not its source code. " &
+             "This transaction's record does not pin the class each contract ran at " &
+             "its block, so no source or debug information is shown for it."
+    # BUT FIRST THE BYTECODE-ONLY ARM: every resolved contract is withheld, because
+    # its source is not the package's own (`SourceCoverageView.withheld`). It says what
+    # IS checked and why no source is shown, and nothing about the source itself.
+    if v.resolved > 0 and v.withheld == v.resolved:
+      return "You will see each contract as instructions here, not its source code. " &
+             "The bytecode, artifact hash and class ID match the chain. Source is " &
+             "shown only when its records name a release of the protocol contracts " &
+             "package, by version and integrity hash, that this explorer lists, and " &
+             "the source found for this transaction does not."
     if not v.positioned:
       var s = "You will see the contract's instructions here, not its source " &
               "code. The source for this " &
               (if v.contracts == 1: "contract" else: "code") &
-              " has been published and matches what ran on the chain"
+              " has been published"
       if v.origins.len > 0: s.add " (from " & v.origins.join(", ") & ")"
-      s.add ", but this transaction was recorded before that could be checked, " &
+      # WHAT THE CHAIN BACKS: the acceptance checks bind the bytecode to the
+      # class's artifactHash and class id; whether source text and debug info are
+      # shown is decided per class (the comment above sourcesState).
+      s.add ". Its bytecode, artifact hash and class ID match the chain; its " &
+            "source text and debug information are not checked against it. " &
+            "This transaction was recorded before its source was resolved, " &
             "so its steps are not linked to any source lines. Nothing here can " &
             "be re-recorded: Aztec stops serving a transaction's contents soon " &
             "after it settles."
       return s
+    # WHAT IS SHOWN is the resolved contracts less the withheld ones, so a resolved
+    # contract shown at the bytecode level counts with the rest, not with the source.
+    let shown = v.resolved - v.withheld
+    let everyShown = v.state == scAll and v.withheld == 0
     var s =
-      (if v.state == scAll: "Source code is shown for "
-       else: "Source code is shown for " & $v.resolved & " of the ") &
-      (if v.state == scAll: "every one of the " & $v.contracts else: $v.contracts) &
+      (if everyShown: "Source code is shown for "
+       else: "Source code is shown for " & $shown & " of the ") &
+      (if everyShown: "every one of the " & $v.contracts else: $v.contracts) &
       " contract" & (if v.contracts == 1: "" else: "s") &
-      " this transaction ran. It matches the code that ran on the chain. "
+      " this transaction ran. The bytecode, artifact hash and class ID match " &
+      "the chain; the source text and debug information shown here are not " &
+      "checked against it. "
     if v.origins.len > 0:
       s.add "Published by " & v.origins.join(", ") & ". "
     s.add(
@@ -794,7 +835,7 @@ proc sourcesNote*(v: SourceCoverageView): string =
         "The chain proves the code that ran, not the source text beside it — " &
         "that comes from a single publisher."
       of scNoClaim: "")
-    if v.state == scPartial:
+    if not everyShown:
       s.add " The rest step as instructions."
     s
   of scNone:

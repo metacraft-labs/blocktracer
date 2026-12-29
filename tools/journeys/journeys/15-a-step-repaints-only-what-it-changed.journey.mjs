@@ -247,8 +247,8 @@ async function step(page) {
   // ATTRIBUTED, on a LIVE control, then the Values pane's own terminal state.
   // "`data-step` differs, then three equal reads" was satisfied by a late
   // answer to the previous move, and the three reads by the pending note
-  // standing still (codetracer-pm
-  // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+  // standing still (see
+  // `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
   // A step that is not answered falls through to the readings, as before.
   await gestureAnswered(page, () => page.click('[data-action="step-forward"]'), {
     url: false,
@@ -303,8 +303,8 @@ export async function run({ browser, site, j }) {
     // (`mountSharedPanes` mounts it only once it has live rows or was served
     // none; measured: `#pane-eventlog .livemount` absent after 45 s). Then the
     // writes must have stopped — a baseline for the negative windows, taken
-    // only after every precondition above holds. codetracer-pm
-    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md.
+    // only after every precondition above holds. See
+    // `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT".
     const mountedCalltrace = live.settled && (await waitForSharedView(page, SHARED_CALLTRACE));
     const mountedState = live.settled && (await waitForSharedView(page, SHARED_STATE));
     if (live.settled) {

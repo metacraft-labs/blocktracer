@@ -38,6 +38,13 @@ import { dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 
 import { SNAPSHOT_OUTCOMES } from './snapshot-format.mjs';
+import * as aztecFacts from './producer-facts.mjs';
+import * as ethFacts from './eth-producer-facts.mjs';
+import * as starknetFacts from './starknet-producer-facts.mjs';
+import * as solanaFacts from './solana-producer-facts.mjs';
+import * as flowFacts from './flow-producer-facts.mjs';
+import * as suiFacts from './sui-producer-facts.mjs';
+import * as aptosFacts from './aptos-producer-facts.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 
@@ -78,6 +85,132 @@ const asRanges = (ws) => ws.map(([f, t]) => `${f}-${t}`).join(',');
 export const sameWindows = (a, b) => asRanges(a) === asRanges(b);
 
 const round1 = (x) => Math.round(x * 1000) / 10;
+
+// ── one chain per reading ───────────────────────────────────────────────────────────────
+//
+// A yield figure is about ONE chain. Two chains of one family — Sui and Aptos both run Move
+// — differ in tracer, endpoint retention, era boundaries and prestate source, so a figure
+// pooled over both is an average neither chain has. It is the single-aggregate failure
+// `Y-PER-WINDOW-PUBLISHED` refuses between two windows, one level up, and `Y-ONE-CHAIN`
+// refuses it.
+//
+// THE TOKENS THAT ARE NOT CHAINS ARE READ FROM THE PRODUCERS, not listed here. Each
+// producer's facts module is where its family (`IDENTITY.family`, carried onto the
+// registry row), its instruction set (`INSTRUCTION_SET`, published as `provenance.vm`) and
+// its recorder id are declared. A list in this file would be a second copy that a new
+// family could be missing from. Of the families, only Move is declared through
+// `IDENTITY` today, which is why `evm` reaches the set as Ethereum's instruction set
+// rather than as a family.
+const PRODUCER_FACTS = Object.freeze([aztecFacts, ethFacts, starknetFacts, solanaFacts,
+                                      flowFacts, suiFacts, aptosFacts]);
+
+/** Every token a producer declares as a family, an instruction set or a recorder id. A
+ *  reading keyed by one of these names a group of chains or a VM, never a chain. */
+export const NOT_A_CHAIN = Object.freeze([...new Set(PRODUCER_FACTS.flatMap((f) => [
+  f.IDENTITY?.family, f.INSTRUCTION_SET, f.RECORDER?.id,
+]).filter((t) => typeof t === 'string' && t.length > 0))].sort());
+
+/** Family → the chain slugs whose producers declare it, for the producers that declare
+ *  both a `CHAIN_SLUG` and an `IDENTITY.family`. This is what "reported per chain" is
+ *  checked against: every member must be reported on its own, or reported as having no
+ *  figure. */
+export const FAMILY_MEMBERS = Object.freeze(PRODUCER_FACTS.reduce((acc, f) => {
+  const fam = f.IDENTITY?.family;
+  if (typeof fam === 'string' && typeof f.CHAIN_SLUG === 'string') {
+    acc[fam] = [...(acc[fam] ?? []), f.CHAIN_SLUG].sort();
+  }
+  return acc;
+}, {}));
+
+/** The keys a reading may be filed under, each declared by the producer that captures that
+ *  chain: a facts module's `YIELD_KEY` where it has one, else its `CHAIN_SLUG`; the EVM
+ *  instances' `pinned` keys; and the Aztec deployments `chain-identity.json` records. A key
+ *  that is shaped like a chain and declared by no producer — `suiaptos`, `move-chains` — is
+ *  a figure nobody captures as one chain, so planting a pinned entry under it admits
+ *  nothing. */
+export const DECLARED_CHAIN_KEYS = Object.freeze([...new Set([
+  ...PRODUCER_FACTS.map((f) => f.YIELD_KEY ?? f.CHAIN_SLUG),
+  ...Object.values(ethFacts.EVM_INSTANCES ?? {}).map((i) => i.pinned),
+  ...Object.keys(JSON.parse(readFileSync(join(HERE, '..', 'chain-identity.json'), 'utf8'))
+    .chains ?? {}),
+].filter((t) => typeof t === 'string' && t.length > 0))].sort());
+
+/** One chain slug: lowercase words joined by single hyphens. A `+`, `,`, `/` or space is
+ *  how a key joining several chains is spelt, and none of them is admitted. */
+const CHAIN_SLUG_SHAPE = /^[a-z0-9]+(?:-[a-z0-9]+)*$/;
+
+/**
+ * The `Y-ONE-CHAIN` findings for one reading: why its key does not name exactly one chain,
+ * or an empty list. Applied before the pinned lookup, so that a method which one day pinned
+ * a `move` entry would still not admit a `move` reading.
+ */
+export function chainKeyFindings(doc) {
+  const out = [];
+  const chain = doc?.chain;
+  if (typeof chain !== 'string' || chain.length === 0) {
+    out.push(`the reading names no chain (${JSON.stringify(chain ?? null)}), so its figure `
+      + `belongs to nothing and could be quoted for any chain`);
+    return out;
+  }
+  if (!CHAIN_SLUG_SHAPE.test(chain)) {
+    out.push(`the reading's chain ${JSON.stringify(chain)} is not one chain slug. A key `
+      + `joining several names is a figure aggregated over several chains`);
+  }
+  if (NOT_A_CHAIN.includes(chain)) {
+    const members = FAMILY_MEMBERS[chain];
+    out.push(`the reading's chain ${JSON.stringify(chain)} is a family, VM or recorder `
+      + `token that a producer declares, not a chain`
+      + (members ? `. Its chains [${members.join(', ')}] are each reported on their own` : ''));
+  }
+  if (CHAIN_SLUG_SHAPE.test(chain) && !NOT_A_CHAIN.includes(chain)
+      && !DECLARED_CHAIN_KEYS.includes(chain)) {
+    out.push(`the reading's chain ${JSON.stringify(chain)} is declared by no producer as a `
+      + `chain it captures (declared: ${DECLARED_CHAIN_KEYS.join(', ')}), so nothing says it `
+      + `is one chain rather than a name given to several`);
+  }
+  if (doc.chains !== undefined) {
+    out.push(`the reading carries a \`chains\` member (${JSON.stringify(doc.chains)}). `
+      + `A reading is over one chain, named by \`chain\``);
+  }
+  for (const w of Array.isArray(doc.windows) ? doc.windows : []) {
+    if (w?.chain !== undefined && w.chain !== chain) {
+      out.push(`window ${w.from}-${w.to} names chain ${JSON.stringify(w.chain)} in a reading `
+        + `over ${JSON.stringify(chain)}, so the reading pools two chains' windows`);
+    }
+  }
+  return out;
+}
+
+/**
+ * The published figure for each chain of a family, from the readings given: the reading
+ * keyed by EXACTLY that chain's slug, or `figure: null` with the status `no-figure`. A
+ * member with no reading gets no figure. It never inherits a sibling's, because a family
+ * figure is what `Y-ONE-CHAIN` refuses.
+ *
+ * @param {string} family
+ * @param {Array<{path: string, doc: object}>} readings  every published reading
+ * @returns {Array<{chain, status, figure, path, problems}>}
+ */
+export function familyYieldReport(family, readings) {
+  const members = FAMILY_MEMBERS[family] ?? [];
+  return members.map((chain) => {
+    const mine = readings.filter((r) => r.doc?.chain === chain);
+    if (mine.length === 0) {
+      return { chain, status: 'no-figure', figure: null, path: null,
+               problems: [], statement: `${chain}: no yield figure is published yet` };
+    }
+    const problems = mine.length > 1
+      ? [`${mine.length} readings are keyed ${chain}: ${mine.map((r) => r.path).join(', ')}`]
+      : [];
+    const figure = mine[0].doc?.yield?.tracedOverAllTransactions;
+    if (typeof figure !== 'number') problems.push(`${mine[0].path} publishes no `
+      + '`yield.tracedOverAllTransactions`');
+    return { chain, status: problems.length ? 'invalid' : 'figure',
+             figure: typeof figure === 'number' ? figure : null, path: mine[0].path, problems,
+             statement: `${chain}: ${figure}% of ${mine[0].doc?.totals?.transactions} `
+               + `transactions traced (${mine[0].path})` };
+  });
+}
 
 // ── enumerating a snapshot over absolute ranges ────────────────────────────────────────
 
@@ -166,7 +299,15 @@ export function checkReading(doc, method) {
     return { findings, notMeasured, windows: [], chain };
   }
 
-  const pinned = chain === null ? null : pinnedFor(chain, method);
+  // ── Y-ONE-CHAIN: independent of the pinned lookup, so a pinned `move` entry admits
+  // nothing. The rules below still run on a string key, so a pooled reading that is
+  // otherwise well-formed is refused by THIS rule and is seen to be.
+  for (const d of chainKeyFindings(doc)) fin(findings, 'Y-ONE-CHAIN', d);
+  if (typeof chain !== 'string' || chain.length === 0) {
+    return { findings, notMeasured, windows: [], chain };
+  }
+
+  const pinned = pinnedFor(chain, method);
   if (!pinned) {
     fin(findings, 'Y-WINDOWS-PINNED', `chain ${JSON.stringify(chain)} has no pinned entry `
       + `in the method, so its windows were not pinned before it measured and a re-run has `

@@ -169,7 +169,7 @@ let
   # so no preceding transaction is replayed and the transcript is 24 calls. Picked from the
   # CXP-EVM-5 window of that block, where it was recorded and matched its receipt; the
   # small shape is deliberate, because a 30k-step EVM trace is slow in the hydrated debug
-  # page (codetracer-pm issues/2026-11-26-large-evm-recordings-cannot-be-debugged-…).
+  # page (a known limit of debugging large EVM recordings).
   sepoliaCaptureTree = captureTreeFor {
     slug = "ethereum-sepolia";
     tx = "0xd1cb815416be0a366e436cfba12bc145610fac1a635d29d85147252ea4fdcc97";

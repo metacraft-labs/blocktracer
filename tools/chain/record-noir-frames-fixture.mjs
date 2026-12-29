@@ -47,7 +47,7 @@
 // 0x8c2fb2a68a3d362ab1de99e06f83f8903160bbd9 at rollupVersion 2914217885 and
 // tip 8150, against the capture's 0xd73a91bd… / 1821665230 / tip 67058. The
 // whole deployment is gone from the node and the store is the only surviving
-// source. `Chain-Ingestion.milestones.org` ING-4 predicted exactly this and
+// source. ING-4 predicted exactly this and
 // this is its control, run.
 //
 // ── SO WHY DOES THIS FIXTURE STILL EXIST? ───────────────────────────────────
@@ -147,9 +147,9 @@
 
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs';
 import { createHash } from 'node:crypto';
-import { inflateRawSync } from 'node:zlib';
 import { join, resolve } from 'node:path';
 import process from 'node:process';
+import { decodeSoleDebugInfo } from './lib/release-rederive.mjs';
 
 const argv = process.argv.slice(2);
 const arg = (name, fallback) => {
@@ -181,9 +181,9 @@ const artifact = JSON.parse(readFileSync(ARTIFACT, 'utf8'));
 const dispatch = artifact.functions.find((f) => f.name === 'public_dispatch');
 if (!dispatch) throw new Error(`${ARTIFACT} has no public_dispatch function`);
 const bytecode = Buffer.from(dispatch.bytecode, 'base64');
-const debugInfo = JSON.parse(
-  inflateRawSync(Buffer.from(dispatch.debug_symbols, 'base64')).toString('utf8'),
-).debug_infos[0];
+// Exactly one `debug_infos` entry, or a throw naming `debug-infos-count`: the rule the
+// runtime and the digest apply (`lib/release-rederive.mjs` `decodeSoleDebugInfo`).
+const debugInfo = decodeSoleDebugInfo(dispatch.debug_symbols);
 
 const files = new Map();
 for (const [id, entry] of Object.entries(artifact.file_map ?? {})) {

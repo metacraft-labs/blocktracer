@@ -7,7 +7,7 @@
     "bash",
     "tools/chain/eth-capture.sh",
     "--recorder",
-    "/tmp/claude-1000/-home-zahary-m-bt-evm/f9079af8-6190-4647-9896-275f1135b0a2/scratchpad/evm-recorder-pinned/bin/codetracer-evm-recorder",
+    "<local>/codetracer-evm-recorder",
     "--recorder-commit",
     "dc516fdab3933bcdef877c51a44b0718fbcc1198",
     "--tx",

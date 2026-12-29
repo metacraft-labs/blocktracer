@@ -55,7 +55,8 @@
 import { createServer } from 'node:http';
 import { createHash } from 'node:crypto';
 import { mkdirSync, readFileSync, writeFileSync, readdirSync } from 'node:fs';
-import { join } from 'node:path';
+import { join, dirname, resolve, relative, basename, isAbsolute } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 /** Transcript format version. Bumped when the on-disk shape changes. */
 export const TRANSCRIPT_VERSION = 1;
@@ -332,6 +333,41 @@ export async function startTranscriptServer(options) {
   };
 }
 
+/** The checkout this module lives in: `tools/chain/lib/` is three levels below it. */
+const REPO_ROOT = resolve(dirname(fileURLToPath(import.meta.url)), '..', '..', '..');
+
+/**
+ * Rewrite an argv so a committed manifest names no machine-local path.
+ *
+ * The manifest records the command a transcript was recorded under, and that command names
+ * local binaries by absolute path (`--recorder /…/codetracer-evm-recorder`). Committed
+ * verbatim, it would carry one machine's directory layout and nothing a reader on another
+ * machine could use. So each argument that is an absolute path, or a `--flag=<absolute
+ * path>`, is rewritten:
+ *
+ *   * inside the checkout: the path relative to the checkout root, which every clone shares;
+ *   * anywhere else (a home directory, a sibling checkout, a cache): `<local>/<basename>`,
+ *     which keeps the one part that says WHAT was run and drops WHERE it was on that host.
+ *
+ * Arguments that are not absolute paths (flags, hashes, URLs, `{{RPC}}`, relative paths)
+ * are returned unchanged. `repoRoot` is a parameter so a test can name its own checkout.
+ */
+export function placeholderLocalPaths(argv, { repoRoot = REPO_ROOT } = {}) {
+  const rewrite = (p) => {
+    if (!isAbsolute(p)) return p;
+    const rel = relative(repoRoot, p);
+    if (rel === '') return '.';
+    if (!rel.startsWith('..') && !isAbsolute(rel)) return rel;
+    return `<local>/${basename(p)}`;
+  };
+  return argv.map((arg) => {
+    if (typeof arg !== 'string') return arg;
+    const eq = arg.indexOf('=');
+    if (arg.startsWith('-') && eq > 0) return `${arg.slice(0, eq + 1)}${rewrite(arg.slice(eq + 1))}`;
+    return rewrite(arg);
+  });
+}
+
 /**
  * Write a recorded conversation to `dir` as a transcript.
  *
@@ -365,6 +401,9 @@ export function writeTranscript(dir, recorded, meta) {
   const manifest = {
     version: TRANSCRIPT_VERSION,
     ...meta,
+    // The writer owns this rule rather than each caller: no command a manifest records
+    // may name a machine-local path (see `placeholderLocalPaths`).
+    ...(Array.isArray(meta?.command) ? { command: placeholderLocalPaths(meta.command) } : {}),
     totals: {
       calls: calls.length,
       bytes: calls.reduce((n, c) => n + c.bytes, 0),

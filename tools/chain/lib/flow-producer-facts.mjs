@@ -26,10 +26,20 @@ export const PRESTATE_STRATEGY = 'replay-preceding';
  * (Recorder-Flow CXP-FLOW-1; `tools/chain/flow-floor-census.mjs` measures which still do).
  * The reader's generic sentence would read as the start of the chain's history.
  */
-export const reachReasonFor = (probe) => `the access node this capture read (${probe.accessNode}) `
+export const reachReasonFor = (probe) => `the access node this capture read `
   + `serves state only from its own spork's root, block ${probe.floor}, and refuses the block `
   + 'below it. That is the node\'s retention, an operational limit: earlier sporks are served '
   + 'only by their own nodes, so it is not where the chain\'s history begins';
+
+/**
+ * `provenance.floorProbe` as PUBLISHED: the probe's measurements without the node it asked. The
+ * access node's host is never published (Chain-Data-Ingestion §4.9), in the probe or in the
+ * reachReason sentence above; its heights, version and verdict are.
+ */
+export const publishedFloorProbe = (probe) => {
+  const { accessNode, ...rest } = probe ?? {};
+  return rest;
+};
 
 /**
  * `provenance.verification` — what each trace is checked against, where its source comes
@@ -87,6 +97,15 @@ export const CALLTRACE_STREAM_SCHEMA = 'cadence-call-frames/1';
  * one job of this token is to say how a program is read.
  */
 export const INSTRUCTION_SET = 'cadence-ast';
+
+/**
+ * The key this chain's yield readings and its pinned entry in `tools/chain/yield-method.json`
+ * are filed under. `flow` and not the registry slug `flow-mainnet`, because the pinned entry
+ * was committed under `flow` before any reading was taken, and a pinned key is not renamed
+ * after the fact. `lib/yield.mjs` admits a reading only under a key a producer declares, so
+ * this is the declaration that admits Flow's.
+ */
+export const YIELD_KEY = 'flow';
 
 /** `transactions[].executions` — one transaction, one execution. */
 // DEL-7: the one `*ForRow` helper all five chains had byte-identically (5 definitions,

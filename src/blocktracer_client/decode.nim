@@ -2,7 +2,7 @@
 ##
 ## `blocktracer/contract/model.nim` defines the types and their `toJson`
 ## (the producer half). This module is the exact inverse, and it is the reason
-## [Client-SDK.md](../../../codetracer-specs/BlockTracer/Client-SDK.md) §4 can
+## the Client SDK specification (§4) can
 ## call this package "the contract's consumer-side reference implementation":
 ## M5b's validator checks that a *producer* emitted conformant bytes; this
 ## checks that those bytes read back into the same typed model, on the far side
@@ -252,6 +252,7 @@ proc decodeGenerationRoot*(n: JsonNode): GenerationRoot =
   result.chain = reqStr(n, "chain", what)
   result.generation = reqStr(n, "generation", what)
   result.traceSelectionVersion = reqStr(n, "traceSelectionVersion", what)
+  result.artifactSchemaVersion = n{"artifactSchemaVersion"}.getInt
   let maps = req(n, "maps", what)
   result.summaryPath = optStr(maps, "summary")
   result.heightPaths = strSeq(maps{"height"})

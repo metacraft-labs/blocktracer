@@ -91,6 +91,8 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { dirname, join, resolve } from "node:path";
 import { hostname, cpus, loadavg } from "node:os";
 
+import { bundleKeysIn } from "../capture/lib/hydration-bundle.mjs";
+
 // ── IS THIS FILE BEING RUN, OR MERELY LOADED? ─────────────────────────────
 //
 // It writes to real product source, so the two must not be the same thing.
@@ -170,8 +172,9 @@ const ARMS = [
       " see it because their fixture supplied the position they then asserted back." +
       " RE-AIMED 2026-11-27, from `demo_session.nim`'s `focus(pane, posPath, posLine)`" +
       " to the rule that decides which document panel is on screen. The old mutation" +
-      " set the pane's ACTIVE document to the manifest. Since a429545f (codetracer-pm" +
-      " #103) only the active document carries rows; every other panel is a" +
+      " set the pane's ACTIVE document to the manifest. Since a429545f (which keeps" +
+      " pages under the host's per-file limit) only the active document carries" +
+      " rows; every other panel is a" +
       " `.srclazy` placeholder drawn when it is opened. So the mutation also took" +
       " every row of the positioned file off the page, the `.fv` value chips with" +
       " them, and `lib/corpus.mjs`'s `hasRecordedValues` is read off those chips." +
@@ -491,10 +494,10 @@ const ARMS = [
   // `client/hydrate/live_origin.nim` to offer an origin control on every row
   // that had a summary. That file was removed when the live session became the
   // Embed SDK's DebuggerSession (0f412a6), and the State pane became CodeTracer's
-  // shared view (7ffa280), which badges EVERY summarized row by specification:
-  // codetracer-pm `spec/GUI/Debugging-Features/Value-Origin-Tracking.md`
-  // §3.2.1, "Every variable row in the Variable State Pane carries a compact
-  // inline origin badge", with a question-mark glyph for `UnknownSource`. The
+  // shared view (7ffa280), which badges EVERY summarized row by design:
+  // CodeTracer's value-origin tracking gives every variable row in the State
+  // pane a compact inline origin badge, with a question-mark glyph for
+  // `UnknownSource`. The
   // defect this arm planted is now the specified behaviour, so there is nothing
   // to mutate toward it. What the journey still guards — that no badge CLAIMS an
   // origin where none could be classified — is asserted by journey 07's
@@ -770,7 +773,7 @@ const ARMS = [
       " that lookup. The two failure modes are not the same and this arm may" +
       " not pretend they are.",
     file: join(CLIENT, "hydrate", "hydrate.nim"),
-    find: `    (attr(doc, "data-path"), intAttr(row, "data-line"))`,
+    find: `    (reservedAttr(doc, "data-path"), intAttr(row, "data-line"))`,
     replace: `    ("not-a-file-in-this-trace.nr", intAttr(row, "data-line"))`,
     journey: "continuing-stops-at-a-breakpoint",
     assertion: "continuing forward stops at least three times",
@@ -971,33 +974,33 @@ const ARMS = [
     // three times and `find` demands exactly one occurrence. Spanning the
     // branch is also what makes the mutation honest: see the note above.
     find: `      ui:
-        summary(class = cls, \`data-step\` = $f.step, \`data-anchor\` = f.anchor,
-                title = tip, \`data-module\` = f.module):
+        summary(class = cls, \`data-step\` = $f.step, \`data-anchor\` = encodeReservedAttr(f.anchor),
+                title = tip, \`data-module\` = encodeReservedAttr(f.module)):
           raw frameCells(f)
     elif f.href.len > 0:
       ui:
         a(class = cls, href = f.href, \`data-step\` = $f.step,
-          \`data-anchor\` = f.anchor, title = tip,
-          \`data-module\` = f.module):
+          \`data-anchor\` = encodeReservedAttr(f.anchor), title = tip,
+          \`data-module\` = encodeReservedAttr(f.module)):
           raw frameCells(f)
     else:
       ui:
-        tdiv(class = cls, \`data-step\` = $f.step, \`data-anchor\` = f.anchor,
-             title = tip, \`data-module\` = f.module):
+        tdiv(class = cls, \`data-step\` = $f.step, \`data-anchor\` = encodeReservedAttr(f.anchor),
+             title = tip, \`data-module\` = encodeReservedAttr(f.module)):
           raw frameCells(f)`,
     replace: `      ui:
-        summary(class = cls, \`data-step\` = $f.step, \`data-anchor\` = f.anchor,
+        summary(class = cls, \`data-step\` = $f.step, \`data-anchor\` = encodeReservedAttr(f.anchor),
                 title = tip, \`data-module\` = ""):
           raw frameCells(f)
     elif f.href.len > 0:
       ui:
         a(class = cls, href = f.href, \`data-step\` = $f.step,
-          \`data-anchor\` = f.anchor, title = tip,
+          \`data-anchor\` = encodeReservedAttr(f.anchor), title = tip,
           \`data-module\` = ""):
           raw frameCells(f)
     else:
       ui:
-        tdiv(class = cls, \`data-step\` = $f.step, \`data-anchor\` = f.anchor,
+        tdiv(class = cls, \`data-step\` = $f.step, \`data-anchor\` = encodeReservedAttr(f.anchor),
              title = tip, \`data-module\` = ""):
           raw frameCells(f)`,
     journey: "call-trace-names-its-frames-in-full",
@@ -1102,12 +1105,11 @@ const ARMS = [
     why:
       "Stop painting the handle under the pointer, so it only moves when a seek is" +
       " answered. The session still ends up exactly where it was dropped — every" +
-      " landing assertion stays green — and the control becomes unusable, because" +
-      " on a real chain capture a seek takes about 2.1 s and the handle spends the" +
-      " whole gesture two seconds behind the hand. Aimed at the REAL arm because" +
-      " that is where the lag is large enough to be a fact rather than a" +
-      " stopwatch argument, and because it is the arm that proves the mid-drag" +
-      " reading is doing work no post-release reading could do.",
+      " landing assertion stays green — and the handle spends the gesture behind" +
+      " the hand by as long as a seek takes. Aimed at the REAL arm because the" +
+      " journey keeps that arm's seeks from the engine until the reading is taken," +
+      " so the lag is a fact on a fast engine too: the arm survived when it was left" +
+      " to a slow one and the engine became quick.",
     file: join(CLIENT, "hydrate", "hydrate.nim"),
     find: `  let track = ui.controls.querySelector(".dctl")
   if track == nil: return
@@ -1580,6 +1582,43 @@ const ARMS = [
     assertion: "opening the file list moves neither the source nor the row it opened from",
   },
   {
+    id: "LR1/a-page-without-source-asks-for-the-values-beside-the-lines",
+    why:
+      "Ask the engine for `ct/load-flow` on every page again, which is what this" +
+      " route did until a 21,014-step recording took 20 s per step. The answer is" +
+      " dropped on a page without source, so nothing on screen changes: only a" +
+      " journey that watches the requests can tell.",
+    file: join(CLIENT, "src", "debugger", "session_view.nim"),
+    find: "  sourceIsPublished and totalSteps <= InlineValuesMaxSteps",
+    replace: "  true",
+    journey: "a-step-in-a-long-recording-stays-fast",
+    assertion: "a page that shows no source never asks for the values beside the lines",
+  },
+  {
+    id: "LR2/the-engine-logs-again",
+    why:
+      "Start the worker with its console untouched. The session works and shows" +
+      " the same; the engine writes 63,229 lines while it opens this recording.",
+    file: join(CLIENT, "hydrate", "engine_transport.nim"),
+    find: '"console[k] = () => {};\\n" +',
+    replace: '"void 0;\\n" +',
+    journey: "a-step-in-a-long-recording-stays-fast",
+    assertion: "the engine's own log is off",
+  },
+  {
+    id: "LR3/the-script-starts-its-own-idea-of-the-engine",
+    why:
+      "Ignore the engine address the page carries and use the one the script was" +
+      " built with. On every page that names the same address nothing changes; a" +
+      " page rendered with an engine under its own hash starts another engine, or" +
+      " none.",
+    file: join(CLIENT, "hydrate", "hydrate.nim"),
+    find: '  result.engineBase = attr(ui.root, "data-replay-engine")',
+    replace: '  result.engineBase = ""',
+    journey: "a-step-in-a-long-recording-stays-fast",
+    assertion: "the script starts the engine its page names, and no other",
+  },
+  {
     id: "FJ1/the-landing-forgets-which-frame-it-resolved",
     why:
       "Discard the frame `resolveLanding` identified, keeping the coordinate —" +
@@ -1609,8 +1648,8 @@ const ARMS = [
       " present, correct and unread once already; if it is reintroduced and then" +
       " discarded again, this is what notices.",
     file: join(CLIENT, "src", "components", "debugger.nim"),
-    find: "        tdiv(class = cls, `data-step` = $f.step, `data-anchor` = f.anchor,\n             title = tip, `data-module` = f.module):",
-    replace: "        tdiv(class = cls, `data-step` = $f.step, `data-anchor` = \"\",\n             title = tip, `data-module` = f.module):",
+    find: "        tdiv(class = cls, `data-step` = $f.step, `data-anchor` = encodeReservedAttr(f.anchor),\n             title = tip, `data-module` = encodeReservedAttr(f.module)):",
+    replace: "        tdiv(class = cls, `data-step` = $f.step, `data-anchor` = \"\",\n             title = tip, `data-module` = encodeReservedAttr(f.module)):",
     journey: "a-link-to-a-frame-arrives-at-that-frame",
     assertion: "every one of them moved the mark off the row an unlinked visit marks",
   },
@@ -1883,8 +1922,8 @@ let queryMode = false;
 // BY MEASURED COST, NOT BY STRIDE, since 2026-12-08. The stride spread the
 // expensive arms but not their COST: at 8 shards its slices ranged from 18 to
 // 58 minutes of median arm time, and shard 5 — K, P, R, Z1, SC3, PH2, FJ2 —
-// was cut off at 150 minutes on two slow runners (codetracer-pm
-// issues/2026-12-08-blocktracer-journeys-bite-shard-5-exceeds-its-150-minute-bound-on-slow-runners-and-z1-does-not-restore-green.md).
+// was cut off at 150 minutes on two slow runners, over the bound a shard is
+// given.
 // Now each arm carries its median seconds from `arm-costs.json`, and the arms
 // are dealt longest-first to whichever shard holds the least so far (ties to
 // the earlier arm and the lower shard, so the slice is a pure function of the
@@ -2381,7 +2420,6 @@ async function judgesHydratedArtefact(journeyId) {
 }
 
 const DIST = join(CLIENT, "dist");
-const BUNDLE = join(DIST, "assets", "hydrate.js");
 
 /**
  * WHICH ARTEFACT WAS MEASURED — printed beside every verdict, and checked.
@@ -2498,7 +2536,8 @@ async function instrumentIdentity() {
 }
 
 async function artefactIdentity() {
-  const bundle = await readFile(BUNDLE).catch(() => null);
+  const [bundleKey] = bundleKeysIn(DIST);
+  const bundle = bundleKey ? await readFile(join(DIST, bundleKey)).catch(() => null) : null;
   const files = await filesUnder(DIST);
   const h = createHash("sha256");
   for (const f of files.sort()) {

@@ -1,0 +1,76 @@
+#+TITLE: A mistyped option of a chain data tool is ignored, so --no-publish with a typo publishes
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-28
+  :observed_in: blocktracer @ 024ffb23
+  :area: tools/chain/*.mjs, tools/chain/lib/producer-runtime.mjs
+  :END:
+
+* Observed
+
+  Most tools under =tools/chain/= look for the options they know and never
+  report one they do not know. =ingest-range.mjs= is typical:
+
+  #+begin_example
+  const flag = (name) => argv.includes(`--${name}`);
+  const noPublish = flag('no-publish');
+  ...
+  if (!noPublish) {   // the publish step
+  #+end_example
+
+  That line, taken from the tool and given three spellings:
+
+  #+begin_example
+  --no-publish  -> stops before the object store: true
+  --no-publsih  -> stops before the object store: false
+  --nopublish   -> stops before the object store: false
+  #+end_example
+
+  So a typo in the option that should prevent a publication lets the tool
+  publish. The same holds for these switches, found by reading:
+
+  | Switch         | Tools                                                                                                    |
+  |----------------+----------------------------------------------------------------------------------------------------------|
+  | =--no-publish= | =ingest-range=, =eth-ingest-range=                                                                       |
+  | =--dry-run=    | =backfill-blocks=, =follow-chain=, =produce-eth-snapshot=, =rerecord-snapshot=                           |
+  | =--plan=       | =remake-redecided-sets=                                                                                  |
+  | =--check-only= | =freeze-snapshot=                                                                                        |
+
+  Of the 101 tools directly in =tools/chain/= that read =process.argv=, 86
+  contain no message for an unknown option or argument. About ten do refuse one,
+  for example =chain-health.mjs=, =check-served-trees.mjs= and
+  =capture-sol-window.mjs=.
+
+  =parseProducerArgs= in =lib/producer-runtime.mjs= does not refuse one either:
+  it takes any unknown =--name= as an option with a value. With =--dryrun= in
+  the middle of a command it swallows the next word and carries on.
+
+  A second effect of the private parsers: 17 tools take the word after an option
+  without looking at it, so =--from --to 5= gives =from= the value =--to=.
+
+* Expected
+
+  Not specified. Proposed: a tool that writes, replays or publishes refuses an
+  option it does not know, with its usage text, before it does anything.
+
+  1. One small helper in =lib/=: each tool names its options, those with a value
+     and those without; the helper refuses any other =--name=, and an option
+     whose value is missing or is itself an option.
+  2. The tools in the table use it first, then the rest as they are touched.
+     Commands in recipes, units and workflows are checked for options that a
+     tool does not know: today such an option passes unnoticed.
+  3. A test per tool in the table: with a misspelt switch it exits with an error
+     and has written nothing.
+
+  This does not reopen the decision recorded at =parseProducerArgs= not to merge
+  the producers' =flag()= functions. How each one reads a value may stay as it
+  is; only the unknown name is refused.
+
+* Evidence
+
+  - =grep -n "no-publish" tools/chain/ingest-range.mjs= (lines 238 and 2044).
+  - =grep -lE 'unknown (option|argument)' tools/chain/*.mjs=.
+  - Only the parsing line of =ingest-range.mjs= was run, on its own. No tool was
+    started.

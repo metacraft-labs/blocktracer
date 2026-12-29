@@ -210,8 +210,12 @@
             "why": "`staticRoutes` places identifiers in ROUTES, which are key positions, while the lists it reads them from are object BODIES carrying display forms — so it needs the chain's declaration to key-form them"
           },
           {
-            "path": "client/src/static_export.nim",
-            "why": "the global index's one writer: it reads each chain's declaration back out of the tree it is exporting, so the index is keyed by what the producer published rather than by what this file assumes"
+            "path": "client/src/hash_index.nim",
+            "why": "the global index's entries and its one writer, moved out of `static_export.nim` verbatim (#139) so the whole-site release and the opening's one-chain rebuild write through one function: it reads each chain's declaration back out of the tree being exported, so the index is keyed by what the producer published rather than by what this file assumes"
+          },
+          {
+            "path": "client/src/islands.nim",
+            "why": "each entry page's #bt-data island carries the entity's published /d objects (its facts, its block, its trace selection) read at the paths the chain's declaration keys them under, the way the reader reads them, so an island never holds anything /d does not"
           },
           {
             "path": "client/src/viewmodel/search_shapes.nim",
@@ -260,12 +264,20 @@
             "why": "the Starknet producer's selftest asserts that the tree it produces DECLARES the member (hex for every kind). It reads one produced snapshot's member and derives nothing from it."
           },
           {
+            "path": "tools/chain/check-served-trees-selftest.mjs",
+            "why": "the served-trees check's selftest writes the registry row of its fixture trees, so it DECLARES the member (hex for every kind) the way a published registry does; the check under test reads that row through the reader's own parser to find each transaction object. It derives nothing from the member itself."
+          },
+          {
             "path": "tools/chain/snapshot-contract-selftest.mjs",
             "why": "§5.2b's census check. It joined this set when §5.6's declaration became reachable: the member is now in the census, so this suite names it, and its §15 asserts the STRUCTURE of the reader's one binding — that `ingest.nim` builds one declaration, publishes that value and keys every path from it. That is a claim about the reader's source which no behavioural test can make, and it derives nothing"
           },
           {
             "path": "tools/ci/hostile-chain-corpus.mjs",
             "why": "EXEMPTS the member rather than reading it. The generator poisons every snapshot string it does not recognise as structural, and `provenance.identifierEncoding` is a closed-set enum spelling (Configuration.md §2.1) in the same category as `outcome`, `kind`, `refusalReason` and `prestateStrategy` beside it — no chain decides a byte of it, so there is no escaping question to ask of it, and poisoning it only makes the ingest refuse on the closed-set rule before a single page renders. It names the member to leave it alone; it derives nothing from the encoding. Joined this set on 2026-09-29 with the fix for that refusal (ci/test/untrusted-text.sh had been exiting 2 with 0 pages scanned, so the gate was measuring nothing)."
+          },
+          {
+            "path": "tools/ci/hostile-corpus-precheck.mjs",
+            "why": "LISTS the member among the snapshot paths an ingest rule reads (S5-IDENTIFIER-ENCODING-CLOSED), which the hostile corpus must leave exactly as captured. It reads the member only to compare the derived corpus with its capture, and refuses a corpus in which it differs; it derives nothing from the encoding."
           }
         ]
       }
@@ -364,8 +376,12 @@
             "why": "the browser half — computes the shard path in a tab from the query alone, which is the whole of §5's `the client computes the shard path directly`"
           },
           {
-            "path": "client/src/static_export.nim",
-            "why": "the GLOBAL index's one writer: the only place that has seen every chain, and the only place that may write `/idx/hash/**`"
+            "path": "client/src/hash_index.nim",
+            "why": "the global index's entries and writer (`hashEntries`, `writeGlobalHashIndex`), moved out of `static_export.nim` (#139): it keys every entry through `identifierIndexKey` and shards it by `hashPrefix`, and the opening's one-chain rebuild over the stored index and the layer a continuous publish adds (`addIndexLayer`) go through it"
+          },
+          {
+            "path": "client/tests/test_render_pack.nim",
+            "why": "a test that WRITES a stored index with a delta layer, and so computes a delta shard's name with `hashPrefix` the way the writer does. Derives nothing for the product. Joined with #139."
           }
         ],
         "tools": [

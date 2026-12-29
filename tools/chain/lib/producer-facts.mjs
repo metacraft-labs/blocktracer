@@ -31,8 +31,15 @@
 // which is what the published object should say; omitting them would be indistinguishable
 // from a producer that never considered the question.
 
-/** `provenance.recorder` — who recorded this capture's executions, and in what schema. */
-export const RECORDER = Object.freeze({ id: 'aztec-avm', traceSchema: 'ctfs/v4' });
+/** `provenance.recorder` — who recorded this capture's executions, and in what schema.
+ *
+ *  The schema is the CONTAINER'S OWN: the version byte of the CTFS header the recorder writes
+ *  (`containerVersion`), which is 6 for every published Aztec container (the pinned replay
+ *  engine opens them as container 6 / meta.dat 7). It said `ctfs/v4` after the recorder had
+ *  moved on, and since a trace's address is derived from this string while pages derive it
+ *  from the registry's `ctfs/v6`, every published Aztec trace was addressed where nothing
+ *  looked. `replayTransaction` now refuses a container whose header disagrees with it. */
+export const RECORDER = Object.freeze({ id: 'aztec-avm', traceSchema: 'ctfs/v6' });
 
 /** `provenance.prestateStrategy` — one of Chain-Support-Matrix.md §1.4's six. */
 export const PRESTATE_STRATEGY = 'hydrated-from-node';

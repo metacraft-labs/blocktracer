@@ -38,12 +38,150 @@
 // produces `replayed` without a driver report whose own `verdict.reproduced` is true, and
 // no path that publishes a container the driver did not write.
 
+import { createHash } from 'node:crypto';
 import { spawn } from 'node:child_process';
+import { redactNodeRefs } from './redact-node-refs.mjs';
 import { existsSync } from 'node:fs';
 import { readFile } from 'node:fs/promises';
 import { resolve } from 'node:path';
 
-import { classifyRefusal } from './refusal.mjs';
+import { containerVersion } from './producer-runtime.mjs';
+import { RECORDER } from './producer-facts.mjs';
+import { classifyRefusal, storeWasAskedAndSaidNoBody, refuseSettledNotFoundStoreNotAsked } from './refusal.mjs';
+
+/** THE REPLAY'S TIME BUDGET, in whole seconds: passed to the driver as `--budget-s`.
+ *
+ *  1200 s because the slowest replay measured that still converged took 902 s (aztec mainnet,
+ *  2026-12-19: rows at blocks 89,250-89,321, 22 hydration rounds each, 317-902 s). Every
+ *  measured converging replay fits with about 30% to spare, and the worst case the runtime's
+ *  round bound allows (64 rounds at up to 30 s, about 32 min) is cut to 20. The runtime refuses
+ *  over budget by name (`ReplayBudgetExceeded`, aztec-avm-runtime `replay/src/replay_budget.ts`). */
+export const DEFAULT_REPLAY_BUDGET_S = 1200;
+/** Parse `--replay-budget-s` (whole seconds; `undefined` or `''` means the default). Throws a
+ *  RangeError naming the problem, because a typo must not silently mean "the default" or "no
+ *  budget". Shared by every tool that takes the flag, so they cannot disagree on what is valid. */
+export function parseReplayBudgetS(raw) {
+  if (raw === undefined || raw === '') return DEFAULT_REPLAY_BUDGET_S;
+  const s = String(raw);
+  if (!/^[0-9]+$/.test(s) || Number(s) <= 0 || !Number.isSafeInteger(Number(s) * 1000)) {
+    throw new RangeError(`--replay-budget-s must be a positive whole number of seconds, got [${s}]. `
+      + `The default is ${DEFAULT_REPLAY_BUDGET_S} s, the slowest measured converging replay `
+      + `(902 s) with margin; a replay still running at budget + ${REPLAY_KILL_GRACE_S} s is stopped.`);
+  }
+  return Number(s);
+}
+
+/** THE BUDGET OF ONE BLOCK, in whole seconds. A block's transactions are replayed one after
+ *  another, each within its own budget, so without this a block of N slow transactions would
+ *  hold the pipeline for N x (budget + grace). 3600 s is three full per-transaction budgets: a
+ *  block whose transactions all converge as slowly as the slowest measured (902 s) still fits
+ *  three of them, and no block holds the pipeline for more than about an hour. */
+export const DEFAULT_BLOCK_BUDGET_S = 3600;
+
+/** Parse `--block-budget-s` as `parseReplayBudgetS` parses `--replay-budget-s`. */
+export function parseBlockBudgetS(raw) {
+  if (raw === undefined || raw === '') return DEFAULT_BLOCK_BUDGET_S;
+  const s = String(raw);
+  if (!/^[0-9]+$/.test(s) || Number(s) <= 0 || !Number.isSafeInteger(Number(s) * 1000)) {
+    throw new RangeError(`--block-budget-s must be a positive whole number of seconds, got [${s}]. `
+      + `The default is ${DEFAULT_BLOCK_BUDGET_S} s.`);
+  }
+  return Number(s);
+}
+
+/**
+ * PER-BLOCK TIME, shared by every replay of one block. `budgetFor(block, perTxS)` is the
+ * budget the next replay of that block may have: its own budget, or what is left of the
+ * block's if that is less, or 0 when the block's is spent (the caller then files
+ * `blockBudgetSpent` instead of replaying). `spend(block, ms)` records a replay's wall time.
+ * `now` is injectable for a selftest.
+ */
+export class BlockBudgets {
+  constructor(blockBudgetS = DEFAULT_BLOCK_BUDGET_S) {
+    this.blockBudgetMs = blockBudgetS * 1000;
+    this.spentMs = new Map();
+  }
+  remainingMs(block) {
+    return this.blockBudgetMs - (this.spentMs.get(block) ?? 0);
+  }
+  budgetFor(block, perTxS) {
+    const left = this.remainingMs(block);
+    if (left < 1000) return 0;
+    return Math.min(perTxS, Math.floor(left / 1000));
+  }
+  spend(block, ms) {
+    this.spentMs.set(block, (this.spentMs.get(block) ?? 0) + Math.max(0, ms));
+  }
+}
+
+/** The row of a transaction whose BLOCK's budget was spent before its replay started. The
+ *  same member as a replay that ran out of time (`runtime-budget-exceeded`, repairable): the
+ *  budget is a property of the run, and `--select budget-exceeded` retries it. */
+export function blockBudgetSpent(blockNumber, blockBudgetS) {
+  return {
+    replayed: false,
+    outcome: 'refused',
+    refusal: 'ReplayBudgetExceeded',
+    ...classifyRefusal({
+      condition: 'replay-budget-exhausted',
+      narrative: `This transaction was not replayed within the time budget: block `
+        + `${blockNumber}'s budget of ${blockBudgetS} s was spent on the transactions before it, `
+        + `so its replay did not start. Nothing here says the transaction cannot be `
+        + `re-executed; a later pass with a larger budget may trace it. No trace was recorded `
+        + `for it.`,
+      where: 'lib/replay.mjs blockBudgetSpent',
+    }),
+    detail: `block ${blockNumber}'s budget of ${blockBudgetS} s was spent before this replay started`,
+  };
+}
+
+/** How long past the budget `run` waits before it STOPS the driver itself. The runtime checks
+ *  its budget between steps and cannot interrupt a round in flight (simulation is synchronous,
+ *  6-30 s a round), and a driver too old to know `--budget-s` never checks at all. 120 s covers
+ *  four of the slowest rounds; past it, the process group is killed. */
+export const REPLAY_KILL_GRACE_S = 120;
+/** SIGTERM first, so a driver can exit cleanly; SIGKILL to the whole group this long after. */
+export const TERM_TO_KILL_MS = 10_000;
+/** The most stdout `run` keeps. The driver's stdout is its JSON report, kilobytes in practice
+ *  (source text goes to a file, never the report); past this the report cannot be trusted
+ *  whole, so the run is stopped and the overflow is named. */
+export const MAX_STDOUT_BYTES = 64 * 1024 * 1024;
+/** The most stderr `run` keeps: the LAST this many bytes, because a refusal's name and message
+ *  are printed at the end. The dropped head is replaced by a marker that says how much went. */
+export const MAX_STDERR_BYTES = 8 * 1024 * 1024;
+
+// ── THE PARENT'S DEATH TAKES ITS DRIVERS WITH IT ───────────────────────────────────────
+//
+// `run` starts each child as the leader of its OWN process group (below), which is what lets a
+// stop reach the whole group. The price is that a terminal's ^C, or `kill <pid>` of this
+// process, no longer reaches the child: it is in another group. So every live group is
+// registered here, and this process kills them all with SIGKILL when it is told to stop
+// (SIGINT, SIGTERM, SIGHUP) or exits for any reason, a crash included (Node emits 'exit' on an
+// uncaught exception as on a normal exit). A signal is then re-raised with the default action,
+// so the process ends by the signal as it would have without the handler, unless the program
+// has its own handler for it, which then decides. SIGKILL of this process cannot be caught;
+// under systemd the unit's cgroup is killed whole, so a service is covered there.
+const liveGroups = new Set();
+let parentHandlersInstalled = false;
+const PARENT_SIGNALS = ['SIGINT', 'SIGTERM', 'SIGHUP'];
+function killLiveGroups() {
+  for (const pid of liveGroups) {
+    try { process.kill(-pid, 'SIGKILL'); } catch { /* ESRCH: already gone */ }
+  }
+}
+function installParentHandlers() {
+  if (parentHandlersInstalled) return;
+  parentHandlersInstalled = true;
+  process.on('exit', killLiveGroups);
+  for (const sig of PARENT_SIGNALS) {
+    process.once(sig, () => {
+      killLiveGroups();
+      // Ours was the only listener (`once` has removed it): end by the signal, as the default
+      // action would have. Otherwise the program's own handler is in charge of exiting.
+      if (process.listenerCount(sig) === 0) process.kill(process.pid, sig);
+    });
+  }
+}
 
 /** Run a command to completion, capturing both streams. Never rejects: the caller's
  *  decision is made from the streams, and a spawn failure is reported as an empty
@@ -56,23 +194,115 @@ import { classifyRefusal } from './refusal.mjs';
  *  real exit status — so `preflightToolchain`'s interpreter gate was satisfied by
  *  ENOENT, which is not the condition it names. Its own selftest then passed on NixOS
  *  by pointing at `/bin/false`, a path that does not exist there. The field carries the
- *  libuv message (`spawn /x ENOENT`, `EACCES`, …); it is `''` when the child ran. */
-export function run(cmd, args, cwd) {
+ *  libuv message (`spawn /x ENOENT`, `EACCES`, …); it is `''` when the child ran.
+ *
+ *  THE BOUNDS (all optional, so a caller that passes none gets the old behaviour apart from the
+ *  output caps): `timeoutMs` stops the child's whole process group (SIGTERM, then SIGKILL after
+ *  `termToKillMs`) and sets `timedOut`; stdout past `maxStdoutBytes` stops it too and sets
+ *  `outTruncated`; stderr keeps its last `maxStderrBytes` and counts the rest in
+ *  `errDroppedBytes`. Unbounded buffering of a child's output is the same class of defect as an
+ *  unbounded run, so the caps apply whether or not a timeout is given. */
+export function run(cmd, args, cwd, {
+  timeoutMs = 0, termToKillMs = TERM_TO_KILL_MS,
+  maxStdoutBytes = MAX_STDOUT_BYTES, maxStderrBytes = MAX_STDERR_BYTES,
+} = {}) {
   return new Promise((res) => {
-    const p = spawn(cmd, args, { cwd, env: { ...process.env } });
-    let out = '';
-    let err = '';
-    p.stdout.on('data', (d) => { out += d; });
-    p.stderr.on('data', (d) => { err += d; });
-    p.on('error', (e) => res({ code: -1, signal: null, out,
-                               err: `${err}\nspawn: ${e.message}`,
-                               spawnFailed: e.message }));
+    // ── ITS OWN PROCESS GROUP, SO A STOP REACHES EVERYTHING IT STARTED ─────────────────
+    //
+    // The driver is not one process: the runtime's crash guard runs it as a child, and the
+    // driver starts `bb` and other helpers. Killing only the PID we spawned would leave those
+    // running, holding CPU, memory and our stdout pipe. `detached: true` makes the child the
+    // leader of a new process group, and every stop below signals the GROUP (`-pid`).
+    // Stopping the service still stops it: systemd kills the unit's whole cgroup, which does
+    // not depend on process groups.
+    installParentHandlers();
+    const p = spawn(cmd, args, { cwd, env: { ...process.env }, detached: true });
+    if (Number.isInteger(p.pid)) liveGroups.add(p.pid);
+    const outChunks = [];
+    let outBytes = 0;
+    let outTruncated = false;
+    const errChunks = [];
+    let errBytes = 0;
+    let errDroppedBytes = 0;
+    let timedOut = false;
+    let settled = false;
+    const timers = [];
+    const killGroup = (sig) => {
+      if (!Number.isInteger(p.pid)) return;
+      try { process.kill(-p.pid, sig); } catch { /* ESRCH: the group is already gone */ }
+    };
+    const stop = () => {
+      killGroup('SIGTERM');
+      timers.push(setTimeout(() => {
+        killGroup('SIGKILL');
+        // AND THE CALLER IS NEVER HELD. If something still keeps our pipes open after the
+        // group's SIGKILL (a process that left the group), `close` would never come; the
+        // streams are dropped and the run is answered anyway, marked as stopped.
+        timers.push(setTimeout(() => {
+          p.stdout.destroy();
+          p.stderr.destroy();
+          finish({ code: null, signal: 'SIGKILL', spawnFailed: '' });
+        }, termToKillMs));
+      }, termToKillMs));
+    };
+    if (timeoutMs > 0) {
+      timers.push(setTimeout(() => { timedOut = true; stop(); }, timeoutMs));
+    }
+    p.stdout.on('data', (d) => {
+      if (outTruncated) return;
+      if (outBytes + d.length > maxStdoutBytes) {
+        // A REPORT THIS LARGE IS NOT A REPORT. Keeping a prefix would hand `decideOutcome` a
+        // truncated JSON document; the run is stopped instead and the overflow is named.
+        outTruncated = true;
+        stop();
+        return;
+      }
+      outChunks.push(d);
+      outBytes += d.length;
+    });
+    p.stderr.on('data', (d) => {
+      // THE TAIL IS KEPT: the refusal's `Name: message` line is printed last.
+      errChunks.push(d);
+      errBytes += d.length;
+      while (errBytes > maxStderrBytes && errChunks.length > 0) {
+        const over = errBytes - maxStderrBytes;
+        if (errChunks[0].length <= over) {
+          errBytes -= errChunks[0].length;
+          errDroppedBytes += errChunks.shift().length;
+        } else {
+          errChunks[0] = errChunks[0].subarray(over);
+          errBytes -= over;
+          errDroppedBytes += over;
+        }
+      }
+    });
+    const finish = (fields, errSuffix = '') => {
+      if (settled) return;
+      settled = true;
+      liveGroups.delete(p.pid);
+      for (const t of timers) clearTimeout(t);
+      const err = (errDroppedBytes > 0
+        ? `[run(): the first ${errDroppedBytes} byte(s) of stderr were dropped; the last ${errBytes} are kept]\n`
+        : '') + Buffer.concat(errChunks).toString('utf8') + errSuffix;
+      res({ out: Buffer.concat(outChunks).toString('utf8'), err, timedOut,
+            timeoutMs: timeoutMs > 0 ? timeoutMs : null, outTruncated, errDroppedBytes, ...fields });
+    };
+    p.on('error', (e) => finish({ code: -1, signal: null, spawnFailed: e.message },
+                                `\nspawn: ${e.message}`));
+    // ── WHEN THE DRIVER EXITS, ANYTHING IT LEFT BEHIND GOES TOO ────────────────────────
+    //
+    // A grandchild that outlives the driver keeps our stdout pipe open, so `close` would not
+    // arrive until the timeout and a finished replay would be filed as one that ran out of
+    // time. The group is killed on `exit`, which is what lets `close` arrive. Our group's id
+    // cannot be reused while a member is alive, and once the group is empty the signal is
+    // ESRCH and ignored.
+    p.on('exit', () => killGroup('SIGKILL'));
     // `signal` IS THE SECOND ARGUMENT AND IT USED TO BE DROPPED, which is how a SIGSEGV
     // became `refusal: "unknown"`. On a signal death Node reports `code === null` and the
     // signal name here, so without it the row carries no exit status at all: 7 of 13
     // transactions in one measured window were filed as unnamed refusals when the exit
     // status named every one of them. See `decideOutcome` rule 2a.
-    p.on('close', (code, signal) => res({ code, signal, out, err, spawnFailed: '' }));
+    p.on('close', (code, signal) => finish({ code, signal, spawnFailed: '' }));
   });
 }
 
@@ -199,7 +429,7 @@ export function refusalDetail(stderr, name) {
     /^\(Use `node/.test(l) ||           // its continuation line
     /^file:\/\//.test(l) ||             // the source-location echo above a message
     /^\s*throw new /.test(l) ||         // the echoed throwing line
-    /^replay: (0x|round |tip )/.test(l); // the driver's own progress chatter
+    /^replay: (0x|round |tip |refusal-facts )/.test(l); // the driver's own progress chatter and its refusal facts
   // The MESSAGE line, not the first line that happens to contain the name. Node echoes the
   // throwing source line above the message — `    throw new AvmToolchainRegression(` — so a
   // plain `includes` anchors on the code that raised rather than on what it said. The
@@ -223,7 +453,8 @@ export function refusalDetail(stderr, name) {
       if (!isNoise(l)) picked.push(l.trim());
     }
   }
-  return picked.join(' ').slice(0, 400);
+  // PUBLISHED as the row's `detail`: no URL or host of the node may survive (§4.9).
+  return redactNodeRefs(picked.join(' ')).slice(0, 400);
 }
 
 /** How many blocks in this snapshot are COMPLETE — every transaction the chain put in the
@@ -460,7 +691,127 @@ export async function preflightToolchain({ nodeBin, runtime, avm, ctWriter }) {
  *  @param {boolean} containerOnDisk whether it is actually there
  *  @param {number}  containerBytes  its size, measured (0 when absent)
  */
-export function decideOutcome(r, ctPath, containerOnDisk, containerBytes) {
+/** '' when the CTFS container at `file` is the version `label` names (`ctfs/v<N>`, N the
+ *  header's version byte); otherwise why not. The label is a term of every trace address. */
+export function containerLabelProblem(file, label) {
+  const v = containerVersion(file);
+  if (`ctfs/v${v}` === label) return '';
+  return `a CTFS v${v} container, and this producer labels its traces ${label}. The label is a `
+    + 'term of every trace address; label the producer from the container header '
+    + '(lib/producer-facts.mjs RECORDER).';
+}
+
+/**
+ * Whether a replay's facts record the executed class of every contract, pinned to the block the
+ * transaction settled in: `contractReferenceBlock` equals `l2BlockNumber`, and `artifacts` is a
+ * NON-EMPTY list whose every entry names a `contractClassId` (Chain-Data-Ingestion §2). Also the test
+ * `chain-health.mjs` applies to a published row (`blockNumber` there), so a row the producer
+ * forgot to flag is still found.
+ */
+export function executedClassesPinned(row) {
+  const block = row?.l2BlockNumber ?? row?.blockNumber;
+  // NON-EMPTY: a traced row executed contract code, so an empty list records no class at all (and
+  // `every` over it would pass vacuously).
+  return Array.isArray(row?.artifacts) && row.artifacts.length > 0
+    && Number.isInteger(block) && row.contractReferenceBlock === block
+    && row.artifacts.every((a) => typeof a?.contractClassId === 'string' && a.contractClassId !== '');
+}
+
+/** `ev.storeOutcome`: the keyless file store's answer for this transaction's key when the run
+ *  asked it (follow-chain, ingest-range); absent when it did not. It decides whether a runtime
+ *  `SettledTransactionNotFound` is `body-unavailable` (asked, no body) or `not-attempted`. */
+/** The stderr line in which the driver states a refusal's facts (aztec-avm-runtime
+ *  `replay/tools/capture_outputs.mjs` `REFUSAL_FACTS_PREFIX`). */
+export const REFUSAL_FACTS_PREFIX = 'replay: refusal-facts ';
+
+/**
+ * A REFUSED ROW'S RESOLVED CONTRACTS (Chain-Data-Ingestion §2): from the driver's refusal-facts
+ * line, `[{ address, contractClassId, originalContractClassId, resolvedAsOf }]`, or `null`. Kept only
+ * when every contract was resolved as of the facts' own settling block: anything else is not the
+ * executed class and is not recorded. A runtime that predates the line, or a refusal before the
+ * contracts were resolved, prints none, and the row then has no `contracts`.
+ */
+export function contractsFromRefusalFacts(stderr, expected = {}) {
+  // THE FACTS MUST BE THIS ROW'S: the transaction it replayed, at the block it settled in. A line
+  // naming another transaction, or a stale one from an earlier block, is recorded as nothing, as is
+  // any line when the caller cannot say which row it is deciding.
+  if (typeof expected.txHash !== 'string' || !Number.isInteger(expected.blockNumber)) return null;
+  const line = String(stderr ?? '').split('\n').filter((l) => l.startsWith(REFUSAL_FACTS_PREFIX)).at(-1);
+  if (line === undefined) return null;
+  let facts;
+  try { facts = JSON.parse(line.slice(REFUSAL_FACTS_PREFIX.length)); } catch { return null; }
+  const block = facts?.l2BlockNumber;
+  if (facts?.format !== 'aztec-avm-runtime/refusal-facts@1' || !Number.isInteger(block)
+    || !Array.isArray(facts.contracts) || facts.contracts.length === 0) return null;
+  if (String(facts.txHash ?? '').toLowerCase() !== expected.txHash.toLowerCase()
+    || block !== expected.blockNumber) return null;
+  const ok = facts.contracts.every((c) => typeof c?.address === 'string' && typeof c?.contractClassId === 'string'
+    && c.contractClassId !== '' && c.resolvedAsOf === block);
+  if (!ok) return null;
+  return facts.contracts.map((c) => ({ address: c.address, contractClassId: c.contractClassId,
+    originalContractClassId: c.originalContractClassId ?? null, resolvedAsOf: c.resolvedAsOf }));
+}
+
+/**
+ * {@link decideOutcomeUnrecorded}, and on a REFUSED row the contracts the replay resolved before it
+ * refused, when the driver stated them pinned to the settling block and for THIS row
+ * (`ev.txHash`, `ev.blockNumber`; {@link contractsFromRefusalFacts}).
+ */
+export function decideOutcome(r, ctPath, containerOnDisk, containerBytes, ev = {}) {
+  const row = decideOutcomeUnrecorded(r, ctPath, containerOnDisk, containerBytes, ev);
+  if (row?.outcome !== 'refused') return row;
+  const contracts = contractsFromRefusalFacts(r?.err, { txHash: ev.txHash, blockNumber: ev.blockNumber });
+  return contracts === null ? row : { ...row, contracts };
+}
+
+function decideOutcomeUnrecorded(r, ctPath, containerOnDisk, containerBytes, ev = {}) {
+  // ── RULE 0: A RUN THAT WAS STOPPED HAS NO VERDICT ─────────────────────────────────────
+  //
+  // Before rule 1, because whatever a stopped run printed is not its report: a driver killed
+  // mid-write can leave a container on disk and a document that happens to parse, and
+  // reading either as an outcome could publish a trace of an execution that never finished.
+  //
+  // (a) THE HARD STOP. `run` killed the driver's process group at budget + grace
+  //     (`replayTransaction`). NOT `runtime-crashed`, though the process died by a signal:
+  //     we killed it, for time, and the row says so. `runtime-budget-exceeded` is
+  //     repairable: a later pass with a larger budget, or on a faster host, may trace it.
+  if (r.timedOut) {
+    const s = Number.isFinite(r.timeoutMs) ? Math.round(r.timeoutMs / 1000) : null;
+    return {
+      replayed: false,
+      outcome: 'refused',
+      refusal: 'ReplayBudgetExceeded',
+      ...classifyRefusal({
+        condition: 'replay-budget-exhausted',
+        narrative: `This transaction was not replayed within the time budget: the replay was `
+          + `still running ${s === null ? 'when its time ran out' : `after ${s} s`} and was `
+          + `stopped. Nothing here says the transaction cannot be re-executed; a later pass `
+          + `with a larger budget may trace it. No trace was recorded for it.`,
+        where: 'lib/replay.mjs decideOutcome rule 0a',
+      }),
+      detail: `stopped by run() after ${s === null ? 'its timeout' : `${s} s`}`
+        + (r.signal ? ` (${r.signal})` : ''),
+    };
+  }
+  // (b) A REPORT TOO LARGE TO BE ONE. `run` stopped the driver when its stdout passed the
+  //     cap, so there is no whole report to decide from. The driver misbehaved; it did not
+  //     decline, which is `runtime-crashed`'s condition.
+  if (r.outTruncated) {
+    return {
+      replayed: false,
+      outcome: 'refused',
+      refusal: 'stdout-over-cap',
+      ...classifyRefusal({
+        condition: 'driver-died-without-declining',
+        narrative: `The replay runtime did not decline this transaction: it wrote more output `
+          + `than a report can be, so it was stopped and no report could be read. Nothing `
+          + `here says the transaction cannot be re-executed. No trace was recorded for it.`,
+        where: 'lib/replay.mjs decideOutcome rule 0b',
+      }),
+      detail: `the driver's stdout passed run()'s cap and the run was stopped`,
+    };
+  }
+
   // Rule 1: the report decides.
   let facts = null;
   try { facts = JSON.parse(r.out); } catch { /* fall through to rule 2 */ }
@@ -556,6 +907,61 @@ export function decideOutcome(r, ctPath, containerOnDisk, containerBytes) {
     // decode a class name to learn that the transaction consumed a message and that
     // nothing is wrong with it. So, as rule 2a does for a crash, this row says what
     // happened, and names the leaf the runtime read.
+    // ── RULE 2d: THE RUNTIME STOPPED ITSELF FOR TIME ────────────────────────────────────
+    //
+    // aztec-avm-runtime `replay/src/replay_budget.ts`: the replay checks its wall-clock
+    // budget (`--budget-s`) between steps and, over it, throws `ReplayBudgetExceeded` with
+    // no outcome. The same member as rule 0a, reached by the runtime's own name rather than
+    // by our kill, and the sentence carries the figures the runtime printed.
+    if (why === 'ReplayBudgetExceeded') {
+      const m = String(r.err ?? '').match(
+        /^ReplayBudgetExceeded: .*?not replayed within the time budget: ([0-9]+) s elapsed of ([0-9]+) s after ([0-9]+) hydration round/m);
+      const figures = m === null ? ''
+        : ` (${m[1]} s of a ${m[2]} s budget, after ${m[3]} hydration round(s))`;
+      return {
+        replayed: false,
+        outcome: 'refused',
+        refusal: why,
+        ...classifyRefusal({
+          condition: 'runtime-named-refusal',
+          runtimeClass: why,
+          narrative: `This transaction was not replayed within the time budget${figures}. The `
+            + `replay stopped itself rather than report an execution that had not finished. `
+            + `Nothing here says the transaction cannot be re-executed; a later pass with a `
+            + `larger budget may trace it. No trace was recorded for it.`,
+          where: 'lib/replay.mjs decideOutcome rule 2d',
+        }),
+        detail: refusalDetail(r.err, why),
+      };
+    }
+    // A READ THE NODE DID NOT CONFIRM (aztec-avm-runtime l1_to_l2_message_seed.ts). The runtime
+    // knew the hash the transaction tested and asked the node for it at the settling block;
+    // the node did not place it at the tested leaf. Same member as the class below, its own
+    // sentence: here the replay could have held the message and the chain did not confirm it.
+    if (why === 'L1ToL2MessageNotConfirmed') {
+      const m = String(r.err ?? '')
+        .match(/^L1ToL2MessageNotConfirmed: .*?checked L1->L2 message (0x[0-9a-f]+) at leaf index ([0-9]+), and ([^.]*)\./m);
+      const what = m === null ? 'an L1→L2 message'
+        : `L1→L2 message ${m[1]} at leaf ${m[2]}`;
+      const because = m === null ? '' : ` (${m[3]})`;
+      return {
+        replayed: false,
+        outcome: 'refused',
+        refusal: why,
+        ...classifyRefusal({
+          condition: 'runtime-named-refusal',
+          runtimeClass: why,
+          narrative: `This transaction tested ${what}. The replay asked the chain's node for `
+            + `that message at the block it settled in, and the node did not confirm it there`
+            + `${because}. The runtime declined rather than answer "absent": a message that does `
+            + `not exist and a message it read wrongly look the same to the node, and only one of `
+            + `them is a statement about the transaction. The chain's execution stands. No trace `
+            + `was recorded for it.`,
+          where: 'lib/replay.mjs decideOutcome rule 2b',
+        }),
+        detail: refusalDetail(r.err, why),
+      };
+    }
     if (why === 'L1ToL2MessageReadUnanswerable') {
       const leaf = String(r.err ?? '')
         .match(/^L1ToL2MessageReadUnanswerable: .*?\bat leaf index ([0-9][0-9, ]*[0-9]|[0-9])/m)?.[1];
@@ -581,6 +987,107 @@ export function decideOutcome(r, ctPath, containerOnDisk, containerBytes) {
       };
     }
 
+    // ── RULE 2b, L6: THE INTRA-BLOCK OVERLAY'S TWO REFUSALS ─────────────────────────────
+    //
+    // aztec-avm-runtime 0afa496b replays a transaction at any index k of its block against
+    // the parent state plus the effects of transactions 0..k-1 (the intra-block overlay,
+    // Chain-Data-Ingestion §3.1). It refuses by name in two new cases, each of which the
+    // generic sentence below would leave for the reader to decode:
+    //
+    //   IntraBlockOverlayInconsistent  the block body disagreed with the node at one of the
+    //                                  block's boundary checks, so the overlay would seed
+    //                                  values the transaction never saw;
+    //   NoteHashReadUnanswerable       the execution read a note-hash leaf the replay cannot
+    //                                  place, so the read would answer "absent" off an
+    //                                  empty tree.
+    //
+    // Both reach `runtime-refused` through REASON_FOR_RUNTIME_CLASS (lib/refusal.mjs), with
+    // the class kept as evidence, and each row says which case it is.
+    if (why === 'IntraBlockOverlayInconsistent') {
+      const m = String(r.err ?? '')
+        .match(/^IntraBlockOverlayInconsistent: .*?failed ([0-9]+) consistency check\(s\) \(([^)]*)\)/m);
+      const checks = m === null ? 'a consistency check' : `${m[1]} consistency check(s) (${m[2]})`;
+      return {
+        replayed: false,
+        outcome: 'refused',
+        refusal: why,
+        ...classifyRefusal({
+          condition: 'runtime-named-refusal',
+          runtimeClass: why,
+          narrative: `The replay builds the state this transaction saw from the published `
+            + `effects of the transactions before it in its block, and checks that view `
+            + `against the chain's node at the block's two boundaries. The view failed `
+            + `${checks}, so the runtime declined rather than replay against values the `
+            + `transaction may never have seen. The chain's execution stands; what disagreed `
+            + `is the replay's reconstruction. No trace was recorded for it.`,
+          where: 'lib/replay.mjs decideOutcome rule 2b (L6)',
+        }),
+        detail: refusalDetail(r.err, why),
+      };
+    }
+    // The NARROWED class: since L6 the runtime raises it only when the block body the
+    // overlay is built from was not available to the run (its message ends the clause with
+    // "the body is not available: <reason>."). The node serves block bodies, so the row is
+    // repairable, and the sentence says that rather than "refused with <class>".
+    if (why === 'IntraBlockPredecessorsUnavailable') {
+      const said = String(r.err ?? '');
+      const pos = said.match(/^IntraBlockPredecessorsUnavailable: .*?is at index ([0-9]+) of block ([0-9]+)/m);
+      const cause = said.match(/^IntraBlockPredecessorsUnavailable: .*?the body is not available: (.*?)\. REFUSING/m)?.[1];
+      const at = pos === null ? 'This transaction' : `This transaction, at index ${pos[1]} of block ${pos[2]},`;
+      return {
+        replayed: false,
+        outcome: 'refused',
+        refusal: why,
+        ...classifyRefusal({
+          condition: 'runtime-named-refusal',
+          runtimeClass: why,
+          narrative: `${at} saw its block's parent state plus the effects of the transactions `
+            + `before it, and the replay builds that view from the block body. The body was `
+            + `not available to this run${cause === undefined ? '' : ` (${cause})`}, so the `
+            + `runtime declined (${why}) rather than replay against the parent state alone. The node `
+            + `serves block bodies, so a later run can replay it. No trace was recorded for it.`,
+          where: 'lib/replay.mjs decideOutcome rule 2b (L6)',
+        }),
+        detail: refusalDetail(r.err, why),
+      };
+    }
+    if (why === 'NoteHashReadUnanswerable') {
+      const said = String(r.err ?? '');
+      const leaf = said
+        .match(/^NoteHashReadUnanswerable: .*?\bat leaf index ([0-9][0-9, ]*[0-9]|[0-9])/m)?.[1];
+      const where = leaf === undefined ? 'the note-hash tree' : `leaf ${leaf} of the note-hash tree`;
+      // The runtime names a leaf it could place from the block body but this AVM host cannot
+      // seed ("this AVM host cannot place a note-hash leaf"). That is a different gap from a
+      // leaf nothing in the block placed, and the page should say which.
+      const placeable = /this AVM host cannot place a note-hash leaf/.test(said);
+      return {
+        replayed: false,
+        outcome: 'refused',
+        refusal: why,
+        ...classifyRefusal({
+          condition: 'runtime-named-refusal',
+          runtimeClass: why,
+          narrative: `This transaction's execution read ${where}. `
+            + (placeable
+              ? 'An earlier transaction in the same block put that note hash there, and the '
+                + 'replay knows its value, but this replay host cannot place a note-hash leaf. '
+              : 'The replay cannot place that leaf: the tree is append-only and no node '
+                + 'method serves a note hash by index. ')
+            + `So the runtime declined rather than answer the read "absent" off an empty `
+            + `tree. The chain's execution stands; what is missing is the leaf on our side. `
+            + `No trace was recorded for it.`,
+          where: 'lib/replay.mjs decideOutcome rule 2b (L6)',
+        }),
+        detail: refusalDetail(r.err, why),
+      };
+    }
+
+    // SettledTransactionNotFound is the NODE's answer. Unless this run asked the store and
+    // it held no body (`ev.storeOutcome`), the run did not look: `pruned` / `not-attempted`.
+    if (why === 'SettledTransactionNotFound' && !storeWasAskedAndSaidNoBody({ storeOutcome: ev.storeOutcome })) {
+      return { replayed: false, ...refuseSettledNotFoundStoreNotAsked({ where: 'lib/replay.mjs decideOutcome rule 2' }),
+               detail: refusalDetail(r.err, why) };
+    }
     // ING-3: the runtime's class name is EVIDENCE and stays in `refusal`; the published
     // reason is a member of the closed set in `lib/refusal.mjs`, chosen from that class.
     // Four classes resolve to one of the milestone's named reasons and the rest to
@@ -592,8 +1099,14 @@ export function decideOutcome(r, ctPath, containerOnDisk, containerBytes) {
       ...classifyRefusal({
         condition: 'runtime-named-refusal',
         runtimeClass: why,
-        narrative: `This transaction could not be re-executed: the replay runtime refused `
-          + `with ${why}. No trace was recorded for it.`,
+        storeOutcome: ev.storeOutcome,
+        narrative: why === 'SettledTransactionNotFound'
+          ? 'The node no longer serves this transaction\'s body (the replay runtime was told the '
+            + 'settled transaction does not exist), and the keyless transaction file store was '
+            + `asked for it and answered ${ev.storeOutcome}, so nothing serves it: it can no `
+            + 'longer be re-executed and no trace was recorded for it.'
+          : `This transaction could not be re-executed: the replay runtime refused `
+            + `with ${why}. No trace was recorded for it.`,
         where: 'lib/replay.mjs decideOutcome rule 2',
       }),
       detail: refusalDetail(r.err, why),
@@ -620,6 +1133,12 @@ export function decideOutcome(r, ctPath, containerOnDisk, containerBytes) {
   // driver's own verdict and is never inferred from the absence of mismatches — a run
   // that compared nothing would otherwise present as a clean reproduction.
   const kind = facts.verdict.reproduced === true ? 'replayed' : 'divergent';
+  // THE EXECUTED CLASSES MUST BE RECORDED, PINNED TO THIS BLOCK (Chain-Data-Ingestion §2). The
+  // driver resolves each contract as of the settling block and says so in
+  // `contractReferenceBlock`; `artifacts[].contractClassId` is then the class each address ran.
+  // A row whose record fails either is flagged, keeps its trace, and is bound at bytecode level
+  // only downstream (Source-Resolution §4.4).
+  const pinned = executedClassesPinned(facts);
   return {
     replayed: true,
     outcome: kind,
@@ -686,6 +1205,7 @@ export function decideOutcome(r, ctPath, containerOnDisk, containerBytes) {
     // `Array.isArray` and not `!== undefined`: a report carrying `artifacts: null` is making
     // the same statement as one carrying no key, and both mean "no resolution was performed".
     artifacts: Array.isArray(facts.artifacts) ? facts.artifacts : null,
+    ...(pinned ? {} : { executedClassUnpinned: true }),
     // The roots deliberately do not agree, and the divergence travels with the recording:
     // replay hydrates only the leaves the execution touched, so the trees it rebuilds are
     // sparse and their roots cannot equal the block's. Dropping this in transit would turn
@@ -712,6 +1232,84 @@ async function sourceBundleCount(path) {
   }
 }
 
+/** The meta.dat 7 converter (`--meta-dat-v7 PATH`, else `CT_META_DAT_V7`, the development
+ *  shell's), or why there is none: a producer that replays refuses to start without it, because
+ *  every row it would trace states the bytes of a converted container (`convertToMetaDat7`). */
+export function metaDatV7Problem(path) {
+  if (typeof path !== 'string' || path === '') {
+    return 'no meta.dat 7 converter: give --meta-dat-v7 PATH (tools/chain/meta_dat_v7.nim, '
+      + '`meta-dat-v7`) or CT_META_DAT_V7. A traced row states its container\'s bytes after the '
+      + 'conversion, so a replay is not started without it.';
+  }
+  if (!existsSync(path)) return `the meta.dat 7 converter ${path} does not exist`;
+  return null;
+}
+
+/** THE `--compact-threshold` A REPLAY USES WHEN NONE IS GIVEN, in raw bytes: a CEILING under
+ *  which the container is written compact (version 6). `meta-dat-v7` converts only a compact
+ *  container, and every traced row is converted, so a threshold of 0 ("never compact") makes
+ *  every replay's container unconvertible and no row is ever traced. 1 GiB is the value the
+ *  deployed follower is given (infra services/blocktracer-ingest `compactThreshold`), measured
+ *  there on a live testnet replay of 31,950 steps: compact at 6,590,206 B, converted, opened. */
+export const CONVERTIBLE_COMPACT_THRESHOLD = 1073741824;
+
+/** THE FIELDS OF A ROW THAT ARE A JUDGEMENT (ours), which a re-run clears before it decides the
+ *  row again; every other field is an observation from the chain and is never touched. */
+export const JUDGEMENT_FIELDS = Object.freeze(['refusal', 'refusalReason', 'reason', 'detail',
+  'storeOutcome', 'storeReason', 'container', 'containerBytes', 'containerSha256', 'sourcesSha256',
+  'sourceBundles', 'effects', 'recording', 'artifacts',
+  'skipped', 'roots', 'rootsAnyAgree', 'publicCalls', 'replayNode', 'stateCheck']);
+
+/** Keep `t` as it is now; the returned function puts it back exactly, every key as it was and
+ *  no other. A replay whose container could not be converted DECIDED NOTHING, so the row it
+ *  started from (its outcome and its reason) is what stays: not a row with its judgement
+ *  cleared and no reason, which `assertRefusalsAreClosed` refuses as an unexplained absence. */
+export function keepRowAsFound(t) {
+  const asFound = structuredClone(t);
+  return () => {
+    for (const k of Object.keys(t)) delete t[k];
+    Object.assign(t, structuredClone(asFound));
+    return t;
+  };
+}
+
+/** A conversion that did not happen: the replay is NOT a traced row. Its caller writes no row
+ *  and drops the container, and the transaction is offered again, like any replay that ended
+ *  without one (`event: 'container-conversion-failed'`). */
+export class ContainerConversionFailed extends Error {
+  constructor(where, why) {
+    super(`${where}: the meta.dat 7 conversion failed, so this replay is not stated as a trace: ${why}`);
+    this.name = 'ContainerConversionFailed';
+  }
+}
+
+/** Convert the container at `ctPath` to `meta.dat` 7 in place with `tool`
+ *  (tools/chain/meta_dat_v7.nim, `meta-dat-v7 FILE`, which leaves one already at 7 as it is).
+ *  Throws ContainerConversionFailed when the tool does not finish cleanly. */
+export async function convertToMetaDat7(tool, ctPath, where = ctPath) {
+  const c = await run(tool, [ctPath], undefined, { timeoutMs: 300_000 });
+  if (c.spawnFailed || c.code !== 0) {
+    const said = String(c.err ?? '').trim().split('\n').slice(-1)[0] ?? '';
+    throw new ContainerConversionFailed(where, c.spawnFailed
+      ? `${tool} could not be started (${c.spawnFailed})`
+      : `${tool} exited ${c.code ?? c.signal}${said ? `: ${said.slice(0, 300)}` : ''}`);
+  }
+}
+
+/** THE FILES' EXACT BYTES on a traced row (Data-Contract S5-CONTAINER-BYTES, the stronger check):
+ *  `containerSha256` of the container, and `sourcesSha256` of the sources file whenever one is
+ *  there (a reader reads `sources/<tx>.json` by default even for a row naming none; with no file,
+ *  no member, which a reader takes as "there is none"). A reader finding other bytes refuses them
+ *  as it refuses another size (src/blocktracer/chain/ingest.nim `readStated`, lib/stated-bytes.mjs):
+ *  the follower moves a replaced block's replay in after the save that names it
+ *  (lib/held-containers.mjs), and this makes a read in between a refusal, not a mix. */
+export function fileDigests(ct, sources) {
+  const out = {};
+  if (ct) out.containerSha256 = createHash('sha256').update(ct).digest('hex');
+  if (sources) out.sourcesSha256 = createHash('sha256').update(sources).digest('hex');
+  return out;
+}
+
 /** Replay one settled transaction and decide its outcome.
  *
  *  `ctRelative` is what the row will carry (e.g. `ct/0xabc….ct`); `ctPath` is where the
@@ -723,8 +1321,19 @@ async function sourceBundleCount(path) {
  *  not knowable before the replay has run. */
 export async function replayTransaction({
   nodeBin, runtime, url, txHash, ctPath, ctRelative, sourcesPath, sourcesRelative,
-  avm, ctWriter, compactThreshold = 0, bodyStore = '',
+  avm, ctWriter, compactThreshold = 0, bodyStore = '', storeOutcome, metaDatV7,
+  // The block the transaction settled in, so refusal facts are recorded only for this row.
+  blockNumber,
+  budgetS = DEFAULT_REPLAY_BUDGET_S, killGraceS = REPLAY_KILL_GRACE_S,
 }) {
+  if (typeof metaDatV7 !== 'string' || metaDatV7 === '') {
+    throw new RangeError('replayTransaction: metaDatV7 (the meta.dat 7 converter) is required: a '
+      + 'container is stated, digest and all, only after it is converted (convertToMetaDat7)');
+  }
+  if (!Number.isSafeInteger(budgetS) || budgetS <= 0 || !Number.isSafeInteger(killGraceS) || killGraceS < 0) {
+    throw new RangeError(`replayTransaction: budgetS must be a positive whole number of seconds `
+      + `and killGraceS a non-negative one, got ${budgetS} and ${killGraceS}`);
+  }
   const r = await run(nodeBin, [
     '--experimental-wasm-exnref',
     'replay/tools/replay_settled_transaction.mjs',
@@ -773,14 +1382,45 @@ export async function replayTransaction({
     // asks, and a driver too old to know it fails on the run that asks.
     ...(bodyStore ? ['--body-store', String(bodyStore)] : []),
     ...(sourcesPath ? ['--sources', sourcesPath] : []),
+    // ── THE TIME BUDGET, IN TWO LAYERS ──────────────────────────────────────
+    //
+    // `--budget-s` asks the runtime to stop itself (rule 2d); it checks between steps, so it
+    // can overrun by one round. The `timeoutMs` below is the hard stop around it, at budget +
+    // grace (rule 0a): it bounds the round in flight, a hung node call, and a driver too old
+    // to know the flag (such a driver ignores an argument it does not read, so sending it is
+    // safe). Either way the row is `runtime-budget-exceeded`, never a trace.
+    '--budget-s', String(budgetS),
     '--json',
-  ], runtime);
+  ], runtime, { timeoutMs: (budgetS + killGraceS) * 1000 });
 
   const onDisk = existsSync(ctPath);
-  const bytes = onDisk ? (await readFile(ctPath)).length : 0;
-  const decided = decideOutcome(r, ctRelative ?? ctPath, onDisk, bytes);
+  let ctBuf = onDisk ? await readFile(ctPath) : null;
+  const bytes = ctBuf ? ctBuf.length : 0;
+  const decided = decideOutcome(r, ctRelative ?? ctPath, onDisk, bytes, { storeOutcome, txHash, blockNumber });
+  // THE ARCHIVE'S BYTES ARE THE ROW'S: the container is converted to `meta.dat` 7 HERE, before its
+  // label, size and digest are taken, because the engine the site pins reads 7 only and the
+  // uploader converts whatever it is given. A container already at 7 is left as it is, so the
+  // uploader then uploads exactly these bytes and the digest below names what the site serves.
+  if (onDisk && decided.replayed) {
+    await convertToMetaDat7(metaDatV7, ctPath, ctRelative ?? ctPath);
+    ctBuf = await readFile(ctPath);
+    decided.containerBytes = ctBuf.length;
+  }
+  // THE LABEL IS THE BYTES: a container this recorder wrote must be the CTFS version the
+  // producer publishes it under (`RECORDER.traceSchema`), because that string is a term of the
+  // trace's address. A mismatch is a stale label, and every trace under it would be published
+  // where no page looks — refused here, naming both, before anything is written downstream.
+  if (onDisk && decided.replayed) {
+    const problem = containerLabelProblem(ctPath, RECORDER.traceSchema);
+    if (problem) throw new Error(`replayTransaction: ${ctRelative ?? ctPath}: ${problem}`);
+  }
   if (decided.replayed) {
     decided.container = ctRelative ?? ctPath;
+    // THE CONTAINER'S EXACT BYTES (Data-Contract S5-CONTAINER-BYTES, the stronger check): a reader
+    // that finds another file at `container` refuses it, as it refuses one of another size. The
+    // follower moves a replaced block's replay in after the save that names it
+    // (lib/held-containers.mjs); this is what makes a read in between a refusal, not a mix.
+    Object.assign(decided, fileDigests(ctBuf, sourcesPath && existsSync(sourcesPath) ? await readFile(sourcesPath) : null));
     // Absent rather than empty when there is nothing: an absent key reads as "this capture
     // resolved no source", where `""` would read as "there is a file and it is nowhere".
     if (await sourceBundleCount(sourcesPath) > 0) {

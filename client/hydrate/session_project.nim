@@ -127,8 +127,8 @@ proc arrived*(s: LiveSession): bool = s.store.positionReported.val
   ## Whether the engine has stated a position — tick 0 included. The store's
   ## fact (`ReplayDataStore.positionReported`), not inferred from the step.
 
-proc openLiveSession*(backend: BackendService; sourceIsPublished: bool):
-    LiveSession =
+proc openLiveSession*(backend: BackendService; sourceIsPublished: bool;
+                      totalSteps: int): LiveSession =
   ## A session over `backend`, not yet launched (`launchLive` opens the
   ## trace). The backend is a parameter so that the browser's worker and
   ## `tests/tdebugpanes.nim`'s `MockBackendService` run the same code.
@@ -142,6 +142,16 @@ proc openLiveSession*(backend: BackendService; sourceIsPublished: bool):
   session.store.setSessionMode(completedReplay)
   session.store.setSourceAvailability(
     if sourceIsPublished: savVerified else: savUnverified)
+  # THE FLOW WINDOW ONLY WHERE THE PAGE DRAWS IT. The engine answers
+  # `ct/load-flow` with every step of the call the debugger is in, and the
+  # request has no bound to give it: on a recording whose one call holds
+  # 21,014 steps, each step of the session cost an 85 MB answer, which
+  # `project` then dropped because a listing has no line to put a value beside.
+  # The loader is made here, before the launch, because the session's own
+  # would send the first request the moment the trace is open.
+  session.stops = createStopLoader(session.app.session,
+    if inlineValuesLoaded(sourceIsPublished, totalSteps): DefaultStopPanes
+    else: DefaultStopPanes - {spFlow})
   LiveSession(debugger: session, sourcePublished: sourceIsPublished)
 
 proc whenReady(s: LiveSession) =

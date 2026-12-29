@@ -313,8 +313,8 @@ export async function run({ browser, site, j }) {
     // AND FOR THE MARK, NOT ONLY THE ROWS. The live producer writes its rows
     // first and the landing frame's mark after them (`selectLandingFrame`,
     // `holdPinnedFrame`), so a read taken when the first rows appear can judge
-    // "exactly one row marked" before the mark has been written (codetracer-pm
-    // issues/2026-12-05-blocktracer-journeys-act-before-the-live-session-has-settled-one-unledgered-red-per-run.md).
+    // "exactly one row marked" before the mark has been written (see
+    // `lib/probe.mjs`, "WAITING FOR THE STATE A READING IS ABOUT").
     // Waited for: rows, one mark, and that mark on the named anchor. Bounded by
     // the shared-view mount tolerance; on a timeout the last reading is kept,
     // so the assertions below print what was there.

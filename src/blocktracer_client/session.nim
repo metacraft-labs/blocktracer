@@ -1,7 +1,7 @@
 ## Generation pinning — the object that makes a mixed generation impossible.
 ##
 ## `/d/{chain}/current.json` is the one mutable object per chain
-## ([Static-Site-Architecture.md](../../../codetracer-specs/BlockTracer/Static-Site-Architecture.md)
+## (the static-site architecture specification,
 ## §3.3). A session resolves it **once** and carries the generation it saw.
 ## Every generation-scoped read takes a `ChainSession` and derives its
 ## generation from that one field, so no sequence of calls against this API can

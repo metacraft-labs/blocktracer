@@ -1,0 +1,35 @@
+{
+  "_comment": [
+    "THE SHARED displayDecisionId TEST VECTORS (Trace-Artifacts.md section 2.1a).",
+    "",
+    "Read by the producer's tests (tests/tcontract.nim) and by the client's tests",
+    "(client/tests/test_chain_viewmodels.nim), so both sides check one set of values.",
+    "`pairs` is given in the order a caller passes it; the third vector lists its two",
+    "classes in reverse byte order, so it also checks that the derivation sorts."
+  ],
+  "vectors": [
+    {
+      "name": "no admitted class",
+      "pairs": [],
+      "displayDecisionId": "sha256:fee83f59a5f5546e2b60f3c9a2def642709ba86b876d46787437fbfd6767198e"
+    },
+    {
+      "name": "one admitted class",
+      "pairs": [
+        ["0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4",
+         "sha1:358a50e9ae8def303f41a54347286dc8fac4de5e"]
+      ],
+      "displayDecisionId": "sha256:802464de398d873ff62923281d5ef0f1fd7bb90fa843e921711e4db5b976ebfd"
+    },
+    {
+      "name": "two admitted classes, given in reverse order",
+      "pairs": [
+        ["0x1fa4d16bbcc242b144b07ee9a424083ee404ed9ce11037b24c465057b6a92c59",
+         "sha1:0000000000000000000000000000000000000001"],
+        ["0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4",
+         "sha1:358a50e9ae8def303f41a54347286dc8fac4de5e"]
+      ],
+      "displayDecisionId": "sha256:27fbaf7f5326b1f6d293989941f392511c847049353fb1bf465ef9dcce58db3e"
+    }
+  ]
+}

@@ -65,10 +65,18 @@
 //   node tools/chain/ingest-range.mjs --from N --to M \
 //     [--url https://aztec-testnet.drpc.org] [--chain aztec-testnet] \
 //     [--state .chain-state/<chain>] [--ingest-bin ./blocktracer-chain-ingest] \
-//     [--publish-bin ./blocktracer-publish] \
-//     [--backend local|s3] [--dest DIR | --bucket B --endpoint U --prefix P] \
+//     [--publish-bin ./blocktracer-publish (default: the in-repo build)] \
+//     [--backend local|s3] [--dest DIR | --bucket B --endpoint U --prefix P \
+//      --live-copy DIR] \
 //     [--no-publish] [--no-merge] [--refetch] [--pad 9] [--json] \
 //     [--registry-seed <chains.vN.json>]
+//
+//   --live-copy   a staged copy of the bucket's data plane
+//                 (tools/chain/stage-live-data-plane.sh). The publish runs behind a
+//                 container scan of the tree it publishes over what the origin serves
+//                 (tools/chain/scanned-publish.mjs, SEC-962): a local store is its own
+//                 live copy, and an s3 publish without this flag is REFUSED before the
+//                 store is touched, never published unscanned.
 //
 //   --registry-seed  a registry object copied into the fresh tree BEFORE the
 //                    ingest, so `ingest.nim` adds this chain to the store's
@@ -77,26 +85,100 @@
 //                    one, by name.
 //
 //   --refetch     re-fetch a range the ledger already covers (the refresh path)
+//
+//   node tools/chain/ingest-range.mjs --redecide --input SNAPDIR --out SETDIR \
+//     --runtime R [--select generic-error|history-undecided|budget-exceeded|...] [--concurrency N] \
+//     [--replay-rps R] [--replay-budget-s S] [--block-budget-s B] [--limit N] [--from N --to M] \
+//     [--body-dir DIR] --trusted-node <rpc> --node-trust operator-run|trusted|trusted-public \
+//     [--cross-check-url U]
+//
+//   --trusted-node / --node-trust   REQUIRED whenever a row is replayed (Chain-Data-Ingestion
+//                 §4.9): the node a replay reads state from, declared by configuration, and
+//                 why it is acceptable. `--url` must BE that node, or the replay session
+//                 refuses before attempting anything.
+//
+//   --cross-check-url  the INTERIM cross-check (Chain-Data-Ingestion §4.9), off by default: a
+//                 second, independent node every historic state read is also asked of. On
+//                 any difference, or if it cannot be asked, the run stops after saving (exit
+//                 5) and the rows it did not reach are recorded not-attempted.
+//
+//   --redecide    RE-DECIDE named rows instead of ingesting a range (Chain-Data-Ingestion
+//                 §6.2 ⑥): replay exactly the selected rows of SNAPDIR/snapshot.json (a
+//                 follower's, read once and never written, or a sealed history) through
+//                 the body proxy on the current runtime, N at a time behind ONE proxy whose
+//                 --replay-rps paces them all, and write a SEALED RE-DECIDED SET to SETDIR
+//                 (lib/redecided-set.mjs). Resumable: re-running continues SETDIR. Exit 0
+//                 sealed; 75 saved but not finished (throttle, store outage, --limit
+//                 reached nothing more); 66 the input or SETDIR refused.
+//   --select      generic-error: follower rows `runtime-refused` whose runtime class is a
+//                 JavaScript built-in (`Error`, `TypeError`, …) — the v5-era decode errors
+//                 and the ENOENT path faults. history-undecided: history rows
+//                 `not-attempted` or `withheld-no-terms`, at any index. not-first-in-block /
+//                 history-not-first-in-block (L6): follower / history rows a pre-L6 producer
+//                 recorded `not-first-in-block`, which the intra-block overlay now replays.
+//                 budget-exceeded / history-budget-exceeded: follower / history rows a replay
+//                 ran out of time on (`runtime-budget-exceeded`); pass a larger
+//                 --replay-budget-s to give them more.
+//                 store-unasked: follower rows `pruned` / `not-attempted` with no `storeOutcome`
+//                 — the node had pruned the body and the file store was never asked — re-run
+//                 through the body proxy, which asks it. l1-to-l2-pending /
+//                 history-l1-to-l2-pending: rows `l1-to-l2-message-unseedable`, GATED on a runtime
+//                 that tools/chain/runtime-capabilities.json lists as seeding L1-to-L2 messages;
+//                 on any other runtime they stay pending and nothing is replayed or written.
+//                 hydration-unconverged: follower rows
+//                 `runtime-refused` with class HydrationDidNotConverge, which an older runtime's
+//                 12-round hydration bound stopped; the current runtime's bound is 64.
+//   --limit       select only the first N rows (oldest first): the measured trial
+//   --max-load5   start a row only while the host's 5-minute load average is below L
+//                 (a shared host's co-tenant bound); a row in flight is never interrupted
+//   --admit-for   start rows only during the first S seconds of the run; rows in flight
+//                 then finish and the run exits 75 (resumable). A time-capped step sets it
+//                 below its cap so the cap interrupts nothing. Every decided row is saved
+//                 as it is decided, so a stop loses only rows in flight
+//   --leave-pending  comma-separated runtime refusal classes (e.g.
+//                 IntraBlockPredecessorsUnavailable,L1ToL2MessageReadUnanswerable): a row
+//                 refused by one of them is left OUT of the sealed set and listed under
+//                 `leftPending`, so a later runtime can still answer it
 //   --no-merge    ingest ONLY this range's snapshot, not the union — the
 //                 demonstration of what whole-chain generation maps do
 //   --no-publish  fetch and ingest, stop before the object store
 
 import { readFileSync, writeFileSync, existsSync, mkdirSync, renameSync, readdirSync, statSync,
-         linkSync, copyFileSync } from 'node:fs';
+         linkSync, copyFileSync, rmSync } from 'node:fs';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
+import { scannedPublishArgv } from './scanned-publish.mjs';
+import { binDigestFields, defaultPublishBin, publishBinRefusal } from './lib/publish-bin.mjs';
+import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
+import { declaredReplayNode, nodeDeclarationFromArgv,
+  publishableProvenance } from './lib/node-trust.mjs';
+import { crossCheckUrlFromArgv } from './lib/cross-check-url.mjs';
 import { join, resolve, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
+import { fileURLToPath } from 'node:url';
 
-import { classifyRefusal, refusalCounts, assertRefusalsAreClosed, refuseNotFirstInBlock,
+import { classifyRefusal, refusalCounts, assertRefusalsAreClosed,
          refuseBodyUnavailable, refuseBodySourceUnreachable,
-         chainPublishedNoPublicExecution } from './lib/refusal.mjs';
-import { preflightToolchain, replayTransaction } from './lib/replay.mjs';
+         chainPublishedNoPublicExecution, positionInBlock } from './lib/refusal.mjs';
+import { BlockBudgets, blockBudgetSpent, parseBlockBudgetS, parseReplayBudgetS, preflightToolchain,
+         replayTransaction, metaDatV7Problem, ContainerConversionFailed,
+         CONVERTIBLE_COMPACT_THRESHOLD, keepRowAsFound, JUDGEMENT_FIELDS } from './lib/replay.mjs';
 import { startBodyProxy } from './lib/body-proxy.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
-import { SNAPSHOT_FORMAT } from './lib/snapshot-format.mjs';
+import { headerAnswerProblem, transactionsAnswerProblem } from './lib/block-answer.mjs';
+import { SNAPSHOT_FORMAT, settleHeldFormat, assertWritableSnapshot, formatForGrownSnapshot }
+  from './lib/snapshot-format.mjs';
 import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
 import { storeBasePath } from './backfill-bodies.mjs';
+import { REDECIDED_FORMAT, sealRedecidedSet, RedecidedSetRefused,
+  REDECIDE_SELECTIONS, pendingRedecision, admitWhenLoadBelow, admissionOpen, parseMaxLoad5,
+  leavePending, selectionGateProblem, runtimeCommitAt }
+  from './lib/redecided-set.mjs';
+import { readSealedHistory, assertSameRollup } from './site-publish.mjs';
+import { rollupIdentity } from './backfill-history.mjs';
+import { PINNED_NETWORK_CONFIG, readNetworkConfig, storeBases, allowStoreHostsFromArgv }
+  from './lib/aztec-network-config.mjs';
 
 const argv = process.argv.slice(2);
 const arg = (name, dflt) => {
@@ -104,6 +186,10 @@ const arg = (name, dflt) => {
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : dflt;
 };
 const flag = (name) => argv.includes(`--${name}`);
+// The argument checks below call `die`, and this file never defined it, so a bad
+// `--compact-threshold` died with "ReferenceError: die is not defined" instead of its sentence.
+// A function declaration, so it is hoisted like the one in follow-chain.mjs.
+function die(m) { console.error(`ingest-range: ${m}`); process.exit(2); }
 
 const url = arg('url', 'https://aztec-testnet.drpc.org');
 const chain = arg('chain', url.includes('testnet') ? 'aztec-testnet' : 'aztec-mainnet');
@@ -129,12 +215,15 @@ const to = Number(arg('to', undefined));
 const pad = Number(arg('pad', 9));
 const stateDir = resolve(arg('state', `.chain-state/${chain}`));
 const ingestBin = arg('ingest-bin', 'blocktracer-chain-ingest');
-const publishBin = arg('publish-bin', 'blocktracer-publish');
+const publishBin = arg('publish-bin', defaultPublishBin());
+// `blocktracer-publish`'s "re-run" status (`ExitPublishRaced` in publisher.nim).
+const EXIT_PUBLISH_RACED = 4;
 const backend = arg('backend', 'local');
 const dest = arg('dest', join(stateDir, 'store'));
 const bucket = arg('bucket', '');
 const endpoint = arg('endpoint', '');
 const prefix = arg('prefix', '');
+const liveCopy = arg('live-copy', '');
 // "" ⇒ derive it from the covered set; see `generationFor`.
 const generation = arg('generation', '');
 // Pacing and patience, both operator-set, because the sustainable rate is a
@@ -163,23 +252,34 @@ const jsonOnly = flag('json');
 // With it on, this tool stops being metadata-only. See `replayRange`.
 const doReplay = flag('replay');
 const runtime = arg('runtime', '');
+// The interim cross-check (Chain-Data-Ingestion §4.9): a second, independent node every
+// historic state read is also asked of. Off when empty.
+// Parsed strictly (lib/cross-check-url.mjs): any doubt refuses, exit 2, before anything runs.
+let crossCheckUrl = '';
+try { crossCheckUrl = crossCheckUrlFromArgv(argv, url); }
+catch (e) { console.error(`ingest-range: ${e.message}`); process.exit(e.exitCode ?? 2); }
 const nodeBin = arg('node', process.execPath);
 const avm = arg('avm', process.env.AVM_WASM_PATH ?? '');
 const ctWriter = arg('ct-writer', process.env.CT_WRITER_WASM_PATH ?? '');
+// The meta.dat 7 converter, required wherever this replays (--replay, --redecide): see follow-chain.mjs.
+const metaDatV7 = arg('meta-dat-v7', process.env.CT_META_DAT_V7 ?? '');
 
 // ── `--compact-threshold`, the one lever CCP-6 made reachable ──────────────
 //
 // `ctfs-container.md` §1e's threshold is a CEILING IN RAW BYTES. A container at
 // or below it is written at container version 6 with profile byte 1; one above
-// it is written full, at version 5. ZERO therefore means "never compact", and
-// is the default, so a run that does not pass this writes exactly the
-// containers it wrote before the option existed.
+// it is written full, at version 5. ZERO means "never compact". It is NOT the
+// default: every replay's container is converted to meta.dat 7, and meta-dat-v7
+// refuses a version-5 container, so with 0 no row would ever be traced. The
+// default is the deployed follower's 1 GiB (CONVERTIBLE_COMPACT_THRESHOLD).
 //
 // It is read here and forwarded unconditionally rather than only when set —
 // see `lib/replay.mjs` for why an option exercised only on request is an option
 // whose absence is found by the one run that needs it.
 const compactThreshold = (() => {
-  const raw = arg('compact-threshold', process.env.CT_COMPACT_THRESHOLD ?? '0');
+  // THE DEFAULT IS ONE THE CONVERTER ACCEPTS (lib/replay.mjs CONVERTIBLE_COMPACT_THRESHOLD):
+  // every replay here is converted to meta.dat 7, and only a compact container converts.
+  const raw = arg('compact-threshold', process.env.CT_COMPACT_THRESHOLD ?? String(CONVERTIBLE_COMPACT_THRESHOLD));
   if (!/^[0-9]+$/.test(String(raw))) {
     die(`--compact-threshold must be a non-negative integer of raw bytes, got [${raw}]. ` +
         'It is a CEILING: 0 means never compact, and a value below a container\'s own ' +
@@ -188,7 +288,36 @@ const compactThreshold = (() => {
   return String(raw);
 })();
 
-// 0 = every first-in-block transaction in the range. A budget is a statement
+// ── `--replay-budget-s`, THE TIME A REPLAY MAY TAKE ───────────────────────────
+//
+// Forwarded to every replay as the runtime's `--budget-s`, and `run` stops the
+// driver's process group at budget + `REPLAY_KILL_GRACE_S`. Over it the row is
+// `runtime-budget-exceeded` (repairable), never a trace. Default 1200 s: see
+// `DEFAULT_REPLAY_BUDGET_S` in lib/replay.mjs for the 902 s measurement behind it.
+// Replays run one after another here, so without it one slow transaction holds
+// every transaction behind it.
+const replayBudgetS = (() => {
+  try {
+    return parseReplayBudgetS(arg('replay-budget-s', ''));
+  } catch (e) {
+    die(e.message);
+  }
+})();
+
+// ── `--block-budget-s`, THE TIME ONE BLOCK'S REPLAYS MAY TAKE TOGETHER ─────────
+//
+// Each replay's budget is its own or what is left of its block's, whichever is less, and a
+// transaction whose block's budget is spent before it starts is filed
+// `runtime-budget-exceeded` without a replay. Default 3600 s: `DEFAULT_BLOCK_BUDGET_S`.
+const blockBudgetS = (() => {
+  try {
+    return parseBlockBudgetS(arg('block-budget-s', ''));
+  } catch (e) {
+    die(e.message);
+  }
+})();
+
+// 0 = every transaction in the range (every index since L6). A budget is a statement
 // about the RUN and the rows it does not reach say so — `not-attempted`.
 const replayMax = Math.max(0, Number(arg('replay-max', '0')));
 // The proxy's pacing to the UPSTREAM node. Defaults to `--rps` when that is set
@@ -200,7 +329,9 @@ const replayMax = Math.max(0, Number(arg('replay-max', '0')));
 const replayRps = Number(arg('replay-rps', rps > 0 ? String(rps) : '6'));
 const network = arg('network', chain.includes('testnet') ? 'testnet' : 'mainnet');
 const bodyStore = arg('body-store', '');
-const bodyDir = arg('body-dir', join(stateDir, 'bodies'));
+// A re-decide keeps its mirrored bodies beside its set, not in a range state directory.
+const bodyDir = arg('body-dir', flag('redecide') && arg('out', '')
+  ? join(resolve(arg('out', '')), 'bodies') : join(stateDir, 'bodies'));
 // The body source's own patience, separate from the node's. It is a different host with a
 // different owner and — for Aztec — no failover at all (Chain-Data-Ingestion.md §4.8), so
 // "how long do we wait for a body" is not the same operator decision as "how fast may we
@@ -212,8 +343,8 @@ const storeTimeoutMs = Math.max(1000, Number(arg('store-timeout-ms', '30000')));
 // chain is ADDED to the store's existing rows rather than replacing them. See
 // the block beside `treeDir`.
 const registrySeed = arg('registry-seed', '');
-const configRef = arg('config',
-  'https://raw.githubusercontent.com/AztecProtocol/networks/main/network_config.json');
+const configRef = arg('config', PINNED_NETWORK_CONFIG);
+const allowStoreHosts = allowStoreHostsFromArgv(argv);
 
 // `!from` REFUSED HEIGHT ZERO, which is the one height a genesis-to-tip pass
 // starts at. The guard means "were numbers supplied", so it has to ask that
@@ -222,7 +353,33 @@ const configRef = arg('config',
 // reports `oldestHistoricBlockNumber: 1` — but that is a fact about the chain
 // and belongs in the caller's range, not in an argument check that cannot say
 // why it refused.
-if (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to < from) {
+const redecideMode = flag('redecide');
+// THE REPLAY NODE IS DECLARED BEFORE ANYTHING IS FETCHED (Chain-Data-Ingestion §4.9): a run
+// that will replay refuses here, exit 2, with zero requests to the node, rather than after
+// it has fetched the range. The replay session checks again before it starts the proxy.
+// the re-decide's own arguments first: a usage error is reported without a node or a request
+if (redecideMode && redecideUsageProblem()) process.exit(2);
+// A GATED selection (l1-to-l2-pending) on a runtime that cannot answer it: nothing is replayed,
+// nothing is written, and no node is asked; the rows stay pending as published. Exit 0.
+if (redecideMode) {
+  const select = arg('select', 'generic-error');
+  const gate = selectionGateProblem(select, runtimeCommitAt(runtime));
+  if (gate) {
+    console.error(`ingest-range --redecide: LEFT PENDING: ${gate}`);
+    console.log(JSON.stringify({ select, pending: true, replayed: 0, reason: gate }));
+    process.exit(0);
+  }
+}
+let REPLAY_NODE = null; // the declared node (§4.9); null when nothing is replayed
+if (doReplay || redecideMode) {
+  try { REPLAY_NODE = declaredReplayNode({ url, chain, crossCheckUrl, ...nodeDeclarationFromArgv(argv) }); }
+  catch (e) { console.error(`ingest-range: ${e.message}`); process.exit(2); }
+  await resolveNodeRefs(); // the declared node's addresses, replaced literally in every detail (B3)
+  const why = metaDatV7Problem(metaDatV7);
+  if (why) { console.error(`ingest-range: ${why}`); process.exit(2); }
+}
+if (!redecideMode
+    && (!Number.isFinite(from) || !Number.isFinite(to) || from < 0 || to < from)) {
   console.error('usage: --from N --to M [--url U] [--chain C] [--state DIR] …');
   process.exit(2);
 }
@@ -262,6 +419,13 @@ if (registrySeed) {
   }
 }
 
+// THE PUBLISHER, after every argument has been read and checked (a bad argument, a missing
+// range and a re-decide left pending each keep their own answer) and before anything is
+// fetched, replayed or written: a missing or non-executable publisher is refused now, not
+// after the fetch, the replay and the ingest (lib/publish-bin.mjs).
+// A RE-DECIDE PUBLISHES NOTHING (it writes a set under --out), so it needs no publisher.
+{ const why = publishBinRefusal(publishBin, { publishes: !noPublish && !redecideMode }); if (why) die(why); }
+
 const say = (m) => { if (!jsonOnly) console.error(`ingest-range: ${m}`); };
 const padN = (n) => String(n).padStart(pad, '0');
 const rangeKey = `${padN(from)}-${padN(to)}`;
@@ -284,9 +448,6 @@ function codeVersion() {
     const r = spawnSync('git', a, { cwd: process.cwd(), encoding: 'utf8' });
     return r.status === 0 ? r.stdout.trim() : '';
   };
-  const digest = (p) => {
-    try { return sha(readFileSync(p)).slice(0, 16); } catch { return ''; }
-  };
   const resolveBin = (b) => {
     if (b.includes('/')) return resolve(b);
     const r = spawnSync('command', ['-v', b], { shell: true, encoding: 'utf8' });
@@ -295,8 +456,10 @@ function codeVersion() {
   return {
     commit: git(['rev-parse', 'HEAD']),
     dirty: git(['status', '--porcelain']).length > 0,
-    ingestBinDigest: digest(resolveBin(ingestBin)),
-    publishBinDigest: digest(resolveBin(publishBin)),
+    // A binary that cannot be read is recorded as absent (`null` and `…Missing: true`),
+    // never as the digest '' (lib/publish-bin.mjs `binDigestFields`).
+    ...binDigestFields('ingestBin', resolveBin(ingestBin)),
+    ...binDigestFields('publishBin', resolveBin(publishBin)),
   };
 }
 
@@ -530,7 +693,8 @@ async function fetchRange(nodeInfo, tip, finalized, replayableFrom) {
     // It is recorded separately and the range is reported short, so the ledger
     // cannot later be read as "the chain has no block here".
     if (isThrottle(head)) { throttledOut.push(n); continue; }
-    if (!head || head.__err) {
+    // An answer for another block (lib/block-answer.mjs) is no answer for this one.
+    if (headerAnswerProblem(n, head)) {
       // A height the node does not serve is RECORDED as not served, never
       // written as an empty block: an invented row is indistinguishable from a
       // real block that settled nothing, and the ledger has to be able to say
@@ -558,12 +722,14 @@ async function fetchRange(nodeInfo, tip, finalized, replayableFrom) {
       // with an empty transaction list — a block that silently loses its
       // contents is worse than a block that is missing, because nothing
       // downstream can tell it apart from a genuinely empty one.
-      if (isThrottle(full) || !full || full.__err || !full.body) {
+      // ...nor with a list for another block, nor an empty list for a block that used gas
+      // (lib/block-answer.mjs).
+      if (isThrottle(full) || transactionsAnswerProblem(n, head, full)) {
         // `row` is not appended until the end of the iteration, so skipping
         // here leaves nothing behind to undo beyond the `served` tally.
         served--; throttledOut.push(n); continue;
       }
-      for (const [i, eff] of (full.body.txEffects ?? []).entries()) {
+      for (const [i, eff] of full.body.txEffects.entries()) {
         row.transactions.push(eff.txHash);
         // ── WHAT A ROW SAYS BEFORE ANYTHING IS REPLAYED ────────────────────
         //
@@ -593,17 +759,19 @@ async function fetchRange(nodeInfo, tip, finalized, replayableFrom) {
         // every one of these rows with what the driver decided. What survives it
         // are the transactions a budget or a rate limit stopped the run reaching,
         // which is exactly what this reason means.
-        const why = i !== 0
-          ? refuseNotFirstInBlock({ blockNumber: n, txIndexInBlock: i,
-                                    where: 'ingest-range.mjs' })
-          : { outcome: 'not-attempted', ...classifyRefusal({
+        //
+        // AT ANY INDEX OF THE BLOCK since L6. An index > 0 row was `not-first-in-block`
+        // here, because the runtime could replay only index 0; it now replays any index
+        // against the parent state plus the block body's earlier effects, so the row is
+        // the same placeholder an index-0 one is (`chain-snapshot@4` prohibits the old one).
+        const why = { outcome: 'not-attempted', ...classifyRefusal({
               condition: 'historic-range-not-replayed',
               where: 'ingest-range.mjs',
               narrative: doReplay
-                ? `This transaction is first in block ${n} and its body is obtainable `
+                ? `This transaction is ${positionInBlock(n, i)} and its body is obtainable `
                   + `from the keyless transaction file store, so it is replayable from `
                   + `published data. This run was asked to replay and did not reach it.`
-                : `This transaction is first in block ${n}, so it can be re-executed `
+                : `This transaction is ${positionInBlock(n, i)}, so it can be re-executed `
                   + `from published data: the node no longer serves its body, but the `
                   + `keyless transaction file store does, for the whole chain. This `
                   + `range was ingested without --replay, so nothing was attempted and `
@@ -635,7 +803,9 @@ async function fetchRange(nodeInfo, tip, finalized, replayableFrom) {
     format: SNAPSHOT_FORMAT,
     provenance: {
       kind: 'live-capture',
-      chain, label, endpoint: url,
+      chain, label,
+      // §4.9: the node this run's replays read state from, and why it is acceptable.
+      ...(doReplay ? { replayNode: REPLAY_NODE.provenance } : {}),
       capturedAt: new Date().toISOString(),
       firstCapturedAt: new Date().toISOString(),
       // §5.3: who recorded this and in what schema, and how the prestate was obtained —
@@ -671,7 +841,9 @@ async function fetchRange(nodeInfo, tip, finalized, replayableFrom) {
   // `tools/chain/measurements/published-object-set.json`, taken off the tree the
   // genesis-to-tip run left on disk, with the key-set digests a count cannot carry.
   assertRefusalsAreClosed(snap.transactions);
+  assertWritableSnapshot(snap, p);
   const tmp = `${p}.tmp`;
+  assertPublishableProvenance(snap, 'tools/chain/ingest-range.mjs'); // §4.9, the write-time gate
   writeFileSync(tmp, JSON.stringify(snap, null, 1) + '\n');
   renameSync(tmp, p);
 
@@ -729,10 +901,9 @@ const recount = recountSnapshot;
 //
 // It is IDEMPOTENT over already-traced rows: a transaction that produced a
 // container is never replayed again, so a re-run costs only what it has left to do.
-async function replayRange(dir) {
-  const p = join(dir, 'snapshot.json');
-  const snap = JSON.parse(readFileSync(p, 'utf8'));
-  const t0 = Date.now();
+/** The toolchain, the body source and the proxy: everything a replay needs before its
+ *  first row. Shared by `replayRange` and `--redecide`. */
+async function openReplaySession() {
 
   // ── the toolchain, proved BEFORE anything is spent on it ──────────────────
   //
@@ -747,25 +918,26 @@ async function replayRange(dir) {
     return { ok: false, problems: ['--replay needs --runtime <path-to-aztec-avm-runtime>; '
       + 'this repository carries no AVM'] };
   }
+  // The node a replay reads state from must be declared (Chain-Data-Ingestion §4.9).
+  const nodeRefused = REPLAY_NODE.refusedNow();
+  if (nodeRefused) return { ok: false, problems: [nodeRefused] };
   const pre = await preflightToolchain({ nodeBin, runtime, avm, ctWriter });
   if (!pre.ok) return { ok: false, problems: pre.problems };
 
   // ── where the bodies come from ────────────────────────────────────────────
   //
   // DERIVED, NEVER PASTED — the rule `backfill-bodies.mjs` states at length. The
-  // base URL is `txCollectionFileStoreUrls` out of `AztecProtocol/networks`, and
+  // base URL is `txCollectionFileStoreUrls` out of the pinned `AztecProtocol/networks` copy
+  // (lib/aztec-network-config.mjs, hosts allow-listed), and
   // the path segment beneath it is computed from THIS node's own answer, so a
   // store location cannot silently drift onto a different deployment from the one
   // the hashes came from.
   let base = bodyStore;
   if (!base) {
     try {
-      const res = await fetch(configRef);
-      if (!res.ok) throw new Error(`HTTP ${res.status}`);
-      const cfg = await res.json();
-      base = cfg?.[network]?.txCollectionFileStoreUrls?.[0] ?? '';
+      base = storeBases(await readNetworkConfig(configRef), network, { allowHosts: allowStoreHosts })[0] ?? '';
     } catch (e) {
-      return { ok: false, problems: [`could not read ${configRef}: ${e.message}. `
+      return { ok: false, problems: [`could not use ${configRef}: ${e.message}. `
         + `Pass --body-store <url> to name the transaction file store directly.`] };
     }
   }
@@ -780,229 +952,348 @@ async function replayRange(dir) {
     return { ok: false, problems: [e.message] };
   }
 
-  const proxy = await startBodyProxy({
+  let proxy;
+  try {
+  proxy = await startBodyProxy({
     upstreamUrl: url, runtime, storeBase: base, storeBasePath: basePath,
-    bodyDir, rps: replayRps, storeAttempts, storeTimeoutMs,
+    bodyDir, rps: replayRps, storeAttempts, storeTimeoutMs, crossCheckUrl,
     log: (m) => say(`proxy: ${m}`),
   });
+  } catch (e) {
+    // A cross-check that will not start (another network, an unreachable second node) is a
+    // refusal of the session, never a silent fall-back to an unchecked replay.
+    return { ok: false, problems: [e.message] };
+  }
 
-  const runtimeCommit = (() => {
-    const r = spawnSync('git', ['rev-parse', 'HEAD'], { cwd: runtime, encoding: 'utf8' });
-    return r.status === 0 ? r.stdout.trim() : '';
-  })();
+  // A PACKAGED runtime has no `.git`; it stamps its pinned revision in `.runtime-commit`.
+  // `runtimeCommitAt` reads the runtime's OWN HEAD or that stamp, never the HEAD of a
+  // repository the runtime merely sits inside, and answers '' otherwise.
+  const runtimeCommit = runtimeCommitAt(runtime);
 
-  const perTxMs = [];
-  let attempted = 0;
+  return { ok: true, pre, base, basePath, proxy, runtimeCommit };
+}
+
+/** Decide ONE row (any index since L6) in place: ask the store, then replay. Returns `{}`, or
+ *  `{ stop }` when the run must end (a throttled node, an unreachable store) — the row is
+ *  then left as it was found apart from its cleared judgement fields — or `{ left }` when the
+ *  container could not be converted: the row is then EXACTLY as it was found. */
+async function decideRow(t, ctx) {
+  const { proxy } = ctx;
+  const putBack = keepRowAsFound(t);
+  // ── A RE-RUN RE-DECIDES, AND A STALE VERDICT MUST NOT SURVIVE IT ──────
+  //
+  // This loop is resumable, so a row reaching it may already carry the
+  // findings of an earlier attempt — a `refusal` class name, a `detail`, a
+  // `refusalReason`. `Object.assign` does not clear a key the new verdict
+  // fails to set, so without this a transaction reclassified from
+  // `runtime-refused` to `private-only` would keep the crash it was misfiled
+  // by, and one that came to be traced would keep the sentence saying it was
+  // not. Every field that is a JUDGEMENT is dropped; every field that is an
+  // OBSERVATION about the transaction — hash, block, index, revertCode, fee —
+  // is untouched, because those came from the chain and not from us.
+  for (const k of JUDGEMENT_FIELDS) { // lib/replay.mjs
+    delete t[k];
+  }
+
+  // ── ASK THE BODY BEFORE SPENDING A PROCESS ON IT ──────────────────────
+  //
+  // Two of the outcomes a transaction can have are decidable from the body
+  // alone, and both were previously reached the expensive way — by spawning
+  // the driver, letting it make a dozen node calls, and reading what it died
+  // of. The proxy has already fetched and decoded the body by the time either
+  // question is asked, so asking costs nothing that the replay would not have
+  // spent one moment later, and it saves the process, the calls and — in the
+  // second case — a crash that has to be INTERPRETED rather than measured.
+  const seen = await proxy.inspect(t.txHash);
+
+  // ── FOUR STORE OUTCOMES, AND THEY ARE NOT ONE FACT ────────────────────
+  //
+  // This was `if (seen.outcome !== 'verified')` into `refuseBodyUnavailable`
+  // for all four of `absent`, `mismatched`, `truncated` and `unavailable`.
+  // `backfill-bodies.mjs`'s own header states at length why that collapse is
+  // wrong — "one says the corpus has a hole, the other says the corpus lied",
+  // and `unavailable` "is a statement about the RUN, not about the corpus" —
+  // and this seam folded all of it back together at the one place where the
+  // answer is PUBLISHED. `body-unavailable` is declared durability
+  // `permanent`, so a store 503, a 429 or a TLS failure published "this
+  // transaction can never be re-executed" about a body the store holds.
+  if (seen.outcome === 'unavailable') {
+    // A STATEMENT ABOUT THE RUN. Repairable, and it says what to do about it.
+    Object.assign(t, refuseBodySourceUnreachable({
+      blockNumber: t.blockNumber,
+      storeOutcome: seen.outcome, storeReason: seen.reason,
+      where: 'ingest-range.mjs replayRange',
+    }), { storeOutcome: seen.outcome, storeReason: seen.reason });
+    ctx.storeUnreachable++;
+    // AND IT CAN END THE RUN, exactly as the node path's throttle does. The
+    // proxy sets this when the store asked for longer than the honoured wait
+    // or stopped answering altogether; continuing would meet the same host
+    // for every remaining key and write this reason onto the whole range.
+    if (proxy.storeThrottled) return { stop: 'body-store-unreachable-this-run' };
+    return {};
+  }
+
+  if (seen.outcome === 'mismatched') {
+    // ── "THE CORPUS LIED", AND IT IS AN ALARM HERE TOO ──────────────────
+    //
+    // A 200 whose leading 32 bytes are some other hash is a miss wearing a
+    // success, and it is the one failure the whole single-source trust model
+    // rests on catching: `Tx.toBuffer()` serialises `txHash` first, so on a
+    // correct payload those bytes ARE the key. `backfill-bodies.mjs` exits 1
+    // on it — "the exit code says whether the JOIN HELD" — and this seam
+    // filed it as `body-unavailable` and exited 0, so the mirroring tool
+    // treated it as a contradiction and the publishing path treated it as a
+    // pruned body. Two tools, one corpus, opposite verdicts.
+    //
+    // The row still gets an honest reason so the page is not blank, and the
+    // RUN is what fails: this is not a property of the transaction.
+    Object.assign(t, refuseBodyUnavailable({
+      blockNumber: t.blockNumber,
+      observedAs: `the keyless transaction file store answered a 200 for its key whose `
+        + `leading 32 bytes are a DIFFERENT transaction hash, which is not a body`,
+      // THE EVIDENCE FOR THE SECOND CLAUSE, PASSED IN RATHER THAN ASSUMED. This member
+      // is durability PERMANENT and `refuseBodyUnavailable` now refuses to write it
+      // without the store's own answer about this key — see
+      // `BodyUnavailableWithoutStoreEvidence`. The same value goes onto the row below,
+      // so the evidence outlives the run that gathered it.
+      storeOutcome: seen.outcome,
+      where: 'ingest-range.mjs replayRange',
+    }), { storeOutcome: seen.outcome, storeReason: seen.reason });
+    ctx.mismatchedBodies.push({ txHash: t.txHash, blockNumber: t.blockNumber,
+                            reason: seen.reason });
+    return {};
+  }
+
+  if (seen.outcome !== 'verified') {
+    // `absent` — the store answered 404 — or `truncated`, a 200 that is not a
+    // body. The node prunes bodies and the file store does not hold this one
+    // either, so nothing serves it. That is `body-unavailable`, permanent, and
+    // it is the ONE case where the old `pruned` sentence was right all along.
+    Object.assign(t, refuseBodyUnavailable({
+      blockNumber: t.blockNumber,
+      observedAs: `the keyless transaction file store — which serves bodies for the rest `
+        + `of this chain's history — answered ${seen.outcome} for its key too`,
+      // As above: the store's answer is the evidence for the permanent claim and is
+      // required by the producer rather than inferred from the branch it is in.
+      storeOutcome: seen.outcome,
+      where: 'ingest-range.mjs replayRange',
+    }), { storeOutcome: seen.outcome, storeReason: seen.reason });
+    return {};
+  }
+
+  if (seen.publicCalls === 0) {
+    // A PRIVATE-ONLY TRANSACTION, AND IT IS NOT A REFUSAL. There is no public
+    // execution to re-run: the private half ran in a wallet and only its
+    // effects were published. `private-only` carries a sentence and NO reason
+    // id, which is how `blocktracer_client/trace.nim` has always distinguished
+    // "the chain never published this execution" from "we declined it" — a
+    // distinction the producer side could not express until this outcome
+    // existed, so these rows used to be `runtime-refused` (repairable) off the
+    // back of a driver crash.
+    Object.assign(t, { bodyRetained: true, publicCalls: 0 },
+                  chainPublishedNoPublicExecution({ blockNumber: t.blockNumber }));
+    delete t.refusalReason;
+    return {};
+  }
+
+  // THE BLOCK'S BUDGET (`--block-budget-s`), as the follower applies it.
+  const txBudgetS = ctx.blocks.budgetFor(t.blockNumber, replayBudgetS);
+  if (txBudgetS === 0) {
+    Object.assign(t, { bodyRetained: true }, blockBudgetSpent(t.blockNumber, blockBudgetS));
+    return {};
+  }
+  ctx.attempted++;
+  const started = Date.now();
+  const ctRel = `ct/${t.txHash}.ct`;
+  const srcRel = `sources/${t.txHash}.json`;
+  // ITS OWN PATH ON THE PROXY, one per replay, so its state answers are counted for it alone.
+  const session = proxy.replaySession(t.txHash);
+  // NOTHING OLD UNDER THESE NAMES: the row being re-decided names no file (cleared above), and a
+  // replay that writes no sources must not have an earlier replay's file named on its row.
+  rmSync(join(ctx.dir, ctRel), { force: true });
+  rmSync(join(ctx.dir, srcRel), { force: true });
+  const decided = await replayTransaction({
+    // the session above: `session.take()` below reads its account
+    nodeBin, runtime, url: session.url, txHash: t.txHash, blockNumber: t.blockNumber,
+    ctPath: join(ctx.dir, ctRel), ctRelative: ctRel,
+    sourcesPath: join(ctx.dir, srcRel), sourcesRelative: srcRel,
+    avm, ctWriter, compactThreshold, budgetS: txBudgetS, metaDatV7,
+    // the store's answer for this key (asked above): decides SettledTransactionNotFound's member
+    storeOutcome: seen.outcome,
+  }).catch((e) => {
+    if (!(e instanceof ContainerConversionFailed)) throw e;
+    return { conversionFailed: e.message };
+  });
+  // A STATE ANSWER THAT COULD NOT BE PROVEN (the second node had pruned the block, and the first
+  // node's answer carried no proof: Chain-Data-Ingestion §4.9 limit 4) DECIDES NOTHING. The
+  // replay ran on an answer the proxy refused, so whatever it concluded is not this
+  // transaction's: the row stays EXACTLY as it was found, it is counted, and the run goes on
+  // with the next one. A later run offers it again; it never stops a run, so it cannot hold
+  // every later run at the same transaction. (A real contradiction stops the run in the proxy.)
+  const account = session.take();
+  if (account.unprovable.length) {
+    ctx.attempted--;
+    say(`  ${t.txHash}: ${account.unprovable.length} state answer(s) could not be proven `
+      + `(${account.unprovable[0].method}: ${account.unprovable[0].why}); deferred, left as it was`);
+    rmSync(join(ctx.dir, ctRel), { force: true });
+    rmSync(join(ctx.dir, srcRel), { force: true });
+    putBack();
+    ctx.deferredUnprovable.push({ txHash: t.txHash, blockNumber: t.blockNumber,
+      unprovable: account.unprovable });
+    return { left: 'state-unprovable' };
+  }
+  // A CONVERSION THAT FAILED IS NO ROW: the row stays EXACTLY as it was found (not attempted,
+  // with its own reason; its judgement was cleared above, so it is put back) and its files go;
+  // re-running the range offers it again.
+  if (decided.conversionFailed) {
+    ctx.attempted--;
+    say(`  ${t.txHash}: ${decided.conversionFailed}; left not attempted`);
+    rmSync(join(ctx.dir, ctRel), { force: true });
+    rmSync(join(ctx.dir, srcRel), { force: true });
+    putBack();
+    // COUNTED, so a row that can never be converted (a container over the threshold is written
+    // at version 5) is seen in the summary and not only as an exit 75 that repeats.
+    ctx.notConverted.push({ txHash: t.txHash, blockNumber: t.blockNumber, why: decided.conversionFailed });
+    return { left: 'container-conversion-failed' };
+  }
+  const ms = Date.now() - started;
+  ctx.blocks.spend(t.blockNumber, ms);
+
+  // A THROTTLE THAT ARRIVED DURING THIS REPLAY IS NOT THIS TRANSACTION'S
+  // REFUSAL. The proxy answers a throttled call with a JSON-RPC error, the
+  // driver dies on it, and `decideOutcome` would file whatever class it named
+  // against a transaction that had done nothing wrong. So the proxy's own flag
+  // is consulted first and the row is left `not-attempted`, which is what it is.
+  if (proxy.throttled) {
+    ctx.attempted--;
+    return { stop: 'endpoint-throttled-this-run' };
+  }
+  // THE SAME FOR THE CROSS-CHECK: two nodes disagreeing, or the second one unreachable, is
+  // a fact about this run's sources, not about the transaction. Neither node is trusted
+  // for the rest of the run; the row is left `not-attempted`, and re-running repairs it.
+  if (proxy.crossCheckMismatched) {
+    ctx.attempted--;
+    return { stop: 'node-cross-check-mismatch-this-run' };
+  }
+  if (proxy.crossCheckUnreachable) {
+    ctx.attempted--;
+    return { stop: 'node-cross-check-unreachable-this-run' };
+  }
+  ctx.perTxMs.push(ms);
+
+  // `recordedBy` is per ROW and not per snapshot: a range may be replayed over
+  // more than one runtime build, and `ingest.nim` derives `recorderVersion` from
+  // this field first. Same reason `follow-chain.mjs` stamps it.
+  Object.assign(t, { bodyRetained: true, recordedBy: ctx.runtimeCommit,
+                     // PER ROW (§4.9): rows replayed against a declared node stay distinguishable
+                     // from earlier rows, whose node nobody declared. Never a URL.
+                     replayNode: REPLAY_NODE.provenance,
+                     replayedAt: new Date().toISOString(), replayMs: ms,
+                     // HOW ITS STATE WAS CHECKED, only when there was a second node: compared with
+                     // it, or proven against a header both gave (it had pruned the block).
+                     // Absent when it read no state at all, so it never claims a check that did not happen.
+                     ...(proxy.stats.crossCheck.url && account.compared + account.proven > 0
+                       ? { stateCheck: account.proven === 0 ? 'compared' : account.compared === 0 ? 'proven' : 'mixed' }
+                       : {}) }, decided);
+  // A traced row must carry NO refusal reason — `auditRefusals` refuses the two
+  // statements folded together — and `decided` does not clear a key it does not
+  // set, so a placeholder's reason would survive onto a successful replay.
+  if (decided.replayed) { delete t.refusalReason; delete t.reason; delete t.detail; }
+  return {};
+}
+
+/** A run's state answers by how they were checked (Chain-Data-Ingestion §4.9 limit 4): compared
+ *  with the second node, proven against a header both gave, or unprovable (deferred). Null when
+ *  there was no second node. */
+function stateCheckCounts(proxy) {
+  const c = proxy.stats.crossCheck;
+  return c.url ? { compared: c.compared, proven: c.proven, unprovable: c.unprovable,
+    prunedAnswers: c.pruned, headersCompared: c.headers } : null;
+}
+
+async function replayRange(dir) {
+  const p = join(dir, 'snapshot.json');
+  const snap = JSON.parse(readFileSync(p, 'utf8'));
+  const t0 = Date.now();
+
+  const session = await openReplaySession();
+  if (!session.ok) return session;
+  const { pre, base, basePath, proxy, runtimeCommit } = session;
+  const ctx = { proxy, dir, runtimeCommit, attempted: 0, perTxMs: [], storeUnreachable: 0,
+                blocks: new BlockBudgets(blockBudgetS),
+                mismatchedBodies: [], notConverted: [], deferredUnprovable: [] };
   let stoppedBy = null;
-  // THE TWO STORE FACTS THAT REACH THE REPORT AND THE EXIT CODE. `storeOutcome` and
-  // `storeReason` were written onto rows and read by nothing — the review's finding, and
-  // a field with no consumer is a field nobody notices going wrong. These are the
-  // consumers: `storeUnreachable` is how much of the range is outstanding for want of a
-  // host, and `mismatchedBodies` is a corpus contradiction, which the driver turns into a
-  // non-zero exit the way `backfill-bodies.mjs` already does.
-  let storeUnreachable = 0;
-  const mismatchedBodies = [];
   mkdirSync(join(dir, 'ct'), { recursive: true });
   mkdirSync(join(dir, 'sources'), { recursive: true });
 
   for (const t of snap.transactions) {
     // Already traced by an earlier run of this same range. Nothing to redo.
     if (t.outcome === 'replayed' || t.outcome === 'divergent') continue;
-    // Not ours to attempt: index > 0 cannot be re-executed from published data
-    // at any age, which is the runtime's constraint and not a budget.
-    if (!t.firstInBlock) continue;
+    // EVERY INDEX IS ATTEMPTED since L6: this skipped index > 0, which the runtime could
+    // not replay. It now replays transaction k against the parent state plus the effects
+    // of 0..k-1 from the block body. `snap.transactions` is in block and index order.
+    if (REPLAY_NODE.refusedNow()) { stoppedBy = 'replay-node-refused-this-run'; break; }
     if (proxy.throttled) { stoppedBy = 'endpoint-throttled-this-run'; break; }
-    if (replayMax > 0 && attempted >= replayMax) { stoppedBy = 'beyond-this-run-budget'; break; }
+    if (proxy.crossCheckMismatched) { stoppedBy = 'node-cross-check-mismatch-this-run'; break; }
+    if (proxy.crossCheckUnreachable) { stoppedBy = 'node-cross-check-unreachable-this-run'; break; }
+    if (replayMax > 0 && ctx.attempted >= replayMax) { stoppedBy = 'beyond-this-run-budget'; break; }
 
-    // ── A RE-RUN RE-DECIDES, AND A STALE VERDICT MUST NOT SURVIVE IT ──────
-    //
-    // This loop is resumable, so a row reaching it may already carry the
-    // findings of an earlier attempt — a `refusal` class name, a `detail`, a
-    // `refusalReason`. `Object.assign` does not clear a key the new verdict
-    // fails to set, so without this a transaction reclassified from
-    // `runtime-refused` to `private-only` would keep the crash it was misfiled
-    // by, and one that came to be traced would keep the sentence saying it was
-    // not. Every field that is a JUDGEMENT is dropped; every field that is an
-    // OBSERVATION about the transaction — hash, block, index, revertCode, fee —
-    // is untouched, because those came from the chain and not from us.
-    for (const k of ['refusal', 'refusalReason', 'reason', 'detail',
-                     'storeOutcome', 'storeReason', 'container', 'containerBytes',
-                     'sourceBundles', 'effects', 'recording', 'artifacts',
-                     'skipped', 'roots', 'rootsAnyAgree', 'publicCalls']) {
-      delete t[k];
-    }
-
-    // ── ASK THE BODY BEFORE SPENDING A PROCESS ON IT ──────────────────────
-    //
-    // Two of the outcomes a transaction can have are decidable from the body
-    // alone, and both were previously reached the expensive way — by spawning
-    // the driver, letting it make a dozen node calls, and reading what it died
-    // of. The proxy has already fetched and decoded the body by the time either
-    // question is asked, so asking costs nothing that the replay would not have
-    // spent one moment later, and it saves the process, the calls and — in the
-    // second case — a crash that has to be INTERPRETED rather than measured.
-    const seen = await proxy.inspect(t.txHash);
-
-    // ── FOUR STORE OUTCOMES, AND THEY ARE NOT ONE FACT ────────────────────
-    //
-    // This was `if (seen.outcome !== 'verified')` into `refuseBodyUnavailable`
-    // for all four of `absent`, `mismatched`, `truncated` and `unavailable`.
-    // `backfill-bodies.mjs`'s own header states at length why that collapse is
-    // wrong — "one says the corpus has a hole, the other says the corpus lied",
-    // and `unavailable` "is a statement about the RUN, not about the corpus" —
-    // and this seam folded all of it back together at the one place where the
-    // answer is PUBLISHED. `body-unavailable` is declared durability
-    // `permanent`, so a store 503, a 429 or a TLS failure published "this
-    // transaction can never be re-executed" about a body the store holds.
-    if (seen.outcome === 'unavailable') {
-      // A STATEMENT ABOUT THE RUN. Repairable, and it says what to do about it.
-      Object.assign(t, refuseBodySourceUnreachable({
-        blockNumber: t.blockNumber,
-        storeOutcome: seen.outcome, storeReason: seen.reason,
-        where: 'ingest-range.mjs replayRange',
-      }), { storeOutcome: seen.outcome, storeReason: seen.reason });
-      storeUnreachable++;
-      // AND IT CAN END THE RUN, exactly as the node path's throttle does. The
-      // proxy sets this when the store asked for longer than the honoured wait
-      // or stopped answering altogether; continuing would meet the same host
-      // for every remaining key and write this reason onto the whole range.
-      if (proxy.storeThrottled) {
-        stoppedBy = 'body-store-unreachable-this-run';
-        break;
-      }
-      continue;
-    }
-
-    if (seen.outcome === 'mismatched') {
-      // ── "THE CORPUS LIED", AND IT IS AN ALARM HERE TOO ──────────────────
-      //
-      // A 200 whose leading 32 bytes are some other hash is a miss wearing a
-      // success, and it is the one failure the whole single-source trust model
-      // rests on catching: `Tx.toBuffer()` serialises `txHash` first, so on a
-      // correct payload those bytes ARE the key. `backfill-bodies.mjs` exits 1
-      // on it — "the exit code says whether the JOIN HELD" — and this seam
-      // filed it as `body-unavailable` and exited 0, so the mirroring tool
-      // treated it as a contradiction and the publishing path treated it as a
-      // pruned body. Two tools, one corpus, opposite verdicts.
-      //
-      // The row still gets an honest reason so the page is not blank, and the
-      // RUN is what fails: this is not a property of the transaction.
-      Object.assign(t, refuseBodyUnavailable({
-        blockNumber: t.blockNumber,
-        observedAs: `the keyless transaction file store answered a 200 for its key whose `
-          + `leading 32 bytes are a DIFFERENT transaction hash, which is not a body`,
-        // THE EVIDENCE FOR THE SECOND CLAUSE, PASSED IN RATHER THAN ASSUMED. This member
-        // is durability PERMANENT and `refuseBodyUnavailable` now refuses to write it
-        // without the store's own answer about this key — see
-        // `BodyUnavailableWithoutStoreEvidence`. The same value goes onto the row below,
-        // so the evidence outlives the run that gathered it.
-        storeOutcome: seen.outcome,
-        where: 'ingest-range.mjs replayRange',
-      }), { storeOutcome: seen.outcome, storeReason: seen.reason });
-      mismatchedBodies.push({ txHash: t.txHash, blockNumber: t.blockNumber,
-                              reason: seen.reason });
-      continue;
-    }
-
-    if (seen.outcome !== 'verified') {
-      // `absent` — the store answered 404 — or `truncated`, a 200 that is not a
-      // body. The node prunes bodies and the file store does not hold this one
-      // either, so nothing serves it. That is `body-unavailable`, permanent, and
-      // it is the ONE case where the old `pruned` sentence was right all along.
-      Object.assign(t, refuseBodyUnavailable({
-        blockNumber: t.blockNumber,
-        observedAs: `the keyless transaction file store — which serves bodies for the rest `
-          + `of this chain's history — answered ${seen.outcome} for its key too`,
-        // As above: the store's answer is the evidence for the permanent claim and is
-        // required by the producer rather than inferred from the branch it is in.
-        storeOutcome: seen.outcome,
-        where: 'ingest-range.mjs replayRange',
-      }), { storeOutcome: seen.outcome, storeReason: seen.reason });
-      continue;
-    }
-
-    if (seen.publicCalls === 0) {
-      // A PRIVATE-ONLY TRANSACTION, AND IT IS NOT A REFUSAL. There is no public
-      // execution to re-run: the private half ran in a wallet and only its
-      // effects were published. `private-only` carries a sentence and NO reason
-      // id, which is how `blocktracer_client/trace.nim` has always distinguished
-      // "the chain never published this execution" from "we declined it" — a
-      // distinction the producer side could not express until this outcome
-      // existed, so these rows used to be `runtime-refused` (repairable) off the
-      // back of a driver crash.
-      Object.assign(t, { bodyRetained: true, publicCalls: 0 },
-                    chainPublishedNoPublicExecution({ blockNumber: t.blockNumber }));
-      delete t.refusalReason;
-      continue;
-    }
-
-    attempted++;
-    const started = Date.now();
-    const ctRel = `ct/${t.txHash}.ct`;
-    const srcRel = `sources/${t.txHash}.json`;
-    const decided = await replayTransaction({
-      nodeBin, runtime, url: proxy.url, txHash: t.txHash,
-      ctPath: join(dir, ctRel), ctRelative: ctRel,
-      sourcesPath: join(dir, srcRel), sourcesRelative: srcRel,
-      avm, ctWriter, compactThreshold,
-    });
-    const ms = Date.now() - started;
-    perTxMs.push(ms);
-
-    // A THROTTLE THAT ARRIVED DURING THIS REPLAY IS NOT THIS TRANSACTION'S
-    // REFUSAL. The proxy answers a throttled call with a JSON-RPC error, the
-    // driver dies on it, and `decideOutcome` would file whatever class it named
-    // against a transaction that had done nothing wrong. So the proxy's own flag
-    // is consulted first and the row is left `not-attempted`, which is what it is.
-    if (proxy.throttled) {
-      stoppedBy = 'endpoint-throttled-this-run';
-      attempted--;
-      perTxMs.pop();
-      break;
-    }
-
-    // `recordedBy` is per ROW and not per snapshot: a range may be replayed over
-    // more than one runtime build, and `ingest.nim` derives `recorderVersion` from
-    // this field first. Same reason `follow-chain.mjs` stamps it.
-    Object.assign(t, { bodyRetained: true, recordedBy: runtimeCommit,
-                       replayedAt: new Date().toISOString(), replayMs: ms }, decided);
-    // A traced row must carry NO refusal reason — `auditRefusals` refuses the two
-    // statements folded together — and `decided` does not clear a key it does not
-    // set, so a placeholder's reason would survive onto a successful replay.
-    if (decided.replayed) { delete t.refusalReason; delete t.reason; delete t.detail; }
+    const r = await decideRow(t, ctx);
+    if (r.stop) { stoppedBy = r.stop; break; }
   }
 
   // Whatever the run did not reach keeps `not-attempted`, and the narrative names
   // WHICH of the run's own limits stopped it. The reason id is the same because
   // the statement is the same; the sentence differs because the operator's next
   // action differs — wait out a ban, or raise a budget.
+  const unconverted = new Set([...ctx.notConverted, ...ctx.deferredUnprovable].map((x) => x.txHash));
   if (stoppedBy) {
     for (const t of snap.transactions) {
-      if (t.outcome !== 'not-attempted' || !t.firstInBlock) continue;
+      if (t.outcome !== 'not-attempted') continue;
       // A ROW THIS RUN ALREADY DECIDED IS NOT A ROW IT DID NOT REACH. `not-attempted` is
       // the OUTCOME of both "never looked at" and `body-source-unreachable`, so this loop
       // — whose whole subject is the rows the run's own limit stopped it reaching — would
       // otherwise overwrite a measured store outage with a sentence claiming the body is
       // served and nobody asked. The reason id is what distinguishes them.
       if (t.refusalReason !== 'not-attempted') continue;
+      // NOR IS A ROW IT REPLAYED WHOSE CONTAINER COULD NOT BE CONVERTED: it was reached, and it
+      // keeps the sentence it was found with (decideRow put it back).
+      if (unconverted.has(t.txHash)) continue;
       Object.assign(t, classifyRefusal({
         condition: stoppedBy === 'body-store-unreachable-this-run'
           ? 'body-source-could-not-be-asked' : stoppedBy,
         where: 'ingest-range.mjs replayRange',
-        narrative: stoppedBy === 'endpoint-throttled-this-run'
-          ? `This transaction is first in block ${t.blockNumber} and its body is served by `
+        narrative: stoppedBy === 'node-cross-check-mismatch-this-run'
+          ? `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)} and its body is served by `
+            + `the keyless transaction file store, so it is replayable from published data. `
+            + `Before the run reached it, two independent nodes answered the same historic `
+            + `question differently, so neither was trusted for the rest of the run and it `
+            + `stopped. Re-running this range, against nodes that agree, replays it.`
+          : stoppedBy === 'node-cross-check-unreachable-this-run'
+          ? `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)} and its body is served by `
+            + `the keyless transaction file store, so it is replayable from published data. `
+            + `Before the run reached it, the second node every state read is checked against `
+            + `stopped answering, so reads could no longer be checked and the run stopped. `
+            + `Re-running this range replays it.`
+          : stoppedBy === 'replay-node-refused-this-run'
+          ? `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)} and its body is served by `
+            + `the keyless transaction file store, so it is replayable from published data. `
+            + `Before the run reached it, the declaration of the node it reads from had ended, `
+            + `so the run stopped. Re-running this range with a declared node replays it.`
+          : stoppedBy === 'endpoint-throttled-this-run'
+          ? `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)} and its body is served by `
             + `the keyless transaction file store, so it is replayable from published data. `
             + `The node endpoint began rate-limiting this client before the run reached it `
             + `and the run stopped rather than record a limit of ours as a property of the `
             + `chain. Re-running this range replays it.`
           : stoppedBy === 'body-store-unreachable-this-run'
-          ? `This transaction is first in block ${t.blockNumber}, so it can be re-executed `
+          ? `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)}, so it can be re-executed `
             + `from published data. The source that serves transaction bodies stopped `
             + `answering this client before the run reached this transaction, and the run `
             + `stopped rather than record somebody else's outage as a permanent property `
             + `of the chain. Nothing is known here about whether the body is held; `
             + `re-running this range asks again.`
-          : `This transaction is first in block ${t.blockNumber} and its body is served by `
+          : `This transaction is ${positionInBlock(t.blockNumber, t.txIndexInBlock)} and its body is served by `
             + `the keyless transaction file store, so it is replayable from published data. `
             + `This run reached its own --replay-max of ${replayMax} before taking it. `
             + `Nothing about the transaction or the chain stopped it; the run did.`,
@@ -1012,22 +1303,29 @@ async function replayRange(dir) {
 
   recount(snap);
   assertRefusalsAreClosed(snap.transactions);
+  // L6: a resumed range whose legacy rows this replay has re-decided is written at `@4`.
+  settleHeldFormat(snap);
+  assertWritableSnapshot(snap, p);
   const tmp = `${p}.tmp`;
+  assertPublishableProvenance(snap, 'tools/chain/ingest-range.mjs'); // §4.9, the write-time gate
   writeFileSync(tmp, JSON.stringify(snap, null, 1) + '\n');
   renameSync(tmp, p);
 
+  const { perTxMs, attempted, storeUnreachable, mismatchedBodies } = ctx;
   perTxMs.sort((a, b) => a - b);
-  const outcomes = outcomeCounts(snap.transactions.filter((t) => t.firstInBlock));
+  // Every row since L6: the population the run attempts is every transaction of the range.
+  const outcomes = outcomeCounts(snap.transactions);
   return {
     ok: true,
     note: pre.note ?? '',
     runtime, runtimeCommit, avm, ctWriter, nodeBin,
     store: { base, basePath },
     // `attempted` is DRIVER RUNS, and the three counts beside it are what became of the
-    // first-in-block population — which is larger, because a private-only transaction and a
+    // range's transactions — which is larger, because a private-only transaction and a
     // body nothing serves are both decided without the driver ever starting. Reporting one
-    // number for both would make "attempted" mean two things in one report.
-    firstInBlock: snap.transactions.filter((t) => t.firstInBlock).length,
+    // number for both would make "attempted" mean two things in one report. (This was the
+    // first-in-block population until L6 made every index replayable.)
+    transactions: snap.transactions.length,
     attempted,
     replayed: outcomes.replayed ?? 0,
     divergent: outcomes.divergent ?? 0,
@@ -1044,6 +1342,9 @@ async function replayRange(dir) {
     // driver, matching `backfill-bodies.mjs`, which exits 1 on `counts.mismatched`.
     bodySourceUnreachable: storeUnreachable,
     mismatchedBodies,
+    notConverted: ctx.notConverted,
+    deferredUnprovable: ctx.deferredUnprovable,
+    stateCheck: stateCheckCounts(proxy),
     stoppedBy,
     wallMs: Date.now() - t0,
     perTxMs: perTxMs.length
@@ -1091,7 +1392,7 @@ function mergeSnapshots(keys) {
     (a, b) => a.blockNumber - b.blockNumber || a.txIndexInBlock - b.txIndexInBlock);
   const merged = {
     format: SNAPSHOT_FORMAT,
-    provenance: { ...provenance, tool: 'tools/chain/ingest-range.mjs (merged)',
+    provenance: { ...publishableProvenance(provenance), tool: 'tools/chain/ingest-range.mjs (merged)',
                   range: undefined, mergedRanges: keys.slice().sort() },
     captures, window, counts: {}, blocks, transactions,
   };
@@ -1128,6 +1429,12 @@ function mergeSnapshots(keys) {
       linked++;
     }
   }
+  // THE UNION'S TOKEN IS THE NEWEST ITS ROWS ALLOW (L6). It was `current` unconditionally,
+  // which under `@4` would publish a union of pre-L6 ranges carrying `not-first-in-block`
+  // rows as a snapshot the reader refuses; such a union is `@3`, and only while it has one.
+  merged.format = formatForGrownSnapshot(merged);
+  assertWritableSnapshot(merged, join(dir, 'snapshot.json'));
+  assertPublishableProvenance(merged, 'tools/chain/ingest-range.mjs'); // §4.9, the write-time gate
   writeFileSync(join(dir, 'snapshot.json'), JSON.stringify(merged, null, 1) + '\n');
   return { dir, blocks: blocks.length, transactions: transactions.length, linked,
            blockHashes: blocks.map((b) => b.hash) };
@@ -1201,11 +1508,244 @@ function treeStats(dir) {
   return { files, bytes };
 }
 
+// ── --redecide: a sealed re-decided set (Chain-Data-Ingestion §6.2 ⑥) ───────
+//
+// WHICH ROWS and the PLACEHOLDER a row waits as: `REDECIDE_SELECTIONS` and
+// `pendingRedecision` (lib/redecided-set.mjs), shared with the site delta, which publishes a
+// row still waiting under the same placeholder (Chain-Data-Ingestion §6.2 ⑥).
+
+const isOpen = (t) => t.outcome === 'not-attempted';
+
+/** The re-decide's own arguments, checked at START-UP, before the node declaration and before
+ *  any request: prints the problem and returns true when the command cannot run. */
+function redecideUsageProblem() {
+  try { parseMaxLoad5(arg('max-load5', '0')); }
+  catch (e) { console.error(e.message); return true; }
+  if (!arg('input', '') || !arg('out', '') || !REDECIDE_SELECTIONS[arg('select', 'generic-error')]) {
+    console.error('usage: --redecide --input SNAPDIR --out SETDIR --runtime R '
+      + `[--select ${Object.keys(REDECIDE_SELECTIONS).join('|')}] [--concurrency N] `
+      + '[--replay-rps R] [--replay-budget-s S] [--block-budget-s B] [--limit N] [--from N --to M] [--max-load5 L] [--admit-for S] '
+      + '[--leave-pending CLASS,…]');
+    return true;
+  }
+  return false;
+}
+
+async function runRedecide(nodeInfoAtStart) {
+  const input = arg('input', '');
+  const out = arg('out', '');
+  const select = arg('select', 'generic-error');
+  const concurrency = Math.max(1, Number(arg('concurrency', '1')));
+  const limit = Math.max(0, Number(arg('limit', '0')));
+  const maxLoad5 = parseMaxLoad5(arg('max-load5', '0')); // checked at start-up (redecideUsageProblem)
+  const admitFor = Number(arg('admit-for', '0'));
+  const leavePendingClasses = arg('leave-pending', '').split(',').map((x) => x.trim()).filter(Boolean);
+  const sel = REDECIDE_SELECTIONS[select];
+  if (redecideUsageProblem()) return 2;
+  if (existsSync(join(out, 'SEALED.json'))) {
+    throw new RedecidedSetRefused(`${out} is already sealed; a sealed set is never extended`);
+  }
+  mkdirSync(join(out, 'ct'), { recursive: true });
+  mkdirSync(join(out, 'sources'), { recursive: true });
+  const setPath = join(out, 'snapshot.json');
+
+  let set;
+  if (existsSync(setPath)) {
+    set = JSON.parse(readFileSync(setPath, 'utf8'));
+    if (set.format !== REDECIDED_FORMAT || set.select !== select) {
+      throw new RedecidedSetRefused(`${setPath} is a ${set.format} set for --select `
+        + `${set.select}; this run asked for ${select}. One directory, one selection`);
+    }
+    say(`resuming ${out}: ${set.transactions.filter(isOpen).length} of `
+      + `${set.transactions.length} row(s) still open`);
+  } else {
+    // READ ONCE, NEVER WRITTEN. A follower's snapshot is rewritten in full on every catch;
+    // this reads the bytes once and keeps their hash, so what was selected is stated.
+    const sealed = existsSync(join(input, 'SEALED.json'));
+    if (sel.side === 'history' && !sealed) {
+      throw new RedecidedSetRefused(`--select ${select} reads a SEALED history, and ${input} `
+        + `has no SEALED.json`);
+    }
+    const bytes = readFileSync(join(input, 'snapshot.json'), 'utf8');
+    const src = sealed ? readSealedHistory(input).snap : JSON.parse(bytes);
+    assertSameRollup({ provenance: rollupIdentity(nodeInfoAtStart) }, src,
+      `the node (${url}) and ${input} are different rollups`);
+    let rows = (src.transactions ?? []).filter(sel.pick)
+      .filter((t) => (!Number.isFinite(from) || t.blockNumber >= from)
+        && (!Number.isFinite(to) || t.blockNumber <= to))
+      .sort((a, b) => a.blockNumber - b.blockNumber || a.txIndexInBlock - b.txIndexInBlock);
+    const selected = rows.length;
+    if (limit > 0) rows = rows.slice(0, limit);
+    const p = src.provenance ?? {};
+    set = {
+      format: REDECIDED_FORMAT,
+      chain: p.chain ?? chain,
+      select,
+      input: { path: resolve(input), kind: sealed ? 'history' : 'follower',
+               sha256: sha(bytes), format: src.format ?? null, selected, limit: limit || null },
+      provenance: { chain: p.chain ?? chain, l1ChainId: p.l1ChainId, rollupVersion: p.rollupVersion,
+                    rollupAddress: p.rollupAddress, kind: 'redecided-set',
+                    replayNode: REPLAY_NODE.provenance },
+      createdAt: new Date().toISOString(),
+      transactions: rows.map((t) => pendingRedecision(t, select, 'ingest-range.mjs --redecide')),
+    };
+    say(`selected ${selected} row(s) by ${select}${limit ? `, taking the first ${rows.length}` : ''}`);
+  }
+
+  const save = () => {
+    assertRefusalsAreClosed(set.transactions);
+    writeFileSync(`${setPath}.tmp`, JSON.stringify(set, null, 1) + '\n');
+    renameSync(`${setPath}.tmp`, setPath);
+  };
+  save();
+
+  const session = await openReplaySession();
+  if (!session.ok) {
+    console.error(`ingest-range --redecide: refused before attempting anything:\n  `
+      + session.problems.join('\n  '));
+    return 2;
+  }
+  const { proxy, runtimeCommit } = session;
+  if (!runtimeCommit) {
+    await proxy.close();
+    throw new RedecidedSetRefused(`${runtime} names no revision (no git HEAD, no `
+      + `.runtime-commit): a re-decided row must say which recorder decided it`);
+  }
+  set.runtimeCommit = runtimeCommit;
+  const ctx = { proxy, dir: out, runtimeCommit, attempted: 0, perTxMs: [], storeUnreachable: 0,
+                blocks: new BlockBudgets(blockBudgetS),
+                mismatchedBodies: [], notConverted: [], deferredUnprovable: [] };
+
+  // A POOL BEHIND ONE PROXY. Each worker decides a CLONE and swaps it in when finished, so
+  // a checkpoint taken while a replay is in flight saves that row as the placeholder it
+  // was, never half-decided.
+  const queue = set.transactions.map((t, i) => [t, i]).filter(([t]) => isOpen(t)).map(([, i]) => i);
+  const total = queue.length;
+  let decided = 0;
+  let stoppedBy = null;
+  const t0 = Date.now();
+  const admitUntil = admitFor > 0 ? t0 + admitFor * 1000 : Infinity;
+  let lastProgress = Date.now();
+  const progress = (event) => {
+    const el = (Date.now() - t0) / 1000;
+    const ms = [...ctx.perTxMs].sort((a, b) => a - b);
+    console.error(JSON.stringify({ event, decided, of: total, concurrency,
+      elapsedS: Math.round(el), txPerMin: el > 0 ? +(decided / el * 60).toFixed(2) : 0,
+      medianReplayMs: ms.length ? ms[Math.floor(ms.length / 2)] : null,
+      upstreamCallsPerS: el > 0 ? +(proxy.stats.upstreamCalls / el).toFixed(2) : 0,
+      rateLimited: proxy.stats.rateLimited, storeFaults: proxy.stats.storeFaults,
+      at: new Date().toISOString() }));
+  };
+  const worker = async () => {
+    while (queue.length && !stoppedBy) {
+      if (REPLAY_NODE.refusedNow()) { stoppedBy = 'replay-node-refused-this-run'; break; }
+      if (proxy.throttled) { stoppedBy = 'endpoint-throttled-this-run'; break; }
+      if (proxy.crossCheckMismatched) { stoppedBy = 'node-cross-check-mismatch-this-run'; break; }
+      if (proxy.crossCheckUnreachable) { stoppedBy = 'node-cross-check-unreachable-this-run'; break; }
+      if (proxy.storeThrottled) { stoppedBy = 'body-store-unreachable-this-run'; break; }
+      await admitWhenLoadBelow(maxLoad5, {
+        stop: () => stoppedBy !== null || !admissionOpen(admitUntil),
+        onWait: (load5) => progress(`load-wait (load5 ${load5.toFixed(1)} >= ${maxLoad5})`) });
+      if (!queue.length || stoppedBy) break;
+      // The wait has no limit, so the declaration can have ended in it.
+      if (REPLAY_NODE.refusedNow()) { stoppedBy ??= 'replay-node-refused-this-run'; break; }
+      // THE WINDOW CLOSED: start nothing new; the rows other workers hold still finish.
+      if (!admissionOpen(admitUntil)) { stoppedBy ??= 'admission-window-closed'; break; }
+      const i = queue.shift();
+      const work = structuredClone(set.transactions[i]);
+      const r = await decideRow(work, ctx);
+      if (r.stop) { stoppedBy = r.stop; break; }
+      // NOT DECIDED: the set keeps its row as it was (still open, so the set is not sealed and a
+      // re-run offers it again); the work copy is dropped.
+      if (r.left) continue;
+      // Every body on this path is the proxy's, and the proxy answers `getTxByHash` from
+      // the TxFileStore; the earlier source is kept under `redecided.from`.
+      work.bodySource = 'store';
+      work.redecided = { ...set.transactions[i].redecided, at: new Date().toISOString(),
+                         runtimeCommit };
+      set.transactions[i] = work;
+      decided++;
+      // EVERY DECIDED ROW IS SAVED AS IT IS DECIDED (atomic: tmp + rename), so a stop loses
+      // only the rows in flight; the progress line stays once a minute.
+      save();
+      if (Date.now() - lastProgress > 60_000) { lastProgress = Date.now(); progress('checkpoint'); }
+    }
+  };
+  await Promise.all(Array.from({ length: Math.min(concurrency, Math.max(1, queue.length)) }, worker));
+  const proxyStats = { ...proxy.stats };
+  await proxy.close();
+  save();
+  progress(stoppedBy ? `stopped:${stoppedBy}` : 'done');
+
+  const open = set.transactions.filter(isOpen).length;
+  const summary = {
+    out, select, rows: set.transactions.length, decidedThisRun: decided, open, stoppedBy,
+    runtimeCommit, mismatchedBodies: ctx.mismatchedBodies,
+    outcomes: outcomeCounts(set.transactions),
+    refusals: refusalCounts(set.transactions).byReason,
+    notConverted: ctx.notConverted,
+    deferredUnprovable: ctx.deferredUnprovable,
+    stateCheck: stateCheckCounts(proxy),
+    perTxMs: (() => { const ms = [...ctx.perTxMs].sort((a, b) => a - b);
+      return ms.length ? { min: ms[0], median: ms[Math.floor(ms.length / 2)],
+        max: ms[ms.length - 1] } : null; })(),
+    wallS: Math.round((Date.now() - t0) / 1000),
+    proxy: proxyStats,
+  };
+  if (ctx.mismatchedBodies.length) {
+    // The store answered some key with another key's bytes: the corpus contradicted
+    // itself. Saved, never sealed, and the exit says so (as backfill-bodies.mjs does).
+    console.log(JSON.stringify({ ...summary, sealed: false }));
+    return 1;
+  }
+  if (open > 0) {
+    console.log(JSON.stringify({ ...summary, sealed: false }));
+    return 75;
+  }
+  // ROWS LEFT PENDING: refused by a class a later runtime can answer, so not sealed (above).
+  if (leavePendingClasses.length) {
+    const { kept, left } = leavePending(set.transactions, leavePendingClasses);
+    if (left.length) {
+      set.transactions = kept;
+      set.leftPending = [...(set.leftPending ?? []), ...left];
+      save();
+    }
+    summary.leftPending = (set.leftPending ?? []).length;
+    summary.rows = set.transactions.length;
+  }
+  // A refused or private-only row leaves no container worth sealing; a stray file from a
+  // driver that died mid-write is not a trace anybody decided.
+  const traced = new Set(set.transactions.filter((t) => t.outcome === 'replayed'
+    || t.outcome === 'divergent').map((t) => t.txHash));
+  for (const sub of ['ct', 'sources']) {
+    for (const f of readdirSync(join(out, sub))) {
+      const h = f.replace(/\.(ct|json)$/, '');
+      if (traced.has(h)) continue;
+      mkdirSync(join(out, 'untraced', sub), { recursive: true });
+      renameSync(join(out, sub, f), join(out, 'untraced', sub, f));
+    }
+  }
+  const seal = sealRedecidedSet(out);
+  console.log(JSON.stringify({ ...summary, sealed: true, seal: { sha256: seal.sha256,
+    files: Object.keys(seal.files).length } }));
+  return 0;
+}
+
 // ── main ────────────────────────────────────────────────────────────────────
 const started = Date.now();
 const report = { chain, endpoint: url, range: [from, to], rangeKey, startedAt: new Date().toISOString() };
 
 const nodeInfo = await rpc('node_getNodeInfo');
+// THE RE-DECIDE IS ITS OWN COMMAND. It shares the replay with the range path and nothing
+// else: no fetch, no ledger, no ingest, no publish.
+if (redecideMode && !isThrottle(nodeInfo) && !nodeInfo?.__err) {
+  try {
+    process.exit(await runRedecide(nodeInfo));
+  } catch (e) {
+    console.error(`ingest-range --redecide: ${e.name}: ${e.message}`);
+    process.exit(e.exitCode ?? 1);
+  }
+}
 // Tell a throttle apart from a refusal here too, and exit 3 for it — the code
 // the chunk driver retries — rather than 2, which means "this endpoint is not
 // usable" and should not be retried at all.
@@ -1316,7 +1856,7 @@ if (doReplay) {
     console.error(`ingest-range: --replay has no snapshot for ${rangeKey} to work on`);
     process.exit(2);
   }
-  say(`replaying first-in-block transactions in ${rangeKey}…`);
+  say(`replaying the transactions of ${rangeKey}, every index…`);
   report.replay = await replayRange(dir);
   if (!report.replay.ok) {
     console.error(`ingest-range: --replay refused before attempting anything:\n  `
@@ -1325,7 +1865,7 @@ if (doReplay) {
     process.exit(2);
   }
   // TWO DENOMINATORS, AND THEY ARE NOT THE SAME NUMBER. The counts describe the
-  // whole first-in-block population of the range, including rows an earlier run
+  // whole population of the range, every index since L6, including rows an earlier run
   // already settled; `attempted` is how many driver runs THIS pass made. Printing
   // `replayed/attempted` read as a ratio and was not one — a resumed range logged
   // "replayed 27/12 attempted", which is either nonsense or a claim that a replay
@@ -1333,7 +1873,7 @@ if (doReplay) {
   const r = report.replay;
   say(`${r.replayed} replayed, ${r.divergent} divergent, ${r.refused} refused, `
       + `${r.privateOnly} private-only, ${r.bodyUnavailable} body-unavailable, `
-      + `${r.notAttempted} not attempted — of ${r.firstInBlock} first-in-block `
+      + `${r.notAttempted} not attempted — of ${r.transactions} transaction(s) `
       + `(${r.attempted} driver run(s) this pass, ${Math.round(r.wallMs / 1000)}s)`);
   ledger.ranges[rangeKey].replay = {
     at: new Date().toISOString(),
@@ -1361,6 +1901,26 @@ if (doReplay) {
       + `GO SILENT AND WAIT — polling this endpoint extends the ban.`);
     console.log(JSON.stringify(report, null, 2));
     process.exit(3);
+  }
+  // ── A CROSS-CHECK STOP ENDS THE RUN TOO, AFTER SAVING, WITH ITS OWN CODE ───
+  // Exit 5, not 3: 3 means "back off and retry", and a disagreement between two nodes is
+  // not cured by waiting. It needs a person to look at which node is wrong.
+  if (report.replay.stoppedBy === 'node-cross-check-mismatch-this-run'
+      || report.replay.stoppedBy === 'node-cross-check-unreachable-this-run') {
+    const cc = report.replay.proxy?.crossCheck ?? {};
+    console.error(`ingest-range: the cross-check ${report.replay.stoppedBy === 'node-cross-check-mismatch-this-run'
+      ? `found two nodes answering differently (first: ${JSON.stringify(cc.firstMismatch)})`
+      : `node ${cc.url} could not be asked`}; ${report.replay.replayed} traced before it, saved; `
+      + `the rest is recorded not-attempted.`);
+    console.log(JSON.stringify(report, null, 2));
+    process.exit(5);
+  }
+  // The declaration of the node ended during the run (§4.9): saved, and a person renews it.
+  if (report.replay.stoppedBy === 'replay-node-refused-this-run') {
+    console.error(`ingest-range: ${REPLAY_NODE.refusedNow()}; ${report.replay.replayed} traced before it, saved; `
+      + `the rest is recorded not-attempted.`);
+    console.log(JSON.stringify(report, null, 2));
+    process.exit(5);
   }
   // ── THE BODY SOURCE IS THE OTHER HOST, AND IT GETS THE SAME TREATMENT ─────
   //
@@ -1463,8 +2023,12 @@ if (registrySeed) {
 
 say(`ingesting ${source.blocks} blocks / ${source.transactions} transactions -> ${treeDir}`);
 const tIngest = Date.now();
+// The debug digest of every source bundle a judged class's capture offers is recomputed by
+// the shared rule (SEC-962); without the tool the ingest withholds every such bundle.
 const ing = runCapture(ingestBin, ['--snapshot', source.dir, '--out', treeDir,
-                                   '--generation', gen, '--scope', 'full']);
+                                   '--generation', gen, '--scope', 'full',
+                                   '--debug-digest-tool',
+                                   fileURLToPath(new URL('./debug-digest.mjs', import.meta.url))]);
 report.ingest = { ms: Date.now() - tIngest, status: ing.status };
 try { report.ingest.result = JSON.parse(ing.stdout); } catch { report.ingest.raw = ing.stdout.slice(0, 2000); }
 if (ing.status !== 0) {
@@ -1498,7 +2062,12 @@ if (!noPublish) {
     || lastVersion.ingestBinDigest !== nowVersion.ingestBinDigest
     || lastVersion.dirty || nowVersion.dirty;
   const doRefresh = flag('refresh') || (versionMoved && lastVersion !== null);
-  const pargs = ['--tree', treeDir, '--backend', backend, '--chain', chain];
+  // --merge-registry: the stored registry row is MERGED from this tree's (R1-R4), rather than
+  // the registry riding along as a skip-if-present object that never changes after its first
+  // write — which is how the served Aztec rows kept a trace schema no published trace was under.
+  const pargs = ['--tree', treeDir, '--backend', backend, '--chain', chain, '--merge-registry'];
+  // R2: the first publish of a chain into a store is a promotion, stated by its own flag.
+  if (flag('allow-new-chain')) pargs.push('--allow-new-chain');
   if (doRefresh) pargs.push('--refresh');
   report.refresh = { requested: doRefresh, reason: flag('refresh') ? 'explicit'
     : (lastVersion === null ? 'first publish into this store — nothing to supersede'
@@ -1511,18 +2080,34 @@ if (!noPublish) {
     if (endpoint) pargs.push('--endpoint', endpoint);
     if (prefix) pargs.push('--prefix', prefix);
   }
-  say(`publishing ${report.tree.files} objects via ${backend}…`);
+  say(`publishing ${report.tree.files} objects via ${backend}, behind a container scan of the tree…`);
   const tPub = Date.now();
-  const pub = runCapture(publishBin, pargs);
+  // THE PUBLISH RUNS BEHIND THE CONTAINER SCAN OF THIS TREE (SEC-962): the publisher switches
+  // no chain without a passing verdict bound to the generation, and scanned-publish.mjs
+  // produces exactly that verdict over this tree and the store's live copy, then passes it.
+  // A failed scan exits 1 and a refused one 2, so neither reads as the publisher's 4.
+  const pub = runCapture(process.execPath,
+    scannedPublishArgv({ publishBin, liveCopy, publishArgv: pargs }));
   report.publish = { ms: Date.now() - tPub, status: pub.status, backend,
                      dest: backend === 'local' ? dest : `${bucket}@${endpoint || 'aws'}`,
                      summary: parsePublish(pub.stdout) };
   if (pub.status !== 0) {
     report.publish.stdout = pub.stdout.slice(0, 4000);
     report.publish.stderr = pub.stderr.slice(0, 4000);
+    // EXIT 4 FROM `blocktracer-publish` MEANS "RE-RUN": the chain was switched and a
+    // concurrent publish then changed a source pointer this one wrote. The range is
+    // marked, so the next `follow-to-tip.mjs` tick runs it again before any new
+    // range, and this exits 4 too so the unit is red until it has.
+    if (pub.status === EXIT_PUBLISH_RACED) {
+      ledger.ranges[rangeKey].publishRaced = true;
+      saveLedger(ledger);
+      console.log(JSON.stringify(report, null, 2));
+      process.exit(EXIT_PUBLISH_RACED);
+    }
     console.log(JSON.stringify(report, null, 2));
     process.exit(1);
   }
+  delete ledger.ranges[rangeKey].publishRaced;
   ledger.ranges[rangeKey].publishedAt = new Date().toISOString();
   ledger.ranges[rangeKey].publishedTo = report.publish.dest;
   // WHICH GENERATION MADE THIS RANGE VISIBLE. A range's content objects are

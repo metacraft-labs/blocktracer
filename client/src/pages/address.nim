@@ -182,9 +182,9 @@ proc addressPage*(chain: string, info: ChainInfo, v: AddressView,
                 $v.segment.limit & " transactions before this capture began, " &
                 "and it holds more."
           raw pager(Pager(
+            # No "segment k of N", as below: it would change with each new segment.
             summary: "Blocks " & $v.segment.toBlock & " to " &
-                     $v.segment.fromBlock & " · segment " &
-                     $(v.index + 1) & " of " & $v.segmentPaths.len,
+                     $v.segment.fromBlock,
             newestHref: (if v.index > 0: addressUrl(chain, v.address) else: ""),
             olderHref: (if hasOlder:
                           addressSegmentUrl(chain, v.address,

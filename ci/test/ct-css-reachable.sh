@@ -170,11 +170,15 @@ if [ ! -d "${work}/dist" ]; then
 	tail -30 "${work}/export.log" >&2
 	exit 2
 fi
-bundles=(search settings)
-[ "${#hydration_flag[@]}" -gt 0 ] && bundles+=(hydrate)
+bundles=("${work}/dist/assets/search.js" "${work}/dist/assets/settings.js")
+if [ "${#hydration_flag[@]}" -gt 0 ]; then
+	# Named by the hash of its bytes. With no match the pattern stays as it is, and
+	# the size check below reports it.
+	bundles+=("${work}"/dist/_a/*.js)
+fi
 for bundle in "${bundles[@]}"; do
-	if [ ! -s "${work}/dist/assets/${bundle}.js" ]; then
-		echo "ct-css-reachable.sh: the export shipped no ${bundle}.js" >&2
+	if [ ! -s "${bundle}" ]; then
+		echo "ct-css-reachable.sh: the export shipped no ${bundle#"${work}/dist"}" >&2
 		echo "  without a bundle the decoder validation is skipped rather than run" >&2
 		exit 2
 	fi

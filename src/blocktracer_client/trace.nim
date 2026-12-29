@@ -1,7 +1,8 @@
 ## Transaction → trace artifact. The resolution this package exists for.
 ##
-## `traceArtifactId = H(executionInputId, recorderBuild, profile, traceSchema)`
-## ([Trace-Artifacts.md](../../../codetracer-specs/BlockTracer/Trace-Artifacts.md)
+## `traceArtifactId = H(executionInputId, recorderBuild, profile, traceSchema,
+## displayDecisionId)`
+## (the trace-artifact specification,
 ## §2.1) — derived by the client, never stored and never looked up. The
 ## derivation itself is **imported from `blocktracer/contract/ids`**, the same
 ## module the producer and the conformance validator use, which is what makes
@@ -11,7 +12,7 @@
 ## The whole point of this module is the shape of its result:
 ##
 ## > **`availability: absent` is data with a reason, never a failed fetch**
-## > ([Static-Site-Architecture.md](../../../codetracer-specs/BlockTracer/Static-Site-Architecture.md)
+## > (the static-site architecture specification,
 ## > §2.3a).
 ##
 ## So `resolve` returns a value for every case, issues **no request at all**
@@ -24,7 +25,8 @@ import ./paths
 import ./decode
 import ./session
 import ./entities
-import ../blocktracer/contract/ids
+import ./sources
+import ../blocktracer/contract/[ids, version]
 
 type
   TraceResolutionKind* = enum
@@ -86,6 +88,10 @@ type
     hasValidation*: bool
     validation*: ValidationSummary
     executionInputId*: string
+    displayDecisionId*: string
+      ## Which classes' source may be shown, read from the transaction's `/src`
+      ## pointers before the trace (Trace-Artifacts.md §2.1a). The last input of
+      ## `traceArtifactId`.
     traceArtifactId*: string
     manifestPath*: string
     containerPath*: string
@@ -230,9 +236,35 @@ proc resolveExec*(store: ObjectStore, session: ChainSession,
       "; the trace address cannot be derived (Trace-Artifacts.md §2.1)"
     return
 
+  # A generation published under another version of the trace address holds its
+  # traces elsewhere. Said by name: the file is not gone, and no other address is
+  # tried, for the reason given below.
+  if session.root.artifactSchemaVersion != ArtifactSchemaVersion:
+    result.kind = trkUnresolvable
+    result.reason = "this generation's traces were published under " &
+      (if session.root.artifactSchemaVersion == 0: "an earlier version"
+       else: "version " & $session.root.artifactSchemaVersion) &
+      " of the trace address, and this reader derives version " &
+      $ArtifactSchemaVersion & " (Trace-Artifacts.md §2.1)"
+    return
+
+  # THE DISPLAY DECISION, from the pointers of the transaction's code hashes —
+  # the same pointers the source pane reads — fetched before the trace. The
+  # address is derived from it and from nothing else: when the manifest there is
+  # absent, the trace is not shown and the transaction stays at the bytecode
+  # level. No other address is tried, the one an earlier decision gave included,
+  # because the objects there were written for classes this decision may withhold.
+  let decision = displayDecisionFor(store, session, v)
+  if decision.error.len > 0:
+    result.kind = trkUnresolvable
+    result.reason = "the source pointers of this transaction's code cannot be " &
+      "read, so the trace address cannot be derived (Trace-Artifacts.md §2.1a): " &
+      decision.error
+    return
+  result.displayDecisionId = decision.id
   result.traceArtifactId = deriveTraceArtifactId(
     result.executionInputId, recorder.id, recorder.build,
-    session.pin.profile.hash, session.pin.traceSchema)
+    session.pin.profile.hash, session.pin.traceSchema, decision.id)
   result.manifestPath = traceManifestPath(result.traceArtifactId)
   result.containerPath = traceContainerPath(result.traceArtifactId, "")
   result.instructionsPath = traceInstructionsPath(result.traceArtifactId)

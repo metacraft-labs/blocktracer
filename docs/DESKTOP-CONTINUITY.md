@@ -28,8 +28,7 @@ divergence (rows 23, 31) is not one, and it invalidates facts two earlier rows
 asserted about the desktop (rows 20, 22, and the *What already matched* section
 below), which had been read off the headless model alone. See row 36.
 
-**Also consulted:** `codetracer-specs/BlockTracer/Debugger-UX-Research.md` (on
-disk in the `codetracer-specs-uxresearch` worktree), because three of the
+**Also consulted:** the debugger UX research notes, because three of the
 changes this round cite it as their reason and a rationale is only as good as
 its source. Where a row says the research supports a claim, the claim was read
 in the research, not inferred from the code comment that cites it.

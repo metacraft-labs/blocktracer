@@ -4,7 +4,7 @@
 //   node tools/chain/sol-address-history.mjs --fixture <fixture dir> --from <slot> --to <slot>
 //        [--rpc <url>] [--limit 100]
 //
-// Spine need (f), Recorder-Solana.milestones.org. A Solana address page built only from
+// Spine need (f) of the Solana recorder plan. A Solana address page built only from
 // the snapshot's rows shows the captured window, but the chain serves every address's
 // signature history with no index of ours (Chain-Support-Matrix §3.5). This tool asks for
 // it once and commits the answer beside the window's other inputs, under

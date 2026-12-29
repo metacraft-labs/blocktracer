@@ -1,0 +1,2791 @@
+{
+ "format": "blocktracer/sui-source-plan@1",
+ "measuredAt": "2026-12-18T15:48:44.325Z",
+ "snapshot": {
+  "repository": "https://github.com/MystenLabs/sui",
+  "manifestPath": "crates/sui-framework-snapshot/manifest.json",
+  "pinnedFrom": "main",
+  "commit": "93ac4f5d56bfcc957ff0884eb9e3a8a2201b79c4",
+  "manifestSha256": "40bd29edaea091ec2dffaefd907f5549ab7ef5b2849ca9a2bfb430b225c3f2ad",
+  "protocols": [
+   3,
+   4,
+   5,
+   6,
+   7,
+   8,
+   9,
+   10,
+   11,
+   12,
+   13,
+   14,
+   15,
+   16,
+   17,
+   18,
+   19,
+   20,
+   21,
+   22,
+   23,
+   24,
+   25,
+   26,
+   27,
+   28,
+   30,
+   31,
+   32,
+   33,
+   34,
+   35,
+   36,
+   37,
+   38,
+   39,
+   40,
+   42,
+   43,
+   44,
+   45,
+   47,
+   48,
+   49,
+   51,
+   52,
+   53,
+   54,
+   55,
+   58,
+   60,
+   62,
+   65,
+   66,
+   67,
+   68,
+   69,
+   70,
+   71,
+   72,
+   73,
+   74,
+   76,
+   77,
+   78,
+   79,
+   81,
+   82,
+   84,
+   85,
+   86,
+   88,
+   89,
+   90,
+   91,
+   94,
+   95,
+   96,
+   98,
+   99,
+   100,
+   101,
+   102,
+   103,
+   104,
+   106,
+   108,
+   110,
+   112,
+   114,
+   116,
+   117,
+   118,
+   119,
+   121,
+   122,
+   124,
+   125,
+   127,
+   129,
+   130,
+   132,
+   135,
+   136,
+   137,
+   138,
+   139,
+   140,
+   142,
+   144,
+   146
+  ],
+  "snapshotDirectories": [
+   3,
+   4,
+   5,
+   6,
+   7,
+   8,
+   9,
+   10,
+   11,
+   12,
+   13,
+   14,
+   15,
+   16,
+   17,
+   18,
+   19,
+   20,
+   21,
+   22,
+   23,
+   24,
+   25,
+   26,
+   27,
+   28,
+   29,
+   30,
+   31,
+   32,
+   33,
+   34,
+   35,
+   36,
+   37,
+   38,
+   39,
+   40,
+   42,
+   43,
+   44,
+   45,
+   47,
+   48,
+   49,
+   51,
+   52,
+   53,
+   54,
+   55,
+   58,
+   60,
+   62,
+   65,
+   66,
+   67,
+   68,
+   69,
+   70,
+   71,
+   72,
+   73,
+   74,
+   76,
+   77,
+   78,
+   79,
+   81,
+   82,
+   84,
+   85,
+   86,
+   88,
+   89,
+   90,
+   91,
+   94,
+   95,
+   96,
+   98,
+   99,
+   100,
+   101,
+   102,
+   103,
+   104,
+   106,
+   108,
+   110,
+   112,
+   114,
+   116,
+   117,
+   118,
+   119,
+   121,
+   122,
+   124,
+   125,
+   127,
+   129,
+   130,
+   132,
+   135,
+   136,
+   137,
+   138,
+   139,
+   140,
+   142,
+   144,
+   146
+  ],
+  "entries": {
+   "28": {
+    "git_revision": "3c826825fcbeea0df59e44fda31a855ba6405213",
+    "packages": [
+     {
+      "name": "MoveStdlib",
+      "path": "crates/sui-framework/packages/move-stdlib",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000001"
+     },
+     {
+      "name": "Sui",
+      "path": "crates/sui-framework/packages/sui-framework",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000002"
+     },
+     {
+      "name": "SuiSystem",
+      "path": "crates/sui-framework/packages/sui-system",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000003"
+     },
+     {
+      "name": "DeepBook",
+      "path": "crates/sui-framework/packages/deepbook",
+      "id": "0x000000000000000000000000000000000000000000000000000000000000dee9"
+     }
+    ]
+   },
+   "30": {
+    "git_revision": "4922d58a26c4f61bb2d00b7c51db7557a3ab1b15",
+    "packages": [
+     {
+      "name": "MoveStdlib",
+      "path": "crates/sui-framework/packages/move-stdlib",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000001"
+     },
+     {
+      "name": "Sui",
+      "path": "crates/sui-framework/packages/sui-framework",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000002"
+     },
+     {
+      "name": "SuiSystem",
+      "path": "crates/sui-framework/packages/sui-system",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000003"
+     },
+     {
+      "name": "DeepBook",
+      "path": "crates/sui-framework/packages/deepbook",
+      "id": "0x000000000000000000000000000000000000000000000000000000000000dee9"
+     }
+    ]
+   },
+   "37": {
+    "git_revision": "417671d49687067a726fa0a23d9551a567fdb132",
+    "packages": [
+     {
+      "name": "MoveStdlib",
+      "path": "crates/sui-framework/packages/move-stdlib",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000001"
+     },
+     {
+      "name": "Sui",
+      "path": "crates/sui-framework/packages/sui-framework",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000002"
+     },
+     {
+      "name": "SuiSystem",
+      "path": "crates/sui-framework/packages/sui-system",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000003"
+     },
+     {
+      "name": "DeepBook",
+      "path": "crates/sui-framework/packages/deepbook",
+      "id": "0x000000000000000000000000000000000000000000000000000000000000dee9"
+     }
+    ]
+   },
+   "38": {
+    "git_revision": "95b939eb76ecb43cf746c73f8c53e15d4b0b248b",
+    "packages": [
+     {
+      "name": "MoveStdlib",
+      "path": "crates/sui-framework/packages/move-stdlib",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000001"
+     },
+     {
+      "name": "Sui",
+      "path": "crates/sui-framework/packages/sui-framework",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000002"
+     },
+     {
+      "name": "SuiSystem",
+      "path": "crates/sui-framework/packages/sui-system",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000003"
+     },
+     {
+      "name": "DeepBook",
+      "path": "crates/sui-framework/packages/deepbook",
+      "id": "0x000000000000000000000000000000000000000000000000000000000000dee9"
+     }
+    ]
+   },
+   "39": {
+    "git_revision": "3c33da179c55bb206ef44ed898c9778811e35706",
+    "packages": [
+     {
+      "name": "MoveStdlib",
+      "path": "crates/sui-framework/packages/move-stdlib",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000001"
+     },
+     {
+      "name": "Sui",
+      "path": "crates/sui-framework/packages/sui-framework",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000002"
+     },
+     {
+      "name": "SuiSystem",
+      "path": "crates/sui-framework/packages/sui-system",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000003"
+     },
+     {
+      "name": "DeepBook",
+      "path": "crates/sui-framework/packages/deepbook",
+      "id": "0x000000000000000000000000000000000000000000000000000000000000dee9"
+     }
+    ]
+   },
+   "137": {
+    "git_revision": "b0535f1f3a3310e71790e90d8ae4e8ca840c897e",
+    "packages": [
+     {
+      "name": "MoveStdlib",
+      "path": "crates/sui-framework/packages/move-stdlib",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000001"
+     },
+     {
+      "name": "Sui",
+      "path": "crates/sui-framework/packages/sui-framework",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000002"
+     },
+     {
+      "name": "SuiSystem",
+      "path": "crates/sui-framework/packages/sui-system",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000003"
+     },
+     {
+      "name": "DeepBook",
+      "path": "crates/sui-framework/packages/deepbook",
+      "id": "0x000000000000000000000000000000000000000000000000000000000000dee9"
+     },
+     {
+      "name": "Bridge",
+      "path": "crates/sui-framework/packages/bridge",
+      "id": "0x000000000000000000000000000000000000000000000000000000000000000b"
+     }
+    ]
+   },
+   "138": {
+    "git_revision": "83f11dc85d5695a57894329b005b78d75f9bb059",
+    "packages": [
+     {
+      "name": "MoveStdlib",
+      "path": "crates/sui-framework/packages/move-stdlib",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000001"
+     },
+     {
+      "name": "Sui",
+      "path": "crates/sui-framework/packages/sui-framework",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000002"
+     },
+     {
+      "name": "SuiSystem",
+      "path": "crates/sui-framework/packages/sui-system",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000003"
+     },
+     {
+      "name": "DeepBook",
+      "path": "crates/sui-framework/packages/deepbook",
+      "id": "0x000000000000000000000000000000000000000000000000000000000000dee9"
+     },
+     {
+      "name": "Bridge",
+      "path": "crates/sui-framework/packages/bridge",
+      "id": "0x000000000000000000000000000000000000000000000000000000000000000b"
+     }
+    ]
+   },
+   "139": {
+    "git_revision": "719fb2960ccfbf9f4d33041f8ea5146d30671696",
+    "packages": [
+     {
+      "name": "MoveStdlib",
+      "path": "crates/sui-framework/packages/move-stdlib",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000001"
+     },
+     {
+      "name": "Sui",
+      "path": "crates/sui-framework/packages/sui-framework",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000002"
+     },
+     {
+      "name": "SuiSystem",
+      "path": "crates/sui-framework/packages/sui-system",
+      "id": "0x0000000000000000000000000000000000000000000000000000000000000003"
+     },
+     {
+      "name": "DeepBook",
+      "path": "crates/sui-framework/packages/deepbook",
+      "id": "0x000000000000000000000000000000000000000000000000000000000000dee9"
+     },
+     {
+      "name": "Bridge",
+      "path": "crates/sui-framework/packages/bridge",
+      "id": "0x000000000000000000000000000000000000000000000000000000000000000b"
+     }
+    ]
+   }
+  },
+  "modules": {
+   "38": {
+    "0x0000000000000000000000000000000000000000000000000000000000000001": [
+     {
+      "name": "debug",
+      "sha256": "357cd2056935e5ca4ff0d0c4a51e4c374eced8b196171583d4a192754ca61b53"
+     },
+     {
+      "name": "fixed_point32",
+      "sha256": "290c62752a4b86af11098b46709d715775d95e2d41ea083488e1f604a3e769ff"
+     },
+     {
+      "name": "hash",
+      "sha256": "6cd6fa4f7aaa0fd9cf8d4136c14b17b3a732a31247aeabbcdec886ca418c753c"
+     },
+     {
+      "name": "vector",
+      "sha256": "c7e80e041a5735ea8641920e08fa17fe8dc99c0f8f0e172f1dd99983ab80d40e"
+     },
+     {
+      "name": "option",
+      "sha256": "f7d12db8ebf1cbb2a1ec56fad2955c2d9c11b63e153b33abb10d82893c418b39"
+     },
+     {
+      "name": "ascii",
+      "sha256": "83df123c96c3aa18847e838d11c26093749f11524295df5f9d73b7881ddd6a3c"
+     },
+     {
+      "name": "bit_vector",
+      "sha256": "fd8201f424457a190b6310b439912aa024c26fc171ec585ddc0c2f4f5f75dd56"
+     },
+     {
+      "name": "string",
+      "sha256": "dd77114b399d4e91b8c2dd649639467cb356542dcf73254a768fc084d6b30163"
+     },
+     {
+      "name": "address",
+      "sha256": "f6fa4a6db8fcde36bea2591fb0bbc43ce5da22b2208dd1caecd4e21b60b9d74a"
+     },
+     {
+      "name": "type_name",
+      "sha256": "82ab5818fa53dde4570e52f9fdc63ae774139f64b3cff10bbff7571aa82bb0a0"
+     },
+     {
+      "name": "bcs",
+      "sha256": "ba998d5a8d1ee6b580d787b738210a740e9a4d69ee61905bea18cfe1d729db9a"
+     }
+    ],
+    "0x0000000000000000000000000000000000000000000000000000000000000002": [
+     {
+      "name": "ecdsa_k1",
+      "sha256": "db638d15418e010a134e35915fe9227aa9731254d9c43751e81cb329a08cb320"
+     },
+     {
+      "name": "ecdsa_r1",
+      "sha256": "71e27ea942493f29038fe81b2964c86558ddc8bb2b3c6e34ca55c7a8633b3cf8"
+     },
+     {
+      "name": "ecvrf",
+      "sha256": "69e9d33d5587d007ac6500693443ac4f681b3d3cba436494ab0c5af592ee086f"
+     },
+     {
+      "name": "ed25519",
+      "sha256": "1752995aab90814eeda9da107e6a5ee6d3394082effec074461ce6097e61839d"
+     },
+     {
+      "name": "hash",
+      "sha256": "23b0690bb4070992b0304e4c06df8f5ff7d29045da3d227f85df3987bb585c00"
+     },
+     {
+      "name": "hmac",
+      "sha256": "15f3198c5a67df8b679f0f63ed3982744d5ba582a2686b2e536e439325b30562"
+     },
+     {
+      "name": "prover",
+      "sha256": "76c735b3b08af731c8223abdac0fd7ffda36accf2819749c50a943e8980e2c52"
+     },
+     {
+      "name": "hex",
+      "sha256": "9e2c7b10f2e0de700735cfdb2467cab81372d29c207e2988d87e7be40131674a"
+     },
+     {
+      "name": "address",
+      "sha256": "a009045b28b0946d0f560f40c340d91b63d1b5b3ba604a828dfa11b46f15f61c"
+     },
+     {
+      "name": "tx_context",
+      "sha256": "20e37849e4e6300975d2bc015d78cfd2b43ea4190ecd5db0b7311eaa100e5c8b"
+     },
+     {
+      "name": "object",
+      "sha256": "b2adfa5fb6a242268409911646aa42b7058ad0ab159358b287fb524823f46b1c"
+     },
+     {
+      "name": "transfer",
+      "sha256": "85f1decbd58f0dfdddfe08a7763ceea836aeeefcc883d719e21541c805b21e24"
+     },
+     {
+      "name": "math",
+      "sha256": "1b7a2c3bdcdc803ccaf7609e47c5f60b07e61ca5e5dd850a53d758200d06c0a7"
+     },
+     {
+      "name": "dynamic_field",
+      "sha256": "1d8603a21069c8b39fa2c8d5523fbcac6f8c4760f4a45d852b05c37cf8c7a4c6"
+     },
+     {
+      "name": "authenticator_state",
+      "sha256": "4db11eefb8dcaa027454991f2780169de71817d3dc7b161d943e18ae8dbbc09a"
+     },
+     {
+      "name": "bag",
+      "sha256": "cd4f73c2d4a9b6e61f0b98dd554792d7b4baf2c3877c17618e312b46d1a648fa"
+     },
+     {
+      "name": "balance",
+      "sha256": "8f4359618f6a0e1f4b788f1d0a69f6be27799a6288994ea5af6e1c08dc8a74cf"
+     },
+     {
+      "name": "bcs",
+      "sha256": "b88efc0181ee9e4449edcfda07b88eab4a2cfea110ba0326c86f4a77e2593ced"
+     },
+     {
+      "name": "group_ops",
+      "sha256": "a1f0ac99c5f7b633fc316d8bc3e2493e07304d59e0d4c9fdcc023550e2caa683"
+     },
+     {
+      "name": "bls12381",
+      "sha256": "3e22c65551133f333c4ed9db410e3d989c7ea3c54c57d6c8cc0eae36e8a22935"
+     },
+     {
+      "name": "borrow",
+      "sha256": "5306b4d6d15652c8df99bf135afec7a344398d24574857794f40b71782a82ffc"
+     },
+     {
+      "name": "clock",
+      "sha256": "5464b1d1c7065a872f5cfdeb5d935f2ab55a91bc1a67d654956ef34bb337e95e"
+     },
+     {
+      "name": "url",
+      "sha256": "87f10d5a71887c267e72eb8978d16e9e7d4eeb6b6797292e3e86e514725eff45"
+     },
+     {
+      "name": "types",
+      "sha256": "c45291377b41cfbd2c8019bf4f596c991e3a58cda92f02f96b9d6ada1eb42033"
+     },
+     {
+      "name": "vec_set",
+      "sha256": "980dda177e3e1a4b1e8a757794fa8bf4defef2c5bbd82e6e3ce61f542fdc4e9e"
+     },
+     {
+      "name": "table",
+      "sha256": "2f9ececc6f7f5badaa6d11cfc5b54872bbd59fcee3dcf9d8f81ae16f949f4e7c"
+     },
+     {
+      "name": "deny_list",
+      "sha256": "11fb2d9652b41b09028ec89ad8b4afc8059c34c6a7d3b486086ab045133cfcdd"
+     },
+     {
+      "name": "coin",
+      "sha256": "cc12d5c74c55328b9cfe5f9d08f2569e29d1b459077fd24e4c230c12b44d258a"
+     },
+     {
+      "name": "vec_map",
+      "sha256": "f28ae8b38c5e733acca00ab7834aa7854bee661306c050b695c1344c5ba57269"
+     },
+     {
+      "name": "package",
+      "sha256": "6f613936dd488534faa65ba1ee0b98806a8e2ada59f5f9b72fee2477f37e520a"
+     },
+     {
+      "name": "event",
+      "sha256": "5724b88b9469cf2245add11df091118dacfd6201920dea7a062af3b8d6c96d7f"
+     },
+     {
+      "name": "display",
+      "sha256": "4e2d9b083ad85bd70f5e2ed6f9d849d51a02ac6c28a887b350ac8ad0ebae9465"
+     },
+     {
+      "name": "dynamic_object_field",
+      "sha256": "8cdad4ec544d11a5df506800618e926c90f9fc0ccc558bdfc052aebfe9844eaa"
+     },
+     {
+      "name": "groth16",
+      "sha256": "c49f824dd0b6a7235996206f17511818592cb40286f4c223d12f4c0c71dd689c"
+     },
+     {
+      "name": "sui",
+      "sha256": "9d7eabd54e2cd424cede514143eb32ef9b5ef14d598f66065eaa839ca2f8f246"
+     },
+     {
+      "name": "transfer_policy",
+      "sha256": "d9f717f2a633dec2a77483ae15224269c916c0f061bfdc257151cfb97cea083f"
+     },
+     {
+      "name": "kiosk",
+      "sha256": "951e054bfdae50d752c3f12fee964d2a1277f18829b3e26163e890a27b1e014f"
+     },
+     {
+      "name": "kiosk_extension",
+      "sha256": "927424880479c7406f300a924276c8c3c15072b7b367b453dadf449125c6b310"
+     },
+     {
+      "name": "linked_table",
+      "sha256": "79b8aa8ae456af87fd4f25053712b98ee7efc6ab01ebb55d1c745cf52d3f6423"
+     },
+     {
+      "name": "object_bag",
+      "sha256": "1de404bb866c8f12bab3bd63bb889b3cadc546e2de3bccc959438d68748e0f38"
+     },
+     {
+      "name": "object_table",
+      "sha256": "6363acad53f8a25e654009159f039198a7116d747571c795167f76c3033d5222"
+     },
+     {
+      "name": "pay",
+      "sha256": "69434d2cca3c3cddbc4fcc999b693913d049b0bd0ee531cf715cf589b689d4b4"
+     },
+     {
+      "name": "poseidon",
+      "sha256": "c4a453aaba9b1924408e7655cc8ba332725428c6ba7debf04c7a4f574a796ffd"
+     },
+     {
+      "name": "priority_queue",
+      "sha256": "cade2706c6197dd87ef76f2903bdcd0026244641a9af8de57471b7d84b4811b6"
+     },
+     {
+      "name": "versioned",
+      "sha256": "f6835b22a16abfd5d7f45d6775590677969c3d0ee5cdcb529f951dff08e6bbc2"
+     },
+     {
+      "name": "random",
+      "sha256": "f501113483a5241189c2065defea414685c2caa627b0671a2c14cb68dba0c9cc"
+     },
+     {
+      "name": "table_vec",
+      "sha256": "4fda29f216e33ae37663821adef1609fd640e1dc2230a6eab81558e0b7b8e6f4"
+     },
+     {
+      "name": "token",
+      "sha256": "4f0c12cdd939fa522c3baf4893c10a1ffea2f4145fb62362356924235dd4e237"
+     },
+     {
+      "name": "zklogin_verified_id",
+      "sha256": "6c435521b962e63ea7ade73ec324e8eb0d90e94eae4025e19a331adaf8369239"
+     },
+     {
+      "name": "zklogin_verified_issuer",
+      "sha256": "fd9e2e559bd83fe3a644a1315911ff45291ea3922839fe12dbfc408225d0f534"
+     }
+    ]
+   },
+   "138": {
+    "0x0000000000000000000000000000000000000000000000000000000000000001": [
+     {
+      "name": "bcs",
+      "sha256": "9ecc5a8acb7fd9c8e4a1a79cf94e2de6c4645cf2ff9242bc0d29b85377e7e78a"
+     },
+     {
+      "name": "bool",
+      "sha256": "d162bce0817901b3299e9ee792fbd3cbb626ce65e56db7f4e6f31e7f2415758b"
+     },
+     {
+      "name": "debug",
+      "sha256": "4b0abcacd7d76ed4c61ab0d58a27af272318b36222ac7c73c4b85eadcc625003"
+     },
+     {
+      "name": "fixed_point32",
+      "sha256": "fb62e8fdeb04ac55ab5f32b6e40752552aabe4331ff56219f6eb9fd10107339e"
+     },
+     {
+      "name": "hash",
+      "sha256": "8870240ebb077777c7286f201c96e4c7007b5ec8ff9c6483f768e144ee27308c"
+     },
+     {
+      "name": "internal",
+      "sha256": "9de06b9f220247ae6de25e20b7081863d2eb40bd933032b8dff3128b779c0ddb"
+     },
+     {
+      "name": "vector",
+      "sha256": "b5d1c80c0c09ec17c38086452434a213f7e8663c8acc9a1917c5997944edaa2c"
+     },
+     {
+      "name": "option",
+      "sha256": "e4f7cd660bf588b2cfea4ece60a40bf66a48f2e153ce852220ef9ce2bf03db34"
+     },
+     {
+      "name": "ascii",
+      "sha256": "ad6a8d4d8f72bfb5667119fb6566b035ed6783607e016292233b83ac91747133"
+     },
+     {
+      "name": "bit_vector",
+      "sha256": "ae97e40361d4139fafc3f22a78fca10fb4723c8b60c6f95fb1f58b2f8bf47ea0"
+     },
+     {
+      "name": "string",
+      "sha256": "188abc8147a8f37f24ebeda635f15b6d2bd008bc0d1902ca157f44c23cdffbd7"
+     },
+     {
+      "name": "address",
+      "sha256": "4fb64fc8b8495a4cda67c168e53af181bdd434eb1a9b0d97f43bd6f4d10f23d6"
+     },
+     {
+      "name": "type_name",
+      "sha256": "0d6722ce0f17c6b75031f7121d3a704140284b796269edcd02c224d87e25c33a"
+     },
+     {
+      "name": "macros",
+      "sha256": "9096231f12a248d5f67bcdfe0580fbe24d32400a9d54c0dd4f0c5106b4ef9b92"
+     },
+     {
+      "name": "u128",
+      "sha256": "aa79aac8afd1f64ca60e500d9e5235c4250da2167db102af1f5a4cec8ae3d2a4"
+     },
+     {
+      "name": "u16",
+      "sha256": "b216b3e29fd4e35aa60febbc6b0552da18c0e8871e8a1b77329083b51ba9c329"
+     },
+     {
+      "name": "u256",
+      "sha256": "97881d6bc1abeecb3c5feb5c4be71319cb7508707a144e9473525b3bfbb0c73a"
+     },
+     {
+      "name": "u32",
+      "sha256": "371bbd7e5309b8eadca96183b96afaa341e4498aee0f6a76b0399f0d0dfdfb21"
+     },
+     {
+      "name": "u64",
+      "sha256": "e97fa231ee3b83da978d378cb44dfac51ecd861941e1156f98b21eac3b7480eb"
+     },
+     {
+      "name": "u8",
+      "sha256": "a55cec655fbad8e01b9aa6af508ecadbc856befef6465241ded389a1576b11fb"
+     },
+     {
+      "name": "uq32_32",
+      "sha256": "e92321d33c381c6fa15e38b1a1f2b609f35594467897df19f9a82a2d47d35671"
+     },
+     {
+      "name": "uq64_64",
+      "sha256": "b88eee6fce6d40ccc3ec84193780ab35f40f5d161767a21545f58f9d1c69b5b7"
+     }
+    ],
+    "0x0000000000000000000000000000000000000000000000000000000000000002": [
+     {
+      "name": "ecdsa_k1",
+      "sha256": "ea6bdd087718375d558b0080bd0749c323cc6f37a09a2764f927f2b773c59180"
+     },
+     {
+      "name": "ecdsa_r1",
+      "sha256": "6fbd3ccf29555008ac994bae52add21a298b1a031e26799d29f3dc1c3c8893b0"
+     },
+     {
+      "name": "ecvrf",
+      "sha256": "daf5db79f81fe5c1279a124caa8be6746d23932575765bd0d2798c89ad493838"
+     },
+     {
+      "name": "ed25519",
+      "sha256": "cfbe29c77b1b8cbe5db5f66979d2855d1ab8800603ece8dcd54669ecf06f5b9c"
+     },
+     {
+      "name": "prover",
+      "sha256": "65d181faf252a5b1f980cad694597951572a4a7daafa4902f6076a1c6a60a115"
+     },
+     {
+      "name": "vdf",
+      "sha256": "d29d83e7f7505b621a917411801933deac49bb9cac67f827cf56d95407129d5e"
+     },
+     {
+      "name": "tx_context",
+      "sha256": "f6bbb2284a96f45d5d9a717f92901cfa58b98faa83cecf5208fc54e39bc2c4dc"
+     },
+     {
+      "name": "vec_map",
+      "sha256": "2776e38d4036a2b5bfc01e4620a8bc21e47325cb3cf5aad9803b765536085581"
+     },
+     {
+      "name": "party",
+      "sha256": "6699a0dc801b8eb950a4e3a2afa4f122736e981d9848d374a8f87b9708c7249d"
+     },
+     {
+      "name": "hex",
+      "sha256": "61a8f671942f2d4c96bfa797e0826eeadb2f4ed8bee13c4a9f1fafb067a28903"
+     },
+     {
+      "name": "address",
+      "sha256": "5c98f2e0b31c272aa9425c9abb81a202689d36e661f6955b4f7bf13e0fd2b271"
+     },
+     {
+      "name": "object",
+      "sha256": "34452a7325790136cc94da6a541f0bc1ca6bfb7aa6befe394ef0d7dfaca92e0f"
+     },
+     {
+      "name": "transfer",
+      "sha256": "5649fc676b02d08d038fe1545aa503a8fc5fcfcc61a188e43eb31068788d5680"
+     },
+     {
+      "name": "dynamic_field",
+      "sha256": "14a99a28d71df2fc8648a5a7b05447c98672153c58dbd4f4a0d14d60388c8bcd"
+     },
+     {
+      "name": "accumulator",
+      "sha256": "4ded06caf12e84a0e73e803e34a8819d796350305cc6000f85a6b05b50196263"
+     },
+     {
+      "name": "bag",
+      "sha256": "910bd713e504c978ce772d7f740ffc5585ccdbe9015a2f3dc92e7d4a55109e3a"
+     },
+     {
+      "name": "accumulator_metadata",
+      "sha256": "d3967229d5116b48f3689c3fa2536acaf5e047e35d2bca5a593588685dd85931"
+     },
+     {
+      "name": "hash",
+      "sha256": "b2453502dc8b5924c8f78198e18b9259b80990372a19e89a44a8c4db2eaf6639"
+     },
+     {
+      "name": "bcs",
+      "sha256": "f13721ae091740e6ddc9c5a39aaa2a1e64c73b7a64bdd4c36fb16134015f2866"
+     },
+     {
+      "name": "accumulator_settlement",
+      "sha256": "cb830dfb9eb0746eb5a662dc6ba4f8f8ee19172cf569b1cca00a1e931d4fe220"
+     },
+     {
+      "name": "vec_set",
+      "sha256": "c1518e4657e2756d84d57daadbe04cb961b7a5bcd5b9eb6646c899a5485b0366"
+     },
+     {
+      "name": "derived_object",
+      "sha256": "6e489b2e5e78c993516ce2abf6e545d185dab66b7879bdfee9d119c765424ecc"
+     },
+     {
+      "name": "address_alias",
+      "sha256": "f49ba075669798f869b5c636ca2769a946341db4c2b470998325b327ba69c4c8"
+     },
+     {
+      "name": "protocol_config",
+      "sha256": "e9630e49ac9e06f06ceebe549ac01183c314a4e0907d4c8e0228394aaecdbf43"
+     },
+     {
+      "name": "funds_accumulator",
+      "sha256": "735e317ba53b94f310b958699cdd21b17025b68cf5d9c194a838074a7aca1044"
+     },
+     {
+      "name": "clock",
+      "sha256": "869f7f013af0cea852f70bd4a729a09b25a83fd1284e40c7919844eb2f73d634"
+     },
+     {
+      "name": "balance",
+      "sha256": "1df1564c974d75017784511221fadf9aa41d32c719df7d962a752686efdb6674"
+     },
+     {
+      "name": "allowance",
+      "sha256": "c6d5da6a8b01fd154b3afa2c24ea85bee1db2f0607bffa068d5c70bd6c1c1cc3"
+     },
+     {
+      "name": "authenticator_state",
+      "sha256": "dc13fe235317916a477e3af755b9c74f04a8b7b39e0e9401fef8dd78668f07e8"
+     },
+     {
+      "name": "group_ops",
+      "sha256": "64522af09d6bb9cbed6beed3dbd1a291f5be7ab358e7e2931937527c188995b5"
+     },
+     {
+      "name": "bls12381",
+      "sha256": "2b27f8161de764656a04290b8e760fc6a3661172d79bfba2eaa34cf88311e990"
+     },
+     {
+      "name": "borrow",
+      "sha256": "c6f3dfc309095e93d5c8b6864d0c1ac624b52ad31b2034bbdd51d27333b35fde"
+     },
+     {
+      "name": "url",
+      "sha256": "584767a41099acb6215a2064bffea5f648a830cd6e8cd6d6e376af5efceb4c5e"
+     },
+     {
+      "name": "types",
+      "sha256": "feff7d755b970e8ec1257c5d6175e7e04e80d5ce81f7c447a580353da37bc753"
+     },
+     {
+      "name": "table",
+      "sha256": "5142ae5884e310d95fa306fdc8823d12913a61565a0fafaf0e6bdf4ca34fe446"
+     },
+     {
+      "name": "event",
+      "sha256": "00810b5866d27215fd11e6ea3349d932e49cc266d663efd6aa5e084bed8a599c"
+     },
+     {
+      "name": "dynamic_object_field",
+      "sha256": "9e62f4e2ce11319465781aac32ec33c786f18c765affc0fa05e71956535824ca"
+     },
+     {
+      "name": "config",
+      "sha256": "f9e7bb1f7a5e854c48629d5bb5830b7cb82b261a0328a7dc63db4ba3f0ba494c"
+     },
+     {
+      "name": "deny_list",
+      "sha256": "930a026b1113fc8d5a765bd0d5b0cbe285456c757b4c46bf576d42ee9133a805"
+     },
+     {
+      "name": "coin",
+      "sha256": "e4e580a50b7a14edda7346e78e0fe38bd22ffce4a1b6b330c2942fc9a11f8478"
+     },
+     {
+      "name": "coin_registry",
+      "sha256": "636dd724dce93749a717a833921d41aba3bbe92aa9c36b94828795b7f6d1d9e4"
+     },
+     {
+      "name": "package",
+      "sha256": "ec52881dca71207509093d538134c441af84ced16215fc0c8110fc317eb06d10"
+     },
+     {
+      "name": "display",
+      "sha256": "d3dad813c358716fc21fc8b58504f86993a6782ec0cc499fc72adba9f482ca0d"
+     },
+     {
+      "name": "display_registry",
+      "sha256": "8f332cf20c57a917fbbdfe438bf4deaee1b612b0b2ecf3fd0b46d4502c8a42d6"
+     },
+     {
+      "name": "forwarding_address",
+      "sha256": "9b92045d7e9c8b423a849933c93817bdbba2a9616a0cd20f6ab2d71457688908"
+     },
+     {
+      "name": "groth16",
+      "sha256": "5549bed59d3b98de3932a935b3e8dfbce06505d8a369ca54b5b358f815fc9b0c"
+     },
+     {
+      "name": "sui",
+      "sha256": "0afe999667c0b36a3cc3fc63688b5a53d1f2b350de7ea75c76e3fb228f4f1462"
+     },
+     {
+      "name": "transfer_policy",
+      "sha256": "3349d3be4ecd88aa491fc88cd7527f4e263ab13173954c8d45f212d8c69c4d7c"
+     },
+     {
+      "name": "kiosk",
+      "sha256": "976d0875a6d089cc370689da34c916fa7132a6368b634059fa3149d2b35f3705"
+     },
+     {
+      "name": "kiosk_extension",
+      "sha256": "276afbf51157bdafa497e186c529ab18133c93c1a4d2c36615b9d0fc2f2a933f"
+     },
+     {
+      "name": "linked_table",
+      "sha256": "9ce848b6037d6d12251e4196009419723ed21a778cfbe2c4636f5774586aed34"
+     },
+     {
+      "name": "math",
+      "sha256": "af30b6982e79f90e970fd65a192acfb75d42d1b213c0d7683a21d9620ed786e0"
+     },
+     {
+      "name": "nitro_attestation",
+      "sha256": "d01dc66a6d34e42ab171d507e7b6a60e3070386fabf9ed75c9d71c6c75f1c110"
+     },
+     {
+      "name": "object_bag",
+      "sha256": "adcd29f7d05deb3ccfdafd8bad73fd19eedba915ace40f299202843cabf379db"
+     },
+     {
+      "name": "object_table",
+      "sha256": "c1e5880387b01e9b5d73eb9a4383d2bb8bacb2fdb0281b81ec51849f8767d7ce"
+     },
+     {
+      "name": "pay",
+      "sha256": "997389a543c773d140c5f6029a9d123ed08dc019a057acdda1b53bb4d0f87b47"
+     },
+     {
+      "name": "poseidon",
+      "sha256": "b6dc80136e57afbabe13f7e8f3f8b10282236ec632dad04ff8c293e29e4cd9b3"
+     },
+     {
+      "name": "priority_queue",
+      "sha256": "45a0ceae8584fcff009f9fc2e4df626d5ced97a39231f6cff85c9be635d6f256"
+     },
+     {
+      "name": "versioned",
+      "sha256": "4a68e4b5bc7b75152b6275429d802fa11ad64d3a11db3751fbbe85566e4805a1"
+     },
+     {
+      "name": "hmac",
+      "sha256": "5700c8553134ca045057c0c0fdbf175abe560557fa2351029851532af83f6e6c"
+     },
+     {
+      "name": "random",
+      "sha256": "33ee28509bd09bd4ee8eb4881c0be492986b468784376e7b324f0aa4688c3a68"
+     },
+     {
+      "name": "ristretto255",
+      "sha256": "0d1317c09c9afb8bb93e65800df7ec2b7109385678893da6b0142a50cb90a652"
+     },
+     {
+      "name": "rangeproofs",
+      "sha256": "8cfd83fc7ee98a3e994a0738683cd7f80abb51311e278a47be822992a08ee962"
+     },
+     {
+      "name": "scratch",
+      "sha256": "437994a69842f5d6496cc7e2668adc684f02f4c031102c96492cfc16941aac16"
+     },
+     {
+      "name": "table_vec",
+      "sha256": "f7c201ad8849a0400b80c7da0920dee612e54ad2cd42a862a31773ef3782faee"
+     },
+     {
+      "name": "token",
+      "sha256": "f284f0685979b1d89c2f6c6f9b0ae50c7cff379e0a1cd46ffef963b0e7dd683d"
+     },
+     {
+      "name": "zklogin_verified_id",
+      "sha256": "d7f899df6b1977a8bd73546f046e18ce0c2690fd71af1429802a9d1273b131d3"
+     },
+     {
+      "name": "zklogin_verified_issuer",
+      "sha256": "f6cfa778be8e1a600a7da1155cd508817584d565b345e6cab8f855866910f23d"
+     }
+    ]
+   }
+  }
+ },
+ "mvr": {
+  "endpoint": "https://mainnet.mvr.mystenlabs.com",
+  "requests": 17,
+  "reverse": {
+   "0x9196fffe0341b2f0ca7424926b22d9e9e35b4807a1f625fc20eeea1382d08dec": "@aftermath/perpetuals-v2-position",
+   "0x3ec740df8428aa9c93aaef7f8cc1542ac3194fd014826b51bfe245346d64efc7": "@aftermath/perpetuals-v2",
+   "0x260693ec785a6e6c9d81d58c7d2ff72f1288ae0fa6a9725abe05a6478b11f084": "@cetuspackages/clmm",
+   "0xdfaadf86be9af246900d1e3f3b996cf549e7948e662a9977bdd7646d8fa3a778": "@cetuspackages/inter-mate",
+   "0x9237337d846fc90b0a7acbdee4ab91809298691873d28e1d64d91e6303ff6ba4": "@aftermath/oracle-aggregator-v2",
+   "0x4b4703a7581781d74a4c7b0fb0836b2a67f34f1a377fb81aab6f5cad29d78760": "@aftermath/ifixed-v2",
+   "0x8569b7efebec65c73b9dc15c5ac2a9542870d286fa79a3feedffbaa94ed53002": "@cetuspackages/move-stl",
+   "0xcaf6ba059d539a97646d47f0b9ddf843e138d215e2a12ca1f4585d386f7aec3a": "@deepbook/core",
+   "0x4e2df80a5e2fd0392878298c51ce15164222111ccea05504b9291b158f552677": "@aftermath/authority-cap",
+   "0x9ee0534b703b14457aee7698ea3a07a5080f954ed2b7e9910fbb7a55506824fa": "@cetuspackages/integrate",
+   "0xf453864f39b7c6122551f665d4fe961b8625853cf89bcae55be4b3b99e848126": "@aftermath/ordered-map"
+  },
+  "answers": {
+   "@deepbook/core/2": {
+    "name": "@deepbook/core",
+    "version": 2,
+    "package_address": "0xcaf6ba059d539a97646d47f0b9ddf843e138d215e2a12ca1f4585d386f7aec3a",
+    "git_info": {
+     "repository_url": "https://github.com/MystenLabs/deepbookv3",
+     "path": "packages/deepbook",
+     "tag": "v2.0.0"
+    }
+   },
+   "@aftermath/perpetuals-v2/1": {
+    "name": "@aftermath/perpetuals-v2",
+    "version": 1,
+    "package_address": "0x3ec740df8428aa9c93aaef7f8cc1542ac3194fd014826b51bfe245346d64efc7",
+    "git_info": null
+   },
+   "@aftermath/ifixed-v2/1": {
+    "name": "@aftermath/ifixed-v2",
+    "version": 1,
+    "package_address": "0x4b4703a7581781d74a4c7b0fb0836b2a67f34f1a377fb81aab6f5cad29d78760",
+    "git_info": null
+   },
+   "@aftermath/authority-cap/1": {
+    "name": "@aftermath/authority-cap",
+    "version": 1,
+    "package_address": "0x4e2df80a5e2fd0392878298c51ce15164222111ccea05504b9291b158f552677",
+    "git_info": null
+   },
+   "@aftermath/perpetuals-v2-position/1": {
+    "name": "@aftermath/perpetuals-v2-position",
+    "version": 1,
+    "package_address": "0x9196fffe0341b2f0ca7424926b22d9e9e35b4807a1f625fc20eeea1382d08dec",
+    "git_info": null
+   },
+   "@aftermath/oracle-aggregator-v2/1": {
+    "name": "@aftermath/oracle-aggregator-v2",
+    "version": 1,
+    "package_address": "0x9237337d846fc90b0a7acbdee4ab91809298691873d28e1d64d91e6303ff6ba4",
+    "git_info": null
+   },
+   "@aftermath/ordered-map/1": {
+    "name": "@aftermath/ordered-map",
+    "version": 1,
+    "package_address": "0xf453864f39b7c6122551f665d4fe961b8625853cf89bcae55be4b3b99e848126",
+    "git_info": null
+   },
+   "@cetuspackages/clmm/15": {
+    "name": "@cetuspackages/clmm",
+    "version": 15,
+    "package_address": "0x260693ec785a6e6c9d81d58c7d2ff72f1288ae0fa6a9725abe05a6478b11f084",
+    "git_info": {
+     "repository_url": "https://github.com/CetusProtocol/cetus-contracts.git",
+     "path": "packages/cetus_clmm/",
+     "tag": "clmm-v15"
+    }
+   },
+   "@cetuspackages/move-stl/5": {
+    "name": "@cetuspackages/move-stl",
+    "version": 5,
+    "package_address": "0x8569b7efebec65c73b9dc15c5ac2a9542870d286fa79a3feedffbaa94ed53002",
+    "git_info": {
+     "repository_url": "https://github.com/CetusProtocol/move-stl.git",
+     "path": "",
+     "tag": "mainnet-v1.3.0"
+    }
+   },
+   "@cetuspackages/integrate/17": {
+    "name": "@cetuspackages/integrate",
+    "version": 17,
+    "package_address": "0x9ee0534b703b14457aee7698ea3a07a5080f954ed2b7e9910fbb7a55506824fa",
+    "git_info": null
+   },
+   "@cetuspackages/inter-mate/7": {
+    "name": "@cetuspackages/inter-mate",
+    "version": 7,
+    "package_address": "0xdfaadf86be9af246900d1e3f3b996cf549e7948e662a9977bdd7646d8fa3a778",
+    "git_info": {
+     "repository_url": "https://github.com/CetusProtocol/integer-mate.git",
+     "path": "",
+     "tag": "mainnet-v1.3.0"
+    }
+   }
+  },
+  "latest": {
+   "@deepbook/core": {
+    "name": "@deepbook/core",
+    "version": 9,
+    "package_address": "0xbca0cefe720330e7bb4f2283438b68de6a0e656688db4ac90d61e71fe6151fe8",
+    "git_info": {
+     "repository_url": "https://github.com/MystenLabs/deepbookv3",
+     "path": "packages/deepbook",
+     "tag": "v9.0.0"
+    }
+   },
+   "@cetuspackages/clmm": {
+    "name": "@cetuspackages/clmm",
+    "version": 16,
+    "package_address": "0x276cc3060ce52f746c711627dcc72fb859d75f0f31f6a0ed4cfe0ff32c7fdacd",
+    "git_info": {
+     "repository_url": "https://github.com/CetusProtocol/cetus-contracts.git",
+     "path": "packages/cetus_clmm/",
+     "tag": "clmm-v16"
+    }
+   },
+   "@cetuspackages/move-stl": {
+    "name": "@cetuspackages/move-stl",
+    "version": 6,
+    "package_address": "0xab8e703f093e1d3efa04cca4494bd07ab926b2a189879fc9fe62f34532657464",
+    "git_info": {
+     "repository_url": "https://github.com/CetusProtocol/move-stl.git",
+     "path": "",
+     "tag": "mainnet/v6"
+    }
+   },
+   "@cetuspackages/integrate": {
+    "name": "@cetuspackages/integrate",
+    "version": 18,
+    "package_address": "0x664e941873ab88f2564ee7a4b1367d4bea554d0a6a6a7328142c02b5fc82fc78",
+    "git_info": null
+   },
+   "@cetuspackages/inter-mate": {
+    "name": "@cetuspackages/inter-mate",
+    "version": 7,
+    "package_address": "0xdfaadf86be9af246900d1e3f3b996cf549e7948e662a9977bdd7646d8fa3a778",
+    "git_info": {
+     "repository_url": "https://github.com/CetusProtocol/integer-mate.git",
+     "path": "",
+     "tag": "mainnet-v1.3.0"
+    }
+   }
+  }
+ },
+ "republicationRule": "build-proved source of a public repository is republished licence notwithstanding, SPDX shown beside it (operator decision 2026-10-22); otherwise only what its licence permits",
+ "licences": {
+  "MystenLabs/sui@95b939eb76ecb43cf746c73f8c53e15d4b0b248b": {
+   "file": "LICENSE",
+   "spdx": "Apache-2.0",
+   "permitsRepublishing": true,
+   "republication": "licence-permits"
+  },
+  "MystenLabs/sui@83f11dc85d5695a57894329b005b78d75f9bb059": {
+   "file": "LICENSE",
+   "spdx": "Apache-2.0",
+   "permitsRepublishing": true,
+   "republication": "licence-permits"
+  },
+  "MystenLabs/deepbookv3@869ba42c081c880471e707d77f9ef1dceeaa8068": {
+   "file": "LICENSE",
+   "spdx": "Apache-2.0",
+   "permitsRepublishing": true,
+   "republication": "licence-permits"
+  },
+  "CetusProtocol/cetus-contracts@f7f62b49b74cf4da948c325f210638d73cdefac7": {
+   "file": null,
+   "spdx": null,
+   "permitsRepublishing": null,
+   "republication": "only-if-proved-by-build"
+  },
+  "CetusProtocol/move-stl@0681fec63a310ae753d03a06f7c05d3e2925bb09": {
+   "file": "LICENSE",
+   "spdx": "MIT",
+   "permitsRepublishing": true,
+   "republication": "licence-permits"
+  },
+  "CetusProtocol/integer-mate@09a12d9b171122883d9350039d4ed6e8400033b9": {
+   "file": "LICENSE",
+   "spdx": "MIT",
+   "permitsRepublishing": true,
+   "republication": "licence-permits"
+  }
+ },
+ "packages": [
+  {
+   "storageId": "0x0000000000000000000000000000000000000000000000000000000000000001",
+   "originalId": "0x0000000000000000000000000000000000000000000000000000000000000001",
+   "version": 4,
+   "system": true,
+   "window": "28845372-28845373",
+   "transactions": 3,
+   "provider": "framework-snapshot",
+   "outcome": "located",
+   "found": true,
+   "reason": "source located at a recorded revision; shown only if it compiles to the chain's bytes",
+   "protocolVersion": 38,
+   "source": {
+    "repository": "https://github.com/MystenLabs/sui",
+    "revision": "95b939eb76ecb43cf746c73f8c53e15d4b0b248b",
+    "path": "crates/sui-framework/packages/move-stdlib",
+    "name": "MoveStdlib",
+    "commit": "95b939eb76ecb43cf746c73f8c53e15d4b0b248b"
+   },
+   "snapshotCheck": {
+    "modules": 11,
+    "equal": true
+   },
+   "moveTomlDependencies": {},
+   "files": [
+    {
+     "path": "Move.toml",
+     "size": 94,
+     "sha256": "3ff3771b6f639b5d249a1d55ef826b1f6d5cc7c85a69ced739af49e6b3caae71"
+    },
+    {
+     "path": "sources/address.move",
+     "size": 335,
+     "sha256": "191a03d32b6b554d20213e143718fd636374bef0cd36c850d6354f28a280e286"
+    },
+    {
+     "path": "sources/ascii.move",
+     "size": 3740,
+     "sha256": "6fc11a4d1b9dd5c1b5c6dfca8beab3ca4704572db49c353bc5cda0d783d45f83"
+    },
+    {
+     "path": "sources/bcs.move",
+     "size": 568,
+     "sha256": "4b5a435f07a285acee0907c2feae73476fa6f969d9a6c4cc96ec32a313ecbb16"
+    },
+    {
+     "path": "sources/bit_vector.move",
+     "size": 3777,
+     "sha256": "e2debf884d1c76059a0726729c916a6238ab97b2f52fc5981e2a3904a4163235"
+    },
+    {
+     "path": "sources/debug.move",
+     "size": 222,
+     "sha256": "3239ddd44051c4aba0fbb1ac07d935f498d0c96b5cb2d366912e3b08a0105338"
+    },
+    {
+     "path": "sources/fixed_point32.move",
+     "size": 5298,
+     "sha256": "c4e4c8a5c6045dbf961037be44651dd1c130fbb63423dbf53c0397051de8a6e7"
+    },
+    {
+     "path": "sources/hash.move",
+     "size": 395,
+     "sha256": "06bb886c89cc543ccc3dd1fcdd7169ccd01efa3ac8c9d4f80690a4eb4a165881"
+    },
+    {
+     "path": "sources/option.move",
+     "size": 5498,
+     "sha256": "9bdff141bbca77c502d7aef7aff89254a775b01364e2441af715e2ff580919b5"
+    },
+    {
+     "path": "sources/string.move",
+     "size": 3811,
+     "sha256": "80e4fec9a2a68acb5ce9c1c81532ad028326f573aa0bd1fe839c4bb54e6809ec"
+    },
+    {
+     "path": "sources/type_name.move",
+     "size": 4872,
+     "sha256": "e555ee39c3aae742c8bf23593f2363b63005cbb02b8e645467a838af0dd735d7"
+    },
+    {
+     "path": "sources/unit_test.move",
+     "size": 528,
+     "sha256": "620c5c84243575510806e3d45edaf3e52397985954bbe0bf3d759bb4c3bcbf2e"
+    },
+    {
+     "path": "sources/vector.move",
+     "size": 5220,
+     "sha256": "fd8f0f9ba6546096038190fbef9db6bd794f0c562175eb83e88b8fc960331ce6"
+    }
+   ],
+   "sourceBytes": 34358,
+   "licence": "MystenLabs/sui@95b939eb76ecb43cf746c73f8c53e15d4b0b248b"
+  },
+  {
+   "storageId": "0x0000000000000000000000000000000000000000000000000000000000000002",
+   "originalId": "0x0000000000000000000000000000000000000000000000000000000000000002",
+   "version": 18,
+   "system": true,
+   "window": "28845372-28845373",
+   "transactions": 3,
+   "provider": "framework-snapshot",
+   "outcome": "located",
+   "found": true,
+   "reason": "source located at a recorded revision; shown only if it compiles to the chain's bytes",
+   "protocolVersion": 38,
+   "source": {
+    "repository": "https://github.com/MystenLabs/sui",
+    "revision": "95b939eb76ecb43cf746c73f8c53e15d4b0b248b",
+    "path": "crates/sui-framework/packages/sui-framework",
+    "name": "Sui",
+    "commit": "95b939eb76ecb43cf746c73f8c53e15d4b0b248b"
+   },
+   "snapshotCheck": {
+    "modules": 50,
+    "equal": true
+   },
+   "moveTomlDependencies": {
+    "MoveStdlib": {
+     "local": "../move-stdlib"
+    }
+   },
+   "files": [
+    {
+     "path": "Move.toml",
+     "size": 145,
+     "sha256": "4f6be4526edea777038633830df3ab73dcc5f5b10f51e48e412d7e5bdf7aa9f8"
+    },
+    {
+     "path": "sources/address.move",
+     "size": 2928,
+     "sha256": "0b8b80400815157cfb306e094d03dba187a823a6d94381892c647d4fb3640311"
+    },
+    {
+     "path": "sources/authenticator_state.move",
+     "size": 13830,
+     "sha256": "9b6d6bcc83a7de87995ac9ca91ccd201488bf81bc0fd90ced86d6a461ff29ce6"
+    },
+    {
+     "path": "sources/bag.move",
+     "size": 4580,
+     "sha256": "93612b8eecba30a1384fdcf698e7c46ea49399a2c30c28eb3e0c2701357870b3"
+    },
+    {
+     "path": "sources/balance.move",
+     "size": 5462,
+     "sha256": "5033e663cba36a7da76314b1eb96bbfd12c5bfbe644ad69ffb49f12e8d3d1d83"
+    },
+    {
+     "path": "sources/bcs.move",
+     "size": 14820,
+     "sha256": "422b5a7a51e28eeff2500b182ccfd644c3ec4259910be1fde0df88a11fa8fbd3"
+    },
+    {
+     "path": "sources/borrow.move",
+     "size": 3860,
+     "sha256": "6dae621cca59994baad5fddac389100ef00ae102d8a60dd894a6a3ee7268aaf4"
+    },
+    {
+     "path": "sources/clock.move",
+     "size": 3256,
+     "sha256": "35c17d43a224c23cd23bd0046c2406774d8b94d063ea401046336ce741c0d88d"
+    },
+    {
+     "path": "sources/coin.move",
+     "size": 14848,
+     "sha256": "ea95c95d1d8d912cb769b4e4f528261e403bc81bcbacf620f9ba87f53d1acfb8"
+    },
+    {
+     "path": "sources/crypto/bls12381.move",
+     "size": 11779,
+     "sha256": "d65c6ddcf07d18871d722cc8bdc79b6a0e152442e96f429748a4ffb519846a48"
+    },
+    {
+     "path": "sources/crypto/ecdsa_k1.move",
+     "size": 2756,
+     "sha256": "7c4b2f3a251a72efdaa0655a700eab3045a3fdf79e624b5a17d531b6f7d2c69e"
+    },
+    {
+     "path": "sources/crypto/ecdsa_r1.move",
+     "size": 2362,
+     "sha256": "3d3e9bdfeafddf2c50ee5125dd5d35df4fb1f1460df405d69fc8e78ce848196f"
+    },
+    {
+     "path": "sources/crypto/ecvrf.move",
+     "size": 962,
+     "sha256": "a7c13fa691ca990a9be0ee546e0cecd8ed7543dc26ba42e9e272ab3f08cde631"
+    },
+    {
+     "path": "sources/crypto/ed25519.move",
+     "size": 600,
+     "sha256": "1731c405b1f1b0788ffdfe5f22bdc92f53c8c14b6517a0a0599a29a93c6fbc77"
+    },
+    {
+     "path": "sources/crypto/groth16.move",
+     "size": 5388,
+     "sha256": "a327ed697bfa3939172d3d160838e02b7944f86889a5b3222430cde9fde01737"
+    },
+    {
+     "path": "sources/crypto/group_ops.move",
+     "size": 5130,
+     "sha256": "de850db977d9d34b76a472faae4e0dbebee1486a2f37d7ed752251a8edadab13"
+    },
+    {
+     "path": "sources/crypto/hash.move",
+     "size": 602,
+     "sha256": "746e323a33b5313eb2367cc8440e699000b28a65b9481441ef9544ff470c8c23"
+    },
+    {
+     "path": "sources/crypto/hmac.move",
+     "size": 348,
+     "sha256": "d984c8e4a4fcdc93a424968d35f83559615d26a418911fd84c60bdfef7a90c43"
+    },
+    {
+     "path": "sources/crypto/poseidon.move",
+     "size": 1781,
+     "sha256": "999ec21514552879dfdae2f13d5e1d965ba030fbfb8550d22107b4297fcef16f"
+    },
+    {
+     "path": "sources/crypto/zklogin_verified_id.move",
+     "size": 3234,
+     "sha256": "25842fc5c5f1a1c103a89614e30fba6149b8adbbb138fbb30a6d474bb89d75b7"
+    },
+    {
+     "path": "sources/crypto/zklogin_verified_issuer.move",
+     "size": 2863,
+     "sha256": "a64bea8d177ce18b34d9d961946985ad4c23812c84fd26623c78d0a3575ec290"
+    },
+    {
+     "path": "sources/deny_list.move",
+     "size": 6111,
+     "sha256": "49c4b2e4fbb9dc55c1f638de28e14ef5dff2b661fc9c091525079746abf0d3a1"
+    },
+    {
+     "path": "sources/display.move",
+     "size": 7972,
+     "sha256": "aa53406aedbbfd5a142955aa29f1682917b7dae6b496055bf914f14d3e04e514"
+    },
+    {
+     "path": "sources/dynamic_field.move",
+     "size": 7966,
+     "sha256": "417d66ecf64937a4ff1fa2c45b05fc37cc29964b296836912db728c904e4f1d5"
+    },
+    {
+     "path": "sources/dynamic_object_field.move",
+     "size": 5093,
+     "sha256": "f374998c17c0a175515c4f2e8e214da5416576d74a84caf76a0b47fc87dee23a"
+    },
+    {
+     "path": "sources/event.move",
+     "size": 1183,
+     "sha256": "18d386f971beb4cee26ac241c7e153a0817b8621306722738cf65d51d8ad2efd"
+    },
+    {
+     "path": "sources/hex.move",
+     "size": 5039,
+     "sha256": "50b44f449be71510abfc4d7c2820fec3b43a8230fa29fef81e711eb784d63380"
+    },
+    {
+     "path": "sources/kiosk/kiosk.move",
+     "size": 25962,
+     "sha256": "23c6b23894c8a2110810026672b5b93761ede7b124515e78a630b21677731d23"
+    },
+    {
+     "path": "sources/kiosk/kiosk_extension.move",
+     "size": 10843,
+     "sha256": "c884ce6ef635902166728fb04d072308ec53474212d878601775365fdcee3e20"
+    },
+    {
+     "path": "sources/kiosk/transfer_policy.move",
+     "size": 12783,
+     "sha256": "7dcff948bc7339618f5b030ca3534890be9805daf2e4a0f98c0e811aebf47995"
+    },
+    {
+     "path": "sources/linked_table.move",
+     "size": 8724,
+     "sha256": "6e50df8e19ca94a3099597492cbb14ae92b55423bad47d80694e23dcadb73ed0"
+    },
+    {
+     "path": "sources/math.move",
+     "size": 4073,
+     "sha256": "42aa1700041b0b70095cda5ecfbf10553dfbcd6d30a575fe319b8e8c1b435318"
+    },
+    {
+     "path": "sources/object.move",
+     "size": 7348,
+     "sha256": "5d73ccba8d7f9e7d20153968115de0c1dcdfa24c5c4dfb64d359ccced509ad37"
+    },
+    {
+     "path": "sources/object_bag.move",
+     "size": 4313,
+     "sha256": "8c8505d0652a2b587614cac792354425402bbe78a4478aeed0b0125e72929a24"
+    },
+    {
+     "path": "sources/object_table.move",
+     "size": 4060,
+     "sha256": "d4223c7c4d657a865a9b6d4de1c636bde637819467e45c336aa70669f8be71de"
+    },
+    {
+     "path": "sources/package.move",
+     "size": 11753,
+     "sha256": "e6cbd6ac6f09bf66057254705f903545bdda0f4b20e397aaabade351bea6e22f"
+    },
+    {
+     "path": "sources/pay.move",
+     "size": 3271,
+     "sha256": "558ba5766f81ba6e9051b87f01abb3e8807f621d492bf86109b2ad3b8141e3ad"
+    },
+    {
+     "path": "sources/priority_queue.move",
+     "size": 7395,
+     "sha256": "9beff1345b42f009119f31026868513411c8a68e64d73fa6e1d62a9ab43255da"
+    },
+    {
+     "path": "sources/prover.move",
+     "size": 98,
+     "sha256": "ba0490cc4f58bf4b62e0794e805bb062b4621d0b64664834a17c327ed56f5467"
+    },
+    {
+     "path": "sources/random.move",
+     "size": 4531,
+     "sha256": "e7e53db03f11a46e97374cb6f7dc4a8444b45ad8ce4e81e6860cc20550a3067e"
+    },
+    {
+     "path": "sources/sui.move",
+     "size": 1994,
+     "sha256": "73ba26d640d333addbd95dfc14b6a185e31e74afa4b620f76e7d813b14fa09e9"
+    },
+    {
+     "path": "sources/table.move",
+     "size": 4228,
+     "sha256": "97f346cccf2ae768640ed9e8beaca91824a7ee0334760b9af79f3baef7dbbc14"
+    },
+    {
+     "path": "sources/table_vec.move",
+     "size": 3865,
+     "sha256": "0279a5718fbbc9fcfac6e4cdcbdd082cc8df5dbc286231f91065d9e782e7672d"
+    },
+    {
+     "path": "sources/test/test_random.move",
+     "size": 5842,
+     "sha256": "2bfd5f7f8e13eb24f3c09d4a3b7b0f3f72a533cdec5a6ac5779b02f0283b56bb"
+    },
+    {
+     "path": "sources/test/test_scenario.move",
+     "size": 15626,
+     "sha256": "0f548f66f880b4f26adc52d4623ca1facbbeaf9963ec3a667bb494b65298f19b"
+    },
+    {
+     "path": "sources/test/test_utils.move",
+     "size": 678,
+     "sha256": "cfe441c9c8d773319ef931f1346cd056ae7057e16787163ee605f621abc00869"
+    },
+    {
+     "path": "sources/token.move",
+     "size": 27721,
+     "sha256": "46b5f573ba14a8765c6caf4b4b2823c7438875bf90e52958953c536b98c4c420"
+    },
+    {
+     "path": "sources/transfer.move",
+     "size": 6778,
+     "sha256": "ad3986c5eb384439dccfc4186da6b1b1bc49fd3bac4964f230371096dd06bd7f"
+    },
+    {
+     "path": "sources/tx_context.move",
+     "size": 4844,
+     "sha256": "7dce6fa12ce86d611e7e6b75778f42d264a830dd449b1d884aca451e256d861f"
+    },
+    {
+     "path": "sources/types.move",
+     "size": 369,
+     "sha256": "49f69cff0b3aa24178993bf0c61f310f3e67b2c16721a9b3735cd2c01d0c2cdf"
+    },
+    {
+     "path": "sources/url.move",
+     "size": 905,
+     "sha256": "6907c6e1f8134be12dccbea9d34acc93a93f36979cbeb51aba085ac5bb846cf5"
+    },
+    {
+     "path": "sources/vec_map.move",
+     "size": 7902,
+     "sha256": "2996c1f84d553aed4f1d359aad154f19b1bf7f76d84cf71c34ff0a5ef1260a03"
+    },
+    {
+     "path": "sources/vec_set.move",
+     "size": 3558,
+     "sha256": "014314d638561c954fb006e06b8f59a880f3fda8b1410f0a4dc58821a6784358"
+    },
+    {
+     "path": "sources/versioned.move",
+     "size": 3484,
+     "sha256": "9e72fa7ccf2665ecc2ad5a815739153c1d0c11c88ed10140e0935af21e370fcf"
+    }
+   ],
+   "sourceBytes": 327846,
+   "licence": "MystenLabs/sui@95b939eb76ecb43cf746c73f8c53e15d4b0b248b"
+  },
+  {
+   "storageId": "0x04e20ddf36af412a4096f9014f4a565af9e812db9a05cc40254846cf6ed0ad91",
+   "originalId": "0x8d97f1cd6ac663735be08d1d2b6d02a159e711586461306ce60a2b7a6a565a9e",
+   "version": 2,
+   "system": false,
+   "window": "28845372-28845373",
+   "transactions": 3,
+   "provider": "move-registry",
+   "outcome": "not-registered",
+   "found": false,
+   "reason": "not found: not registered in the Move Registry"
+  },
+  {
+   "storageId": "0x5306f64e312b581766351c07af79c72fcb1cd25147157fdc2f8ad76de9a3fb6a",
+   "originalId": "0x5306f64e312b581766351c07af79c72fcb1cd25147157fdc2f8ad76de9a3fb6a",
+   "version": 1,
+   "system": false,
+   "window": "28845372-28845373",
+   "transactions": 4,
+   "provider": "move-registry",
+   "outcome": "not-registered",
+   "found": false,
+   "reason": "not found: not registered in the Move Registry"
+  },
+  {
+   "storageId": "0x0000000000000000000000000000000000000000000000000000000000000001",
+   "originalId": "0x0000000000000000000000000000000000000000000000000000000000000001",
+   "version": 25,
+   "system": true,
+   "window": "336000001",
+   "transactions": 20,
+   "provider": "framework-snapshot",
+   "outcome": "located",
+   "found": true,
+   "reason": "source located at a recorded revision; shown only if it compiles to the chain's bytes",
+   "protocolVersion": 138,
+   "source": {
+    "repository": "https://github.com/MystenLabs/sui",
+    "revision": "83f11dc85d5695a57894329b005b78d75f9bb059",
+    "path": "crates/sui-framework/packages/move-stdlib",
+    "name": "MoveStdlib",
+    "commit": "83f11dc85d5695a57894329b005b78d75f9bb059"
+   },
+   "snapshotCheck": {
+    "modules": 22,
+    "equal": true
+   },
+   "moveTomlDependencies": {},
+   "files": [
+    {
+     "path": "Move.toml",
+     "size": 145,
+     "sha256": "ed8aa8b67d47eff5566d4ed827b79c4137371b089ce57c877089ea2f69cd7698"
+    },
+    {
+     "path": "sources/address.move",
+     "size": 313,
+     "sha256": "d71f1b77cf1bf4f07a53bb99a84bf1ca6a41800f1d469468ac6a09e5c382da97"
+    },
+    {
+     "path": "sources/ascii.move",
+     "size": 5441,
+     "sha256": "d6215e52c6ac68fd03a604a16d085b9c239037aa2406e55f8d5f3b02a823a980"
+    },
+    {
+     "path": "sources/bcs.move",
+     "size": 558,
+     "sha256": "22c967d0786cd0ab7fa29a7160ba33a9add8c7d958368096658c1b0725c92f18"
+    },
+    {
+     "path": "sources/bit_vector.move",
+     "size": 3284,
+     "sha256": "627d05d5c9213de5cb5a0a90687c2888ce3a2381b5d4edc5caac4ce7fe266416"
+    },
+    {
+     "path": "sources/bool.move",
+     "size": 120,
+     "sha256": "671b254e3bb07a5b3d95575ff326298f2ff0a878c231e28ef0e48b85fff30e27"
+    },
+    {
+     "path": "sources/debug.move",
+     "size": 212,
+     "sha256": "8227c24198a355ca4fae76357f8615b005983c799a1ca445950d51667cf7e6d4"
+    },
+    {
+     "path": "sources/fixed_point32.move",
+     "size": 5144,
+     "sha256": "f5efb755f10cd8e89094fc1f1ad1c61cf321a190bc9c1f2e9aaf4e6e98493279"
+    },
+    {
+     "path": "sources/hash.move",
+     "size": 385,
+     "sha256": "b45325a9a03489099b8a74d21442cbcd65123122957220a3f1c3b05258a299bd"
+    },
+    {
+     "path": "sources/internal.move",
+     "size": 1191,
+     "sha256": "1e64f67dda05c373a7cc0b31f07eeb8d52772e44b48f7648ffcfb93797bb28d5"
+    },
+    {
+     "path": "sources/macros.move",
+     "size": 10127,
+     "sha256": "366b5d72200ba8fe126a735080d43322c906c293a92dd750b68003872e43f698"
+    },
+    {
+     "path": "sources/option.move",
+     "size": 10204,
+     "sha256": "26ee90edc479f5df17d570b34d4f5fee255ce53c1dda024effc95562d34576a2"
+    },
+    {
+     "path": "sources/string.move",
+     "size": 3827,
+     "sha256": "81004398e62e604f55f9bf40ddb0a8f253f8e51f9bb0dc0f2b0f094606b1eb09"
+    },
+    {
+     "path": "sources/type_name.move",
+     "size": 6618,
+     "sha256": "2f587d2524dd3ac1341beeaec4297fe31bd0cd4ee22510e55696158a1b3b166c"
+    },
+    {
+     "path": "sources/u128.move",
+     "size": 6896,
+     "sha256": "18bc0ee5580b852db78e1188f2d594aa218ac712bd8a72256d8e38a7c3788953"
+    },
+    {
+     "path": "sources/u16.move",
+     "size": 6281,
+     "sha256": "5d0dfca4ba9db9895274ba3550919deea57294de1e353b12894d9d9d4e054488"
+    },
+    {
+     "path": "sources/u256.move",
+     "size": 5063,
+     "sha256": "2794429e56a883ff4327e3a1d09aaf910bdfb4100b8de2aad4ee596ab5462528"
+    },
+    {
+     "path": "sources/u32.move",
+     "size": 6447,
+     "sha256": "de21fa0ea826436ec8730dddf2c720015689e5f407fbd157de338ca20b323795"
+    },
+    {
+     "path": "sources/u64.move",
+     "size": 6621,
+     "sha256": "5167050da2a02fa3a99a9e512a09f52ccb841f4e5d057e4a79c45d299d6f8ffc"
+    },
+    {
+     "path": "sources/u8.move",
+     "size": 6036,
+     "sha256": "f6d0e875084846733e2dc23e8348a9d6743876838ac36e468a2694462e397962"
+    },
+    {
+     "path": "sources/unit_test.move",
+     "size": 1150,
+     "sha256": "d479d1576e81fe69f1d182445427e6fee775aa159bf594fae1f7faa864a57292"
+    },
+    {
+     "path": "sources/uq32_32.move",
+     "size": 5592,
+     "sha256": "f8b97a6b5dd4ee388321ca7f5fac2b0de8e69e0b1b11381340951bdca8206e3b"
+    },
+    {
+     "path": "sources/uq64_64.move",
+     "size": 5616,
+     "sha256": "6c2b57202de661bf34287c108af09c5200325e32e4798353b9e7e58eb0f7be9e"
+    },
+    {
+     "path": "sources/vector.move",
+     "size": 18504,
+     "sha256": "bfc84b8f37c41626059fabf9bcc49f4299ad1af065056fdf1f24249fe88e7646"
+    }
+   ],
+   "sourceBytes": 115775,
+   "licence": "MystenLabs/sui@83f11dc85d5695a57894329b005b78d75f9bb059"
+  },
+  {
+   "storageId": "0x0000000000000000000000000000000000000000000000000000000000000002",
+   "originalId": "0x0000000000000000000000000000000000000000000000000000000000000002",
+   "version": 60,
+   "system": true,
+   "window": "336000001",
+   "transactions": 20,
+   "provider": "framework-snapshot",
+   "outcome": "located",
+   "found": true,
+   "reason": "source located at a recorded revision; shown only if it compiles to the chain's bytes",
+   "protocolVersion": 138,
+   "source": {
+    "repository": "https://github.com/MystenLabs/sui",
+    "revision": "83f11dc85d5695a57894329b005b78d75f9bb059",
+    "path": "crates/sui-framework/packages/sui-framework",
+    "name": "Sui",
+    "commit": "83f11dc85d5695a57894329b005b78d75f9bb059"
+   },
+   "snapshotCheck": {
+    "modules": 68,
+    "equal": true
+   },
+   "moveTomlDependencies": {
+    "MoveStdlib": {
+     "local": "../move-stdlib"
+    }
+   },
+   "files": [
+    {
+     "path": "Move.toml",
+     "size": 196,
+     "sha256": "cba85554db7a2bad8a88db1c60462f9a7364bcf7dd7e61a4d42dd8e32713f193"
+    },
+    {
+     "path": "sources/accumulator.move",
+     "size": 4644,
+     "sha256": "76369a48ed9e5623f28b12ff2136cf900ff859939dfeaa670c4f43c59e695069"
+    },
+    {
+     "path": "sources/accumulator_metadata.move",
+     "size": 2723,
+     "sha256": "98d00f6962ddabd47da1638f25e1a2e620b38908f78f307a9b2627656fe1924c"
+    },
+    {
+     "path": "sources/accumulator_settlement.move",
+     "size": 6997,
+     "sha256": "8d5ae68ab12e0c979bb322e414365ed24e694012e1849ae333bb419c06d7a03c"
+    },
+    {
+     "path": "sources/address.move",
+     "size": 2743,
+     "sha256": "79e8640c01323708fc6400cf86c7dc1be309c574c20449e5f6765c7f149e270e"
+    },
+    {
+     "path": "sources/address_alias.move",
+     "size": 3850,
+     "sha256": "7f2fc895fe6c7cfaaff4470144b96290afdef33697ed9372e8ff14dc2440fd85"
+    },
+    {
+     "path": "sources/allowance.move",
+     "size": 20237,
+     "sha256": "abd8e47dbeb63189076052ca7592d95fc20e9fb2b5889d5f01a1c44e59a82a2e"
+    },
+    {
+     "path": "sources/authenticator_state.move",
+     "size": 11749,
+     "sha256": "ace84aacfca3bcb43c86c73c6f771df084acd020747bda061718571a07141bba"
+    },
+    {
+     "path": "sources/bag.move",
+     "size": 4246,
+     "sha256": "93c3ff2e6802b3d941445d38313a7702cf7eb14ec06c7537789b7a74eb00233e"
+    },
+    {
+     "path": "sources/balance.move",
+     "size": 6250,
+     "sha256": "6858b4eea059e15b243bde55e269f10e9af1afdcbd45ad0ef99e8640df6fc9b1"
+    },
+    {
+     "path": "sources/bcs.move",
+     "size": 8357,
+     "sha256": "181618e27406e4ce5ca6e5d04a8e20189b6e345e373ac8e63847def1f8fcbcf3"
+    },
+    {
+     "path": "sources/borrow.move",
+     "size": 3896,
+     "sha256": "dc1c16ad8733f82a5e8cb9ef161b6000c25a8535927e46712f5ada1406b3b51a"
+    },
+    {
+     "path": "sources/clock.move",
+     "size": 2815,
+     "sha256": "7fcf0ee904f7269d870eb9d911175556a5637da163666139020f0d7e4475c835"
+    },
+    {
+     "path": "sources/coin.move",
+     "size": 23867,
+     "sha256": "49637081290aca8f6997d4f916f93ea89a5ed3712612814b03510ff553d91d29"
+    },
+    {
+     "path": "sources/config.move",
+     "size": 8777,
+     "sha256": "c8faffbd0c26e910a9cba9350955835ccee4d74690888b3968a32fc5c4e66599"
+    },
+    {
+     "path": "sources/crypto/bls12381.move",
+     "size": 11940,
+     "sha256": "104026006462a5b92805e05b36e87e61e9cc8cfe1c24b94fd726cb2c0114eb48"
+    },
+    {
+     "path": "sources/crypto/ecdsa_k1.move",
+     "size": 4237,
+     "sha256": "66b1c12aa1b42b5587df93cd43988ccb918783cef24f05cfdd3e8e790f1fc6b4"
+    },
+    {
+     "path": "sources/crypto/ecdsa_r1.move",
+     "size": 2265,
+     "sha256": "73f396d0e9af475fa3c0a8ec3c20b542f9bd478cbb0a87fed1413db7a50cf642"
+    },
+    {
+     "path": "sources/crypto/ecvrf.move",
+     "size": 930,
+     "sha256": "dfa785e40b154a759e6783b5e1cc751d14259d07d47acf68aad916d3d3bda85b"
+    },
+    {
+     "path": "sources/crypto/ed25519.move",
+     "size": 585,
+     "sha256": "a8c60d2014d6c05e8658cdd287005261573c7058712bf69e34628c4c880881a5"
+    },
+    {
+     "path": "sources/crypto/groth16.move",
+     "size": 5557,
+     "sha256": "71b513568eaecea5982e8c7e7c346464b3a087c63011a2ec1367358d00c0ffc3"
+    },
+    {
+     "path": "sources/crypto/group_ops.move",
+     "size": 5305,
+     "sha256": "9fdb0b885a2f21461b174b5258ab47f314fccda20527ba9cc4b7a0d1af117e27"
+    },
+    {
+     "path": "sources/crypto/hash.move",
+     "size": 576,
+     "sha256": "d61cbcce22bccdfe46c198dd3e92cadd7d181242d078985a76d82b6b3b302057"
+    },
+    {
+     "path": "sources/crypto/hmac.move",
+     "size": 328,
+     "sha256": "8d4881c7949fbf805753a4dd83adea9db6a44e737ab7d36fffb2a06384118468"
+    },
+    {
+     "path": "sources/crypto/nitro_attestation.move",
+     "size": 3311,
+     "sha256": "de4d4f5bbf74daa5f40fe1e5fc36e201ffa8fde1fc1e46785f46ab75afbb28fa"
+    },
+    {
+     "path": "sources/crypto/poseidon.move",
+     "size": 2154,
+     "sha256": "059245812dfa9e47f7b01f8513b4d948ec3192fa9340d68b1674f93f9cd4b4e8"
+    },
+    {
+     "path": "sources/crypto/rangeproofs.move",
+     "size": 2761,
+     "sha256": "73df84a465167f31c22ef912e571929be7f9d97e4c93316edeb29abb0990e40d"
+    },
+    {
+     "path": "sources/crypto/ristretto255.move",
+     "size": 3400,
+     "sha256": "d8782d9824ca9d67fd049b95da7392adc9e2c3342ff5e0834af12a5cdc76a1bb"
+    },
+    {
+     "path": "sources/crypto/vdf.move",
+     "size": 1837,
+     "sha256": "d414f91d231ec857b0ee9a997a77647b78b0d28ef7249f43f4d35806b47a029d"
+    },
+    {
+     "path": "sources/crypto/zklogin_verified_id.move",
+     "size": 2848,
+     "sha256": "0ee24edecd5c76f06c0c275bc1fcb26573ab8dfd18b5e2c3b7f8359f27039b60"
+    },
+    {
+     "path": "sources/crypto/zklogin_verified_issuer.move",
+     "size": 2428,
+     "sha256": "1143693ca3e99d211cf75798e60d05f7e0345500dc85cfc7254815d5ebb484c1"
+    },
+    {
+     "path": "sources/deny_list.move",
+     "size": 14218,
+     "sha256": "40f866cd5bc2fe74783909261ccc602d5c762094c58edcb27c5bcb22a71ce3fc"
+    },
+    {
+     "path": "sources/derived_object.move",
+     "size": 2569,
+     "sha256": "fece962d9e80cf53045e9bd546eb8599ef9d16fe7ad8deb45a64c70ae9d6f259"
+    },
+    {
+     "path": "sources/display.move",
+     "size": 6180,
+     "sha256": "55af32a05c793472d72312bcf55bb984af0c938b0de9f14beef80a43207f6ced"
+    },
+    {
+     "path": "sources/dynamic_field.move",
+     "size": 11603,
+     "sha256": "423818c572638143f3de05896c209df82b51c287b7e567d8e50808f467c56f07"
+    },
+    {
+     "path": "sources/dynamic_object_field.move",
+     "size": 11311,
+     "sha256": "aac0f317aac47de5fa7c1143586182ecf4282736f30e9a68a1d3bf4653ef869a"
+    },
+    {
+     "path": "sources/event.move",
+     "size": 2241,
+     "sha256": "d8c4ace728a0566ac9d78b86ed592501e95576f51582dc3b32ab0c17ab9a9681"
+    },
+    {
+     "path": "sources/forwarding_address.move",
+     "size": 1141,
+     "sha256": "c3a5feb72f3db2d6c9b0e40f011aeae1d3a98ded696c8ccfc9766d5db788fb81"
+    },
+    {
+     "path": "sources/funds_accumulator.move",
+     "size": 6522,
+     "sha256": "1774a017fa029f2ec0ab78ce4272357555cb187e3e660dcfaeff395729de92a2"
+    },
+    {
+     "path": "sources/hex.move",
+     "size": 3478,
+     "sha256": "88668252e93376bb5e95890ad9b8e4fd9a822726cb70ed0a037f750ff70b7c61"
+    },
+    {
+     "path": "sources/kiosk/kiosk.move",
+     "size": 24024,
+     "sha256": "894551834729eff904a0e9075aa0bf77481919c2352870b4de4d8b831350db85"
+    },
+    {
+     "path": "sources/kiosk/kiosk_extension.move",
+     "size": 9978,
+     "sha256": "397a9be3ccde3e8bd3151d77247f128d319d0ff0bfb86c6046a06646797744bf"
+    },
+    {
+     "path": "sources/kiosk/transfer_policy.move",
+     "size": 11627,
+     "sha256": "b042d85ecf88f11b504f87bff1e2625bb9fce24c159ee43f1c273f9061066b33"
+    },
+    {
+     "path": "sources/linked_table.move",
+     "size": 9350,
+     "sha256": "1aad6f85673900cb0af40586bbcef804296bfec7c3f0cb512af47af2657e34b5"
+    },
+    {
+     "path": "sources/math.move",
+     "size": 1017,
+     "sha256": "1213303013c1786c196e5f2462242c30adc4e20427214e802be83b2eb2859f26"
+    },
+    {
+     "path": "sources/object.move",
+     "size": 9540,
+     "sha256": "9db85c5dd68bf6bd44fe1792bb6f3a5254f16da739c68c2bd65370168d4fcfc0"
+    },
+    {
+     "path": "sources/object_bag.move",
+     "size": 3929,
+     "sha256": "a4c9727c2cf12e275a3da86c1ee00c4bcf97046c43976a6f7620139b7b1085a3"
+    },
+    {
+     "path": "sources/object_table.move",
+     "size": 3690,
+     "sha256": "0750dc08d430a2be58552e1e44fb18f5b4afe24dac5679bd17e276e9b877aaa1"
+    },
+    {
+     "path": "sources/package.move",
+     "size": 13206,
+     "sha256": "c0691c8011d0bdb119d43013e8a09591b0cbcb855fdb8558a76ce7db46c9492c"
+    },
+    {
+     "path": "sources/party.move",
+     "size": 3412,
+     "sha256": "431d51d3694debab65ff1147aae6c818381fe12351fda0ae62b9ec67db7abed1"
+    },
+    {
+     "path": "sources/pay.move",
+     "size": 2604,
+     "sha256": "a6a54cd0665673cc29e9123765469b8c45cc6b60d2081131afe488b95fa5fc00"
+    },
+    {
+     "path": "sources/priority_queue.move",
+     "size": 6556,
+     "sha256": "5f4f7c7100125108ece89b9eea92b6260cd39037c0911da2c11e76aaf1a12182"
+    },
+    {
+     "path": "sources/protocol_config.move",
+     "size": 1233,
+     "sha256": "2861ee704e490b3c6022a14d258ae82b38ad57da6f0ff0bfb3b617c7e6b9deb6"
+    },
+    {
+     "path": "sources/prover.move",
+     "size": 95,
+     "sha256": "35ef0413c16850c64bd8c2e9e53491d95329ec977917ae5604c7d76cbdbf22bb"
+    },
+    {
+     "path": "sources/random.move",
+     "size": 10453,
+     "sha256": "0698d0395486980a7745432cb7bd7f8d69ebe917094d0e25fa18481c4e2406aa"
+    },
+    {
+     "path": "sources/registries/coin_registry.move",
+     "size": 28789,
+     "sha256": "6325698d3936710a7fa9df94c9bfc81b50e0213e4bac3442279d94ad50c841d9"
+    },
+    {
+     "path": "sources/registries/display_registry.move",
+     "size": 7596,
+     "sha256": "a1d1512e159820dc570fcdd1ff94373d476c9787dc0edd3b6e7ac66de80241a4"
+    },
+    {
+     "path": "sources/scratch.move",
+     "size": 16651,
+     "sha256": "622c023d0d4de509e16682ac428239f95448f2c23cad3fd3edd656a354d36b78"
+    },
+    {
+     "path": "sources/sui.move",
+     "size": 1745,
+     "sha256": "7be8ede4076784b16664aeb1b094a844165fce033eb6252483255b16e520dc04"
+    },
+    {
+     "path": "sources/table.move",
+     "size": 3906,
+     "sha256": "058e4679b90a03c76ee8ac7d59210cee8aae365b8603b552dd0184db1a8e329f"
+    },
+    {
+     "path": "sources/table_vec.move",
+     "size": 3928,
+     "sha256": "0058421a0ada17ff8f533ba19588d4636fd04a959607417849036548eace409f"
+    },
+    {
+     "path": "sources/test/test_scenario.move",
+     "size": 27062,
+     "sha256": "a0d39aeff7392ea420ac4711a65894fc53607224fb06cbdf792751420d8f88b1"
+    },
+    {
+     "path": "sources/test/test_utils.move",
+     "size": 918,
+     "sha256": "e156b2ca016ec82936bc891f6d0bc50ba54a9e2705e14084300e8fb43eacb4d5"
+    },
+    {
+     "path": "sources/token.move",
+     "size": 24607,
+     "sha256": "d28a9996208f0a6369ce40d6dbfd023d1e4944e0a863b33398136ab218027293"
+    },
+    {
+     "path": "sources/transfer.move",
+     "size": 8913,
+     "sha256": "3ec5a78be55b2972a120a998a39e373cce1eef27186737b977d897da668e93db"
+    },
+    {
+     "path": "sources/tx_context.move",
+     "size": 10916,
+     "sha256": "05308a38774bf3a23896bad90cc8d3536ea887a0224ed62d9684ea2fb38b6385"
+    },
+    {
+     "path": "sources/types.move",
+     "size": 351,
+     "sha256": "3f0dd52b488e391090d4a373f426b1d49999464597f7091402d8aded1226ee30"
+    },
+    {
+     "path": "sources/url.move",
+     "size": 810,
+     "sha256": "71054151b750d5d1680d70e69b288379990f8b74ad0e3b15b649184134f1a8e3"
+    },
+    {
+     "path": "sources/vec_map.move",
+     "size": 7344,
+     "sha256": "af152baac748e02f6c6c156a052f3162ccb2b8854326b5fc3e2b0e0334266cf1"
+    },
+    {
+     "path": "sources/vec_set.move",
+     "size": 2956,
+     "sha256": "6f3d44f12261eb98a8a52db9642907629b08855dfe17639c295b15531607363b"
+    },
+    {
+     "path": "sources/versioned.move",
+     "size": 3156,
+     "sha256": "cd23ac088c7e9e2c22106e1f767ed92429d67cae3cd9b2ffc014457e28f9cd18"
+    }
+   ],
+   "sourceBytes": 481434,
+   "licence": "MystenLabs/sui@83f11dc85d5695a57894329b005b78d75f9bb059"
+  },
+  {
+   "storageId": "0xa6c8f32015b5b41d34ee09995a2e9d7a21cdecf0e1910a50b264fd252cd33831",
+   "originalId": "0xa6c8f32015b5b41d34ee09995a2e9d7a21cdecf0e1910a50b264fd252cd33831",
+   "version": 1,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "not-registered",
+   "found": false,
+   "reason": "not found: not registered in the Move Registry"
+  },
+  {
+   "storageId": "0xefbfd064480777699fd9c557a5804d72ace7bc82661fdc8d1f1a44ea6d92ee10",
+   "originalId": "0x7b502c8a7bcb3915892347f11086745570e759fe9708d03c03accf4c90bbf580",
+   "version": 2,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "not-registered",
+   "found": false,
+   "reason": "not found: not registered in the Move Registry"
+  },
+  {
+   "storageId": "0xcaf6ba059d539a97646d47f0b9ddf843e138d215e2a12ca1f4585d386f7aec3a",
+   "originalId": "0x2c8d603bc51326b8c13cef9dd07031a408a48dddb541963357661df5d3204809",
+   "version": 2,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "located",
+   "found": true,
+   "reason": "source located at a recorded revision; shown only if it compiles to the chain's bytes",
+   "registryName": "@deepbook/core",
+   "source": {
+    "repository": "https://github.com/MystenLabs/deepbookv3",
+    "revision": "v2.0.0",
+    "path": "packages/deepbook",
+    "commit": "869ba42c081c880471e707d77f9ef1dceeaa8068"
+   },
+   "moveTomlDependencies": {
+    "Sui": {
+     "git": "https://github.com/MystenLabs/sui.git",
+     "subdir": "crates/sui-framework/packages/sui-framework",
+     "rev": "a53f7f879ef3c97d676cdfde0518b6cccfb4b5f0"
+    },
+    "token": {
+     "local": "../token"
+    }
+   },
+   "files": [
+    {
+     "path": "Move.toml",
+     "size": 306,
+     "sha256": "c5c60d7fa525731ca7507c8fba3330a2db18dbddaeb7f67234d11e8d3135900c"
+    },
+    {
+     "path": "sources/balance_manager.move",
+     "size": 12950,
+     "sha256": "2623e00ec9a8f7c4189180b18d41ab2e810aa2458b8f58d40dd7cc35b7d603aa"
+    },
+    {
+     "path": "sources/book/book.move",
+     "size": 14573,
+     "sha256": "f1a0dfc6433773187793efcd37e1cc61762dc1293a88ac8ca076cecf4d5c8c0e"
+    },
+    {
+     "path": "sources/book/fill.move",
+     "size": 4415,
+     "sha256": "982accab29bcc67f2bfed3d58eecca21125a86f202b94c7fa115cf678532af13"
+    },
+    {
+     "path": "sources/book/order.move",
+     "size": 9435,
+     "sha256": "349e6250ecfeef46888a5d362db221e3d73443100b920355af6c34d6b6061ff5"
+    },
+    {
+     "path": "sources/book/order_info.move",
+     "size": 17697,
+     "sha256": "2806f42cf0612c820fced1193bfd55ce40ba549a096942f67264a99113ceacd4"
+    },
+    {
+     "path": "sources/helper/big_vector.move",
+     "size": 39191,
+     "sha256": "25b3b3c6607545993df6113b7ad998947b68a1f25a70a97dfcd4e2842b58431d"
+    },
+    {
+     "path": "sources/helper/constants.move",
+     "size": 5541,
+     "sha256": "9806de5c33fc2bf1c8bdbcbbc6566c6cc6ba3f959318bb4f51347391a32dc45d"
+    },
+    {
+     "path": "sources/helper/math.move",
+     "size": 6593,
+     "sha256": "67d2bd978397e755b24115fe3eeea049ed879bdf3eb5837bb84e682157d027f7"
+    },
+    {
+     "path": "sources/helper/utils.move",
+     "size": 3218,
+     "sha256": "5cbe9126933feab60c6a7d2f2d21e3177600908a9d2edb2243328ad600f04704"
+    },
+    {
+     "path": "sources/order_query.move",
+     "size": 2383,
+     "sha256": "22f2b563c52716c7dca168e18b0bcababe0fb312b47b4820f5da37d10fa27834"
+    },
+    {
+     "path": "sources/pool.move",
+     "size": 41943,
+     "sha256": "ea254aa9d99f67990252313f17f13b072cbc57cecb8852ec949dd67928952624"
+    },
+    {
+     "path": "sources/registry.move",
+     "size": 8030,
+     "sha256": "8246dd5a689c0ea5523ac4ab2c5f89bec5f0de9c945ce2dce0b3ea3e5e45dbbe"
+    },
+    {
+     "path": "sources/state/account.move",
+     "size": 5548,
+     "sha256": "319f407a77270847bde9647f0ce3a8501b7a574989b3983f7b5651e3ce6ac6d0"
+    },
+    {
+     "path": "sources/state/balances.move",
+     "size": 2053,
+     "sha256": "688586c770313e682cc9cee783aa389da3ca5587243d8c789fd046942a647adb"
+    },
+    {
+     "path": "sources/state/governance.move",
+     "size": 10228,
+     "sha256": "c0a2481ff67c857b7e7ba88bc6135232906fb46cc4f8fb24f1524d3954e07067"
+    },
+    {
+     "path": "sources/state/history.move",
+     "size": 7922,
+     "sha256": "a66daaf2e827d59bcafe201a67b8830e1aac188a5d255a9c424215bc3888172f"
+    },
+    {
+     "path": "sources/state/state.move",
+     "size": 13894,
+     "sha256": "ab995fab9005d4a7819f058942c1d1a1d82d082735aef32f34de97ad65ec1ca5"
+    },
+    {
+     "path": "sources/state/trade_params.move",
+     "size": 1257,
+     "sha256": "2d7c0c51a3224eaa40f61cc8dcea6ded2a7c3090aa53f5eeb5d7b2a45b40deb5"
+    },
+    {
+     "path": "sources/vault/deep_price.move",
+     "size": 6488,
+     "sha256": "82f3984ea9c38753f8a9646851f1a55aaac5098b9b662c36be2b830c9fa41e43"
+    },
+    {
+     "path": "sources/vault/vault.move",
+     "size": 6355,
+     "sha256": "80f81dbfd90ac4682a82398c5a966bb1f5db1df2c38d7c6729626634b3cb1f79"
+    }
+   ],
+   "sourceBytes": 220020,
+   "licence": "MystenLabs/deepbookv3@869ba42c081c880471e707d77f9ef1dceeaa8068"
+  },
+  {
+   "storageId": "0xf6a6d2492e7b575f3551602652bcd4ff72cc522a42ad5bbfd8c248ed545c4b1b",
+   "originalId": "0xc8724de692400a2a08585f6f7c8617acfb783abe2c66ae6a4680a21b36a504c5",
+   "version": 13,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "not-registered",
+   "found": false,
+   "reason": "not found: not registered in the Move Registry"
+  },
+  {
+   "storageId": "0x9f6de0f9c1333cecfafed4fd51ecf445d237a6295bd6ae88754821c8f8189789",
+   "originalId": "0x9f6de0f9c1333cecfafed4fd51ecf445d237a6295bd6ae88754821c8f8189789",
+   "version": 1,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "not-registered",
+   "found": false,
+   "reason": "not found: not registered in the Move Registry"
+  },
+  {
+   "storageId": "0x9041eddbe15edba576c8c0bd4237e07b19e2c17fb59b240658f96522261f10c4",
+   "originalId": "0x9041eddbe15edba576c8c0bd4237e07b19e2c17fb59b240658f96522261f10c4",
+   "version": 1,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "not-registered",
+   "found": false,
+   "reason": "not found: not registered in the Move Registry"
+  },
+  {
+   "storageId": "0xa5b1b7a4cc8a765b422f41b8cfbc43553574f5731abdfa038df8d3cce09efec9",
+   "originalId": "0x978fed071cca22dd26bec3cf4a5d5a00ab10f39cb8c659bbfdfbec4397241001",
+   "version": 9,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "not-registered",
+   "found": false,
+   "reason": "not found: not registered in the Move Registry"
+  },
+  {
+   "storageId": "0x3ec740df8428aa9c93aaef7f8cc1542ac3194fd014826b51bfe245346d64efc7",
+   "originalId": "0x3ec740df8428aa9c93aaef7f8cc1542ac3194fd014826b51bfe245346d64efc7",
+   "version": 1,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "no-git-info",
+   "found": false,
+   "reason": "not found: registered in the Move Registry, with no source repository for the version that ran",
+   "registryName": "@aftermath/perpetuals-v2"
+  },
+  {
+   "storageId": "0x49201c1b119f77d579dbb53a9a7357239fb5135b02294730e5098820a9205354",
+   "originalId": "0x49201c1b119f77d579dbb53a9a7357239fb5135b02294730e5098820a9205354",
+   "version": 1,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "not-registered",
+   "found": false,
+   "reason": "not found: not registered in the Move Registry"
+  },
+  {
+   "storageId": "0x4b4703a7581781d74a4c7b0fb0836b2a67f34f1a377fb81aab6f5cad29d78760",
+   "originalId": "0x4b4703a7581781d74a4c7b0fb0836b2a67f34f1a377fb81aab6f5cad29d78760",
+   "version": 1,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "no-git-info",
+   "found": false,
+   "reason": "not found: registered in the Move Registry, with no source repository for the version that ran",
+   "registryName": "@aftermath/ifixed-v2"
+  },
+  {
+   "storageId": "0x4e2df80a5e2fd0392878298c51ce15164222111ccea05504b9291b158f552677",
+   "originalId": "0x4e2df80a5e2fd0392878298c51ce15164222111ccea05504b9291b158f552677",
+   "version": 1,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "no-git-info",
+   "found": false,
+   "reason": "not found: registered in the Move Registry, with no source repository for the version that ran",
+   "registryName": "@aftermath/authority-cap"
+  },
+  {
+   "storageId": "0x7dba21c12a68741f8e5764d325ce007abd5258d4cae108ff97fca9727d12993a",
+   "originalId": "0x7dba21c12a68741f8e5764d325ce007abd5258d4cae108ff97fca9727d12993a",
+   "version": 1,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "not-registered",
+   "found": false,
+   "reason": "not found: not registered in the Move Registry"
+  },
+  {
+   "storageId": "0x9196fffe0341b2f0ca7424926b22d9e9e35b4807a1f625fc20eeea1382d08dec",
+   "originalId": "0x9196fffe0341b2f0ca7424926b22d9e9e35b4807a1f625fc20eeea1382d08dec",
+   "version": 1,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "no-git-info",
+   "found": false,
+   "reason": "not found: registered in the Move Registry, with no source repository for the version that ran",
+   "registryName": "@aftermath/perpetuals-v2-position"
+  },
+  {
+   "storageId": "0x9237337d846fc90b0a7acbdee4ab91809298691873d28e1d64d91e6303ff6ba4",
+   "originalId": "0x9237337d846fc90b0a7acbdee4ab91809298691873d28e1d64d91e6303ff6ba4",
+   "version": 1,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "no-git-info",
+   "found": false,
+   "reason": "not found: registered in the Move Registry, with no source repository for the version that ran",
+   "registryName": "@aftermath/oracle-aggregator-v2"
+  },
+  {
+   "storageId": "0xc72126457c84430ad439c8daf19679cfe87c84fc70912ba9b1df3060b64a5c50",
+   "originalId": "0xc72126457c84430ad439c8daf19679cfe87c84fc70912ba9b1df3060b64a5c50",
+   "version": 1,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "not-registered",
+   "found": false,
+   "reason": "not found: not registered in the Move Registry"
+  },
+  {
+   "storageId": "0xf453864f39b7c6122551f665d4fe961b8625853cf89bcae55be4b3b99e848126",
+   "originalId": "0xf453864f39b7c6122551f665d4fe961b8625853cf89bcae55be4b3b99e848126",
+   "version": 1,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "no-git-info",
+   "found": false,
+   "reason": "not found: registered in the Move Registry, with no source repository for the version that ran",
+   "registryName": "@aftermath/ordered-map"
+  },
+  {
+   "storageId": "0x260693ec785a6e6c9d81d58c7d2ff72f1288ae0fa6a9725abe05a6478b11f084",
+   "originalId": "0x1eabed72c53feb3805120a081dc15963c204dc8d091542592abaf7a35689b2fb",
+   "version": 15,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "located",
+   "found": true,
+   "reason": "source located at a recorded revision; shown only if it compiles to the chain's bytes",
+   "registryName": "@cetuspackages/clmm",
+   "source": {
+    "repository": "https://github.com/CetusProtocol/cetus-contracts",
+    "revision": "clmm-v15",
+    "path": "packages/cetus_clmm",
+    "commit": "f7f62b49b74cf4da948c325f210638d73cdefac7"
+   },
+   "moveTomlDependencies": {
+    "MoveSTL": {
+     "git": "https://github.com/CetusProtocol/move-stl.git",
+     "rev": "mainnet-v1.3.0",
+     "override": true
+    },
+    "IntegerMate": {
+     "git": "https://github.com/CetusProtocol/integer-mate.git",
+     "rev": "mainnet-v1.3.0",
+     "override": true
+    }
+   },
+   "files": [
+    {
+     "path": "Move.toml",
+     "size": 465,
+     "sha256": "07a4e1271d50b710b434a82c97317970cbbe142bdaf1f7677b325f6c8bef6ece"
+    },
+    {
+     "path": "sources/acl.move",
+     "size": 5130,
+     "sha256": "209c6b1f5c5d25cf8ce88f96f67af111945b79198173264c048736ce8879007b"
+    },
+    {
+     "path": "sources/config.move",
+     "size": 22575,
+     "sha256": "1e66a5ac166424e8d1b9ce9143d2bc0dfa96ed480ea9d131cdcc6ebd5b46852d"
+    },
+    {
+     "path": "sources/factory.move",
+     "size": 41005,
+     "sha256": "9b3a87ddc0cdfdc35e2bb3333c3f690dba4069c40b0a92324fb30a8da3a04276"
+    },
+    {
+     "path": "sources/math/clmm_math.move",
+     "size": 15566,
+     "sha256": "0c73df0bf1fa8626a2c4cbbace02546cbb854aa8ee2501573b5e305a638c60b3"
+    },
+    {
+     "path": "sources/math/tick_math.move",
+     "size": 8329,
+     "sha256": "7b349d6c2fc29a55d5dadc3898e689af19fab6dd4f98c9a6e59e905b22f00780"
+    },
+    {
+     "path": "sources/partner.move",
+     "size": 14220,
+     "sha256": "453b83a99caf0c1ba9a765026c01f9928d04a9212724e850391f4febf40daabc"
+    },
+    {
+     "path": "sources/pool.move",
+     "size": 120969,
+     "sha256": "1c11d659d8a4296f8df66322625b712cdffa98bdfc2a116d6fbd3205ec1fda4d"
+    },
+    {
+     "path": "sources/pool_creator.move",
+     "size": 6795,
+     "sha256": "337cf8c7d79ccc3cdfe677a0c9cda36ee7bd118bf4a7da26e75eff81036c2937"
+    },
+    {
+     "path": "sources/position.move",
+     "size": 36444,
+     "sha256": "4498a6d762f791b3e08db44deb948ae464afa98f3a8bf047eb63fac188230a75"
+    },
+    {
+     "path": "sources/position_snapshot.move",
+     "size": 7421,
+     "sha256": "672c0fc24f917306d1d4d15d6f0b036545effbb63347c2634c802b45409a25d2"
+    },
+    {
+     "path": "sources/rewarder.move",
+     "size": 16419,
+     "sha256": "43a069b9aaddbe1bfeae10023664bf10cccdfc3814cc915a6726a6fa55ba30c7"
+    },
+    {
+     "path": "sources/tick.move",
+     "size": 29325,
+     "sha256": "c1d2086164e18872f43e743e5b416c1dc0a06de4ab245e30c238c75fc635ca78"
+    },
+    {
+     "path": "sources/utils.move",
+     "size": 1104,
+     "sha256": "c4bdd0d713768d9c25c62691fb500c756647afbf4c157477ce369cc7bf3c0485"
+    }
+   ],
+   "sourceBytes": 325767,
+   "licence": "CetusProtocol/cetus-contracts@f7f62b49b74cf4da948c325f210638d73cdefac7"
+  },
+  {
+   "storageId": "0x8569b7efebec65c73b9dc15c5ac2a9542870d286fa79a3feedffbaa94ed53002",
+   "originalId": "0xbe21a06129308e0495431d12286127897aff07a8ade3970495a4404d97f9eaaa",
+   "version": 5,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "located",
+   "found": true,
+   "reason": "source located at a recorded revision; shown only if it compiles to the chain's bytes",
+   "registryName": "@cetuspackages/move-stl",
+   "source": {
+    "repository": "https://github.com/CetusProtocol/move-stl",
+    "revision": "mainnet-v1.3.0",
+    "path": "",
+    "commit": "0681fec63a310ae753d03a06f7c05d3e2925bb09"
+   },
+   "moveTomlDependencies": {},
+   "files": [
+    {
+     "path": "Move.toml",
+     "size": 296,
+     "sha256": "39619702534a23fb87c53c9c8c1ba2371dd54dd31fa14797727e0b531916289a"
+    },
+    {
+     "path": "sources/linked_table.move",
+     "size": 6381,
+     "sha256": "7108fd05e2e09c4e30e86ecd7cd74135bfb476062a5cb1ded19a685b509366e7"
+    },
+    {
+     "path": "sources/option_u128.move",
+     "size": 1319,
+     "sha256": "46506ad5577a8663d2f3271bfbffaeea129a2dae61edbe02d38ef9b78652442f"
+    },
+    {
+     "path": "sources/option_u64.move",
+     "size": 1140,
+     "sha256": "985acdc8977243784c23353adb9034fcdd51d4833ce0b9b536abb576341059e9"
+    },
+    {
+     "path": "sources/random.move",
+     "size": 730,
+     "sha256": "db06258de920b27cfd0367b68f19ab54b0060b532f125d265af580189a5abab7"
+    },
+    {
+     "path": "sources/skip_list.move",
+     "size": 15544,
+     "sha256": "73030d42eab5f56928c05a07f947fe01f6bf2dcdbe0ed330acbc44a08a95672e"
+    },
+    {
+     "path": "sources/skip_list_u128.move",
+     "size": 15729,
+     "sha256": "79e4b64a0fa0a2d83741323c31f75e4059637740fd6df6efb9cd4fcc2d5f6d8d"
+    }
+   ],
+   "sourceBytes": 41139,
+   "licence": "CetusProtocol/move-stl@0681fec63a310ae753d03a06f7c05d3e2925bb09"
+  },
+  {
+   "storageId": "0x9ee0534b703b14457aee7698ea3a07a5080f954ed2b7e9910fbb7a55506824fa",
+   "originalId": "0x996c4d9480708fb8b92aa7acf819fb0497b5ec8e65ba06601cae2fb6db3312c3",
+   "version": 17,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "no-git-info",
+   "found": false,
+   "reason": "not found: registered in the Move Registry, with no source repository for the version that ran",
+   "registryName": "@cetuspackages/integrate"
+  },
+  {
+   "storageId": "0xdfaadf86be9af246900d1e3f3b996cf549e7948e662a9977bdd7646d8fa3a778",
+   "originalId": "0x714a63a0dba6da4f017b42d5d0fb78867f18bcde904868e51d951a5a6f5b7f57",
+   "version": 7,
+   "system": false,
+   "window": "336000001",
+   "transactions": 1,
+   "provider": "move-registry",
+   "outcome": "located",
+   "found": true,
+   "reason": "source located at a recorded revision; shown only if it compiles to the chain's bytes",
+   "registryName": "@cetuspackages/inter-mate",
+   "source": {
+    "repository": "https://github.com/CetusProtocol/integer-mate",
+    "revision": "mainnet-v1.3.0",
+    "path": "",
+    "commit": "09a12d9b171122883d9350039d4ed6e8400033b9"
+   },
+   "moveTomlDependencies": {},
+   "files": [
+    {
+     "path": "Move.toml",
+     "size": 307,
+     "sha256": "bfef10871ca3784105ad555ab02d65f2096a66e71aa84fe7df5783feca206d77"
+    },
+    {
+     "path": "sources/full_math_u128.move",
+     "size": 1327,
+     "sha256": "6c39e588c57b82f65f7b71a1afbb8e63615ace16708969bde5736d87fc896550"
+    },
+    {
+     "path": "sources/full_math_u64.move",
+     "size": 1294,
+     "sha256": "ab4fa6a22dbdd29f2200e164f48592001956e64c2c692c1fbf1c4e31b9c472ee"
+    },
+    {
+     "path": "sources/i128.move",
+     "size": 5620,
+     "sha256": "c57e1dbd148ee1c6b648a029a3ee03593ebc734bdcf2aba0a4b2da6c25b945d9"
+    },
+    {
+     "path": "sources/i32.move",
+     "size": 4693,
+     "sha256": "bdda56ae4c7661071dcac5c4472949017d990aa03af45365ba3a6f992521fe91"
+    },
+    {
+     "path": "sources/i64.move",
+     "size": 4723,
+     "sha256": "78f0eb1e230897f76dd4eca7b8210b7d0f095e27a0cfe516b968a3beab92b6a3"
+    },
+    {
+     "path": "sources/math_u128.move",
+     "size": 2979,
+     "sha256": "448560556c8185b41a5b348f5f1ddfcc99b81330d0ec41a61a9656beb4182853"
+    },
+    {
+     "path": "sources/math_u256.move",
+     "size": 915,
+     "sha256": "76a2603f1849348fafd560faac16cdae3e939b629c635bad54b47c28d70030c0"
+    },
+    {
+     "path": "sources/math_u64.move",
+     "size": 1603,
+     "sha256": "8c72f7b5e89e164ba234d92300e0cba4143eaae933397f559a15c91c028df3c1"
+    }
+   ],
+   "sourceBytes": 23461,
+   "licence": "CetusProtocol/integer-mate@09a12d9b171122883d9350039d4ed6e8400033b9"
+  }
+ ]
+}

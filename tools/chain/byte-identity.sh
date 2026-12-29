@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # byte-identity.sh — is the PUBLISHED KEY LAYOUT unchanged?
 #
-#   tools/chain/byte-identity.sh --ref <git-ref> [--mutant] [--seed S] [--work DIR]
+#   tools/chain/byte-identity.sh --ref <git-ref> [--mutant] [--before-inputs-at-ref]
+#                                [--seed S] [--work DIR]
 #
 # Normally reached through `just byte-identity <ref>` / `just byte-identity-mutant <ref>`.
 #
@@ -51,6 +52,21 @@
 # The mutant tree is a COPY (tracked plus untracked-and-not-ignored, via git), so a mutation
 # never reaches the repository and an interrupted run cannot leave it modified.
 #
+# ── `--before-inputs-at-ref`: A RE-BASED COMPARISON ACROSS A SNAPSHOT-TOKEN BUMP ──────
+#
+# By default both builds read the SAME capture files. That cannot work across a bump of the
+# snapshot `format` token: the committed captures move to the new token in the same change,
+# and the BEFORE build refuses a token it does not know and writes nothing (CPC-7, `@2` ->
+# `@3`). With this flag the BEFORE side reads each capture AS ITS REF COMMITTED IT: a copy
+# of the working tree's capture directory (containers included — they are generated, not
+# committed) whose `snapshot.json` is replaced by `git show <ref>:<capture>/snapshot.json`.
+# The AFTER side reads the working tree as before.
+#
+# It is only a comparison of the PRODUCERS if the two inputs differ in nothing but the
+# token, so that is checked first and the run FAILS CLOSED otherwise: each pair of
+# `snapshot.json` files must be equal as JSON once `format` is removed from both, and every
+# token pair is printed. Every other file in the capture is the same file on both sides.
+#
 # ── WHAT IT IS NOT ────────────────────────────────────────────────────────────────────
 #
 # It never contacts a chain. Both producers read committed captures off disk; the live
@@ -61,6 +77,7 @@ set -u
 
 REF=""
 MUTANT=0
+BEFORE_INPUTS_AT_REF=0
 SEED="byte-identity"
 WORK="${BYTE_IDENTITY_WORK:-/build/byte-identity}"
 
@@ -68,10 +85,11 @@ while [ $# -gt 0 ]; do
   case "$1" in
     --ref)    REF="${2:-}"; shift 2 ;;
     --mutant) MUTANT=1; shift ;;
+    --before-inputs-at-ref) BEFORE_INPUTS_AT_REF=1; shift ;;
     --seed)   SEED="${2:-}"; shift 2 ;;
     --work)   WORK="${2:-}"; shift 2 ;;
     -h|--help)
-      sed -n '2,6p' "$0"; exit 0 ;;
+      sed -n '2,7p' "$0"; exit 0 ;;
     *)
       echo "byte-identity: unknown argument '$1'" >&2; exit 2 ;;
   esac
@@ -166,6 +184,42 @@ PY
   return $?
 }
 
+# THE RE-BASED INPUTS (`--before-inputs-at-ref`). One directory per ingest tree, a copy of
+# the working tree's capture with the ref's `snapshot.json`, and the proof that the two
+# snapshots differ in `format` and nothing else — refused by name otherwise.
+rebase_inputs() {
+  local row name kind snap dst
+  rm -rf "$WORK/inputs-before" && mkdir -p "$WORK/inputs-before" || return 9
+  for row in $TREES; do
+    name="$(echo "$row" | cut -d: -f1)"
+    kind="$(echo "$row" | cut -d: -f2)"
+    snap="$(echo "$row" | cut -d: -f3)"
+    [ "$kind" = ingest ] || continue
+    dst="$WORK/inputs-before/$name"
+    cp -a "$REPO/$snap" "$dst" || { say "  cannot copy $snap"; return 9; }
+    if ! git -C "$REPO" show "$REF:$snap/snapshot.json" > "$dst/snapshot.json" \
+         2> "$LOG/rebase-$name.err"; then
+      say "  REFUSED — $REF has no $snap/snapshot.json: $(cat "$LOG/rebase-$name.err")"
+      return 2
+    fi
+    if ! python3 - "$dst/snapshot.json" "$REPO/$snap/snapshot.json" "$name" <<'PY'
+import json, sys
+before, after, name = sys.argv[1], sys.argv[2], sys.argv[3]
+a, b = json.load(open(before)), json.load(open(after))
+ta, tb = a.pop("format", None), b.pop("format", None)
+if a != b:
+    keys = sorted(k for k in set(a) | set(b) if a.get(k) != b.get(k))
+    print(f"  REFUSED — {name}: the two snapshots differ beyond `format` "
+          f"(top-level members {keys}); this would compare two INPUTS, not two producers")
+    sys.exit(1)
+print(f"  {name}: format {ta} -> {tb}, every other member equal")
+PY
+    then return 2
+    fi
+  done
+  return 0
+}
+
 build() {
   local side="$1"
   local src="$WORK/src-$side"
@@ -208,7 +262,11 @@ publish() {
     snap="$(echo "$row" | cut -d: -f3)"
     scope="$(echo "$row" | cut -d: -f4)"
     if [ "$kind" = ingest ]; then
-      "$bin/blocktracer_chain_ingest" --snapshot "$REPO/$snap" --out "$out/$name" \
+      local input="$REPO/$snap"
+      if [ "$side" = before ] && [ "$BEFORE_INPUTS_AT_REF" -eq 1 ]; then
+        input="$WORK/inputs-before/$name"
+      fi
+      "$bin/blocktracer_chain_ingest" --snapshot "$input" --out "$out/$name" \
         --scope "$scope" > "$LOG/$side-$name.log" 2>&1
     else
       "$bin/blocktracer_demo_gen" --out:"$out/$name" --seed:"$SEED" \
@@ -284,6 +342,11 @@ say "               demo seed = $SEED, work dir = $WORK"
 step "materialising both sides"
 materialise before || exit $?
 materialise after  || exit $?
+
+if [ "$BEFORE_INPUTS_AT_REF" -eq 1 ]; then
+  step "the BEFORE side's inputs, as $BEFORE_SHA committed them"
+  rebase_inputs || exit $?
+fi
 
 step "building the producers"
 build before || exit $?

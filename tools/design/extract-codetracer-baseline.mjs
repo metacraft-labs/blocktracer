@@ -3,7 +3,7 @@
 // FROM SOURCE at a known commit, so reference parity is computed against what
 // CodeTracer is rather than transcribed into prose that goes stale.
 //
-// WHY THIS EXISTS. `codetracer-specs/milestones/BlockTracer-Visual-Design.milestones.org`
+// WHY THIS EXISTS. The visual-design plan
 // records, under "What the gate cannot currently enforce":
 //
 //     Reference parity (G4) is recorded, not computed. No script compares a page

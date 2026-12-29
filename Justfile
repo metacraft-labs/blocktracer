@@ -143,10 +143,19 @@ test: recordings-test prepare-recordings
     # it runs only here. `ci/test/ci-coverage.sh` step 1c fails by name on one
     # that is missing there; four were, and three of them went red unseen.
     {{rq}} nim c -r --hints:off tests/tcontract.nim
+    # BLAKE3 against the official vectors, natively and as JavaScript.
+    {{rq}} nim c -r --hints:off tests/tblake3.nim
+    {{rq}} nim js -r --hints:off tests/tblake3.nim
+    # The inline JSON island writer, as a property over random hostile values.
+    {{rq}} nim c -r --hints:off tests/tislandescape.nim
     {{rq}} nim c -r --hints:off tests/tpublish.nim
     just test-publish-sigterm
     {{rq}} nim c -r --hints:off tests/tclientsdk.nim
     {{rq}} nim c -r --hints:off tests/tchainsnapshot.nim
+    # The mutations that must turn tchainsnapshot's executed-class suite red
+    # (Source-Resolution §4.4): the binding rule, its display gate in the ingest, the
+    # client and the validator.
+    {{rq}} tools/chain/executed-class-gate-mutation-test.sh
     {{rq}} nim c -r --hints:off tests/tidentifierencoding.nim
     {{rq}} nim c -r --hints:off tests/tchainprofile.nim
     # Epoch shards carried forward by path, and the SDK reading through the listing
@@ -178,9 +187,11 @@ test-runquota-bridge:
 
 # ── the chain capture tooling's own selftests ──────────────────────────────
 #
-# TWENTY-NINE suites — 122 + 18 + 19 + 24 + 24 + 57 + 269 + 33 + 162 + 53 + 118 + 221 + 83 + 20 + 40 + 8 + 11 + 10 + 7 + 52 + 47 + 15 + 36 + 24 + 56 + 25 + 15 + 34 + 42 = 1645 counted assertions —
-# over the twelve decisions the capture path makes that nothing else can check
-# afterwards:
+# Each suite below declares its own assertion count, and `refusal-selftest`
+# checks each one against the suite's own CI step and prints their sum. No count
+# and no total is kept in this comment, so a branch that adds assertions to a
+# suite never edits it. The suites range over the decisions the capture path
+# makes that nothing else can check afterwards:
 # which outcome a driver run is (`replay-selftest`), whether a snapshot may be
 # called frozen (`freeze-snapshot-selftest`), when a supervised watch is
 # allowed to stop (`watch-chain-selftest`), which call frames a container's
@@ -324,49 +335,26 @@ test-runquota-bridge:
 # different counts: a hole in the corpus, a corpus that lied, and a run that
 # could not ask are three different facts.
 #
-# THIS COUNT HAS NOW BEEN WRONG THREE TIMES, IN THE SAME WAY EACH TIME, and the
-# pattern is worth stating because the next person to add a suite will be in it.
-# It said "three suites, 124" while the recipe ran four: the fold suite was wired
-# in with the folded Call Trace and the sentence above it was not moved. It was
-# wrong again when ING-3 added the sixth — the body verifier printed 57 while
-# this sentence said 31, its own CI step having said 57 for as long as the
-# enumeration split. And it was wrong a third time at the pre-landing review:
-# `87 + 19 + 24 + 24 + 57 + 102 = 313` against a real total of **334**, because
-# `replay-selftest` had grown to 93 and `refusal-selftest` to 117 while both
-# terms stayed at the value they had when somebody last read them. The failure
-# mode is always the same: the suites DECLARE their own counts and this sentence
-# is a copy, so it goes stale silently and nothing compares the two.
+# THERE IS NO TOTAL IN THIS COMMENT, AND THAT IS DELIBERATE. It used to state
+# every suite's count and their sum as one hand-summed line. That line went
+# stale three times in the same way — the suites DECLARE their own counts and the
+# line was a copy — so `refusal-selftest` was made to check it term by term. A
+# checked copy no longer drifted, but it was ONE line that every branch adding an
+# assertion to any suite had to edit, so any two such branches conflicted on it.
+# The line is gone, and nothing was lost with it: what the checker compared it to
+# — each suite's own declared count — is still compared, to that suite's own CI
+# step (`ci.yml`), which only that suite's branch edits. `refusal-selftest`
+# prints the sum on every run, and it fails if a stored total ever reappears here.
+# `git log -p -S'counted assertions' -- Justfile` holds the line's history.
 #
-# SO THE SENTENCE IS NOW CHECKED, which is the only thing that makes a fourth
-# time impossible. `refusal-selftest` reads each term out of the suite that
-# declares it, in recipe order, and checks this arithmetic as arithmetic — and it
-# caught this very line stale on the run that introduced it. `calltrace-fold-selftest`
-# gained a declared count for the same reason: it was the only one that
-# printed its total and asserted nothing about it, so its term here was a
-# number nobody could check.
-#
-# AND THE RECIPE BODY BELOW IS CHECKED AGAINST BOTH. The sentence and the
-# checker's list were, for a while, compared only to EACH OTHER — two
-# descriptions agreeing, with nothing holding either to the lines that run. A
-# ninth invocation added below, with this sentence and that list left alone,
-# kept all three mutually consistent at eight while nine suites executed, and
-# the ninth's declared count was verified by nobody. `refusal-selftest` now
-# parses these invocation lines and requires them to be the checker's list, in
-# this order; a body it cannot parse, or one that parses to nothing, is a
-# failure rather than a silent pass.
-#
-# Every term below was re-read off a run on 2026-09-12, after the review's
-# fixes: `replay-selftest` 93 -> 98 (case 12's interpreter stubs) and
-# `refusal-selftest` 117 -> 170 (the eighth closed-set member, the shared tally,
-# the version policy, the store-outcome split, the committed captures'
-# `counts` / token / `captures` shape, the three producers' argument guards, and
-# this header). Then 170 -> 213 at the pre-landing fixes: the two clauses of
-# `body-unavailable` (a corpus sweep for a permanent claim with no store answer
-# behind it, the producer that now refuses to write one, and the legacy
-# classifier that decides `pruned` from evidence instead of from the outcome's
-# name), the three `@1` subjects the migration tool holds out, and
-# `counts.captureSessions` — which appeared at ONE site tree-wide and was
-# covered by nothing, so a review's revert of it passed every suite.
+# THE RECIPE BODY BELOW IS CHECKED, and so is the directory beside it.
+# `refusal-selftest` parses these invocation lines and requires them to be its
+# suite registry, in this order; a body it cannot parse, or one that parses to
+# nothing, is a failure rather than a silent pass. And every
+# `tools/chain/*-selftest.{mjs,sh}` must be either in that registry or in its
+# short, commented list of suites deliberately run elsewhere — so a suite that is
+# never registered, or one dropped from both the registry and this body, is a red
+# rather than a test that quietly stopped running.
 #
 # `yield-method-selftest` IS THE ONE WHOSE SUBJECT IS A COMMITTED READING, and it
 # was added because the two readings in `tools/chain/measurements/` were read by
@@ -418,6 +406,13 @@ test-runquota-bridge:
 # either artifact anchors the chain's IDENTITY, so a reset testnet reads as a
 # producer regression. Three of the five chain columns are sound; those two are
 # recorded rather than trusted.
+#
+# AND A FIGURE IS ONE CHAIN'S. Sui and Aptos are both Move, and a figure pooled
+# over them is an average neither has. `Y-ONE-CHAIN` refuses a reading keyed by
+# no chain, by several, by a family, VM or recorder token the producers
+# declare (`move`, `sui-move`), or by a key no producer declares as a chain's. The control pools an accepted Sui reading and an
+# accepted Aptos stand-in under a planted `move` pin, and that rule alone
+# refuses it; Aptos, with no reading yet, is reported as having no figure.
 #
 # THEY WERE REFERENCED BY NOTHING. Not by `just test`, not by any CI job, not
 # by `ci-coverage.sh` — whose enumeration covers `ci/test/*.sh` and
@@ -573,6 +568,75 @@ check-chain-compat *ARGS:
 check-chain-compat-selftest:
     node tools/chain/check-chain-compat-selftest.mjs
 
+# ── The publish-safety selftests, outside `chain-selftest` ─────────────────
+#
+# Re-deriving a class from its pinned release (the shared digest rule against the
+# runtime's vector, the integrity check, the tar reader; its arm over the real
+# release runs when BT_PROTOCOL_CONTRACTS_53_TGZ names the tarball), the sidecar
+# runtime trust table, the follower re-running a raced publish, and the check of
+# the trees a new client will serve (check-served-trees.mjs builds its helper and
+# its fixture writer against $CT_TRACE_FORMAT_NIM_SRC, so it needs the dev shell).
+# Every workflow and script running `blocktracer-publish` runs the in-repo build with no
+# flag that relaxes the scan (offline, node only).
+# They are kept out of `chain-selftest` because that recipe's membership and
+# counts are mirrored in the CI workflow. CI runs this recipe as its own step in
+# the `contract` job instead.
+# `prepare-recordings` first, as its sibling recipes that read the generated recordings do:
+# synthetic-sidecar-production-selftest ingests client/fixtures/chain/aztec, whose
+# containers are generated, so a clean checkout needs them made before this runs.
+publish-safety-selftest: prepare-recordings
+    node tools/chain/release-rederive-selftest.mjs
+    node tools/chain/frozen-bundles-selftest.mjs
+    node tools/chain/follow-to-tip-raced-selftest.mjs
+    node tools/chain/check-served-trees-selftest.mjs
+    node tools/chain/served-trees-excuse-selftest.mjs
+    node tools/chain/scratch-attestation-guard-selftest.mjs
+    node tools/chain/publish-invocations-selftest.mjs
+    python3 -I tools/chain/registry-tree-gate-selftest.py
+    node tools/chain/chain-data-host-selftest.mjs
+    node tools/chain/synthetic-sidecar-production-selftest.mjs
+    node tools/chain/bind-pinned-records-selftest.mjs
+    node tools/chain/transcript-endpoint-selftest.mjs
+
+# Re-resolve the committed Aztec captures' contract classes against the node's own
+# committed answers (fixtures/chain-inputs/aztec/<rollup>/), served on loopback inside a
+# network namespace with no route out, by the pinned capture runtime (`.#chain-runtime`)
+# with the pinned release set it is packaged with. `just resolve-from-transcripts
+# --json` reports; add `--write` to write the captures' `artifact-resolution.json` sidecars.
+resolve-from-transcripts *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    runtime="$(nix build --no-link --print-out-paths .#chain-runtime)"
+    AZTEC_PINNED_RELEASE_FETCHES="$(nix eval --raw .#chain-runtime.captureEnv.AZTEC_PINNED_RELEASE_FETCHES)"
+    export AZTEC_PINNED_RELEASE_FETCHES
+    tools/chain/resolve-from-transcripts.sh "$runtime" {{ARGS}}
+
+# The publisher's container scan over a whole built site: every container, trace
+# directory and facts object of TREE, with an empty store, as a whole-site deploy serves it.
+# `packages.default` runs the same scan over its own output. `just scan-site result`.
+scan-site tree="result":
+    #!/usr/bin/env bash
+    set -euo pipefail
+    w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
+    nim c --hints:off --warnings:off -d:release --nimcache:"$w/nimcache" -o:"$w/scan-site" src/blocktracer_scan_site.nim
+    "$w/scan-site" --tree "{{tree}}"
+
+# The replay-node declaration (Chain-Data-Ingestion §4.9): offline. Also a row of
+# `chain-selftest`; this recipe runs it alone.
+node-trust-selftest:
+    node tools/chain/node-trust-selftest.mjs
+
+# The body proxy's interim cross-check (Chain-Data-Ingestion §4.9): offline, two local nodes.
+# Also a row of `chain-selftest`; this recipe runs it alone.
+body-proxy-crosscheck-selftest:
+    node tools/chain/body-proxy-crosscheck-selftest.mjs
+
+# The re-record tool's refusals (`rerecord-snapshot-selftest.mjs`, a module the tool imports
+# under `--selftest`): offline, with a stub driver. Also a row of `chain-selftest`, invoked
+# the same way; this recipe runs it alone.
+rerecord-snapshot-selftest:
+    node tools/chain/rerecord-snapshot.mjs --selftest
+
 chain-selftest:
     node tools/chain/replay-selftest.mjs
     node tools/chain/check-chain-compat-selftest.mjs
@@ -580,6 +644,7 @@ chain-selftest:
     bash tools/chain/watch-chain-selftest.sh
     node tools/chain/calltrace-fold-selftest.mjs
     node tools/chain/backfill-bodies-selftest.mjs
+    node tools/chain/aztec-network-config-selftest.mjs
     node tools/chain/refusal-selftest.mjs
     node tools/chain/coverage-contiguity-selftest.mjs
     node tools/chain/identifier-encoding-selftest.mjs
@@ -630,8 +695,9 @@ chain-selftest:
     node tools/chain/starknet-producer-selftest.mjs
     # Offline and toolchain-free: the Solana producer's facts (fee / compute-unit /
     # cost-unit vector, fee-payer sender, ComputeBudget-skipping target), the committed
-    # window's content-addressed inputs refusing a tampered object, and the prestate
-    # token still outside §1.4's set. Traced rows need the recorder and are exercised
+    # window's content-addressed inputs refusing a tampered object, the prestate token
+    # in §1.4's set, and the prestate-unavailable rows being exactly the transactions
+    # the capture lacked accounts for. Traced rows need the recorder and are exercised
     # by `nix build .#sol-capture-tree`.
     node tools/chain/solana-producer-selftest.mjs
     # Chain-Delivery DEL-7's two verification entries. Offline; both read the tree and
@@ -648,8 +714,13 @@ chain-selftest:
     # unit price in octas with the storage refund signed, the sponsored fee payer, the
     # entry-function payload), the CLI's own mismatch sentence read back into the one
     # fact that differed, rows carrying their ledger version with the protocol's
-    # transactions as system transactions, and the REST transcript. Rows with a
-    # recording need a container and are exercised by `just aptos-capture`.
+    # transactions as system transactions, and the REST transcript; and the endpoint-
+    # horizon probe's ladder, answer classification, age search and tolerance rule; and
+    # the producer's own rebuild of a verified module, with the rebuild injected: a
+    # substituted source map or source file is withheld, a rewritten report or a planted
+    # record does not get it accepted, and each accepted module gets a rebuild record. Rows
+    # with a recording need a container and are exercised by `just aptos-capture`; the
+    # rebuild with the real CLI in its sandbox is counted apart (APTOS_BIN).
     node tools/chain/aptos-producer-selftest.mjs
     # Offline and toolchain-free: Recorder-Solana CXP-SOL-5's accounting (four populations,
     # divergent and unchecked counted against the yield, T2 read from the listings) and
@@ -671,6 +742,40 @@ chain-selftest:
     # every row derived from a non-node body, the audit refuses a tree that publishes
     # one — and the history backfill's named rows, seal and refusals.
     node tools/chain/site-publish-selftest.mjs
+    # Offline: the daily FULL store-body re-verify (Chain-Data-Ingestion §6.2 ③b) — every
+    # store body re-read with no earlier run excusing a row, a result record written atomically
+    # on every outcome, and the read-back the site tick stops on (a refusal, a failed or missed
+    # run, a missing or unparseable record, a run that covered other sets or nothing, a
+    # group/other-writable or symlinked record path). Every source mutant must redden it.
+    node tools/chain/reverify-selftest.mjs
+    # Offline, stand-in converter and member check: the one-time remake of a chain's sealed
+    # re-decided sets (§6.2 ⑥) — which of two answers is kept (the later seal, unless only an
+    # earlier one is a matching trace), each container converted and checked or its row left
+    # out to be recorded again, stop and continue, and where the new sets may be written.
+    node tools/chain/remake-redecided-sets-selftest.mjs
+    # Offline, a server on the loopback: a search that misses a newly published transaction is noticed.
+    node tools/chain/search-served-selftest.mjs
+    # Offline, no node and no runtime: ingest-range's re-decide leaves a row whose container
+    # could not be converted exactly as it was, needs no publisher, and compacts by default (§6.2 ⑥).
+    node tools/chain/redecide-conversion-selftest.mjs
+    # Offline: the follower re-checks its block record at finality and replaces a block a
+    # reorg replaced, with its rows re-decided (lib/finality.mjs), and bounds each tick so a
+    # burst cannot hold off the next poll (lib/follower-tick.mjs).
+    node tools/chain/follower-finality-selftest.mjs
+    # Offline and toolchain-free: Recorder-EVM CXP-EVM-1's declared instance set and
+    # each instance's identity (CAIP-2, currency, block time, finality), each arm beside
+    # its control — an undeclared id refused, a planted protocol-constant block time on
+    # the rollup caught.
+    node tools/chain/eth-producer-facts-selftest.mjs
+    # Offline: a replay refuses unless its node is declared operator-run, trusted or trusted-public,
+    # end to end through every producer that replays, each refusal beside its control.
+    node tools/chain/node-trust-selftest.mjs
+    # Offline, two local nodes and a stub runtime: the body proxy's interim
+    # cross-check asks a second node, refuses on any difference, and fails closed.
+    node tools/chain/body-proxy-crosscheck-selftest.mjs
+    # Offline, with a stub driver: the re-record tool's refusals. The suite is a
+    # module the tool imports, so it runs through the tool's own `--selftest`.
+    node tools/chain/rerecord-snapshot.mjs --selftest
 
 # ── RECORD the one container a current reader can open ─────────────────────
 #
@@ -1203,8 +1308,13 @@ chain-range from to *ARGS:
 # FIRST. The measured cost of a `retry-after` on this endpoint is 41 minutes and
 # polling it makes that longer.
 #
+# THE NODE MUST BE DECLARED (Chain-Data-Ingestion §4.9): a replay reads state from
+# `--url` and checks it against nothing else, so pass `--trusted-node <that url>
+# --node-trust operator-run|trusted|trusted-public` in ARGS, or the replay session refuses.
+#
 #     just chain-replay-range 45000 45199 \
-#       ../aztec-avm-runtime /path/to/node /path/to/avm.wasm /path/to/aztec_ct_writer.wasm
+#       ../aztec-avm-runtime /path/to/node /path/to/avm.wasm /path/to/aztec_ct_writer.wasm \
+#       --url https://our-node.example --trusted-node https://our-node.example --node-trust operator-run
 chain-replay-range from to runtime node avm ctwriter *ARGS:
     nim c --hints:off -d:release -o:blocktracer-chain-ingest src/blocktracer_chain_ingest.nim
     nim c --hints:off -d:release -o:blocktracer-publish src/blocktracer_publish.nim
@@ -1224,9 +1334,57 @@ chain-replay-range from to runtime node avm ctwriter *ARGS:
 # Putting it in the stock suite would make the stock suite need a checkout, which
 # is how a suite starts getting skipped.
 #
-#     just body-proxy-selftest ../aztec-avm-runtime
+# IT TAKES THE HISTORICAL RUNTIME. Its subject body is built from the runtime's own
+# `replay/fixtures/testnet_replay_tx.json`, a recording from a 5.2.0 node, so the bytes
+# are in the v5 wire format. A v6 stdlib (`.#chain-runtime`) cannot read them — its
+# BlockHeader reads v5 bytes four bytes off — so the suite compares the fixture's
+# `nodeVersion` with the runtime stdlib's version and refuses a different major version
+# with exit 2 before it parses anything. A runtime that ships a v6 recording passes it
+# unchanged.
+#
+#     just body-proxy-selftest "$(nix build .#chain-runtime-historical --no-link --print-out-paths)"
 body-proxy-selftest runtime:
     node tools/chain/body-proxy-selftest.mjs --runtime {{runtime}}
+
+# A cross-check whose second node has pruned the block (Chain-Data-Ingestion §4.9 limit 4):
+# real mainnet witnesses proven against the real header with the runtime's own hashers, lies
+# and real differences stop, an unprovable answer defers only its replay. Needs the v6 runtime:
+#
+#     just pruned-second-node-selftest "$(nix build .#chain-runtime --no-link --print-out-paths)"
+pruned-second-node-selftest runtime:
+    node tools/chain/pruned-second-node-selftest.mjs --runtime {{runtime}}
+
+# The publish gate against the REAL verifier (`txResultFromBody` in the runtime). Not in
+# `chain-selftest` for the reason above: it needs the runtime's `replay/node_modules`.
+#
+#     just body-recheck-selftest "$(nix build .#chain-runtime --no-link --print-out-paths)" \
+#       "$(nix build .#chain-runtime-historical --no-link --print-out-paths)"
+body-recheck-selftest runtime stale:
+    node tools/chain/body-recheck-selftest.mjs --runtime {{runtime}} --stale-runtime {{stale}}
+
+# The class recomputation for real: build the release runtime this repository pins
+# (`packages.aztec-recomputer-runtime`) and recompute FeeJuice's executed class through the
+# recomputation client, with the unit's fixed command (tools/chain/recompute-client-real.mjs).
+recompute-client-real:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rel="$(nix build .#aztec-recomputer-runtime --no-link --print-out-paths)"
+    node tools/chain/recompute-client-real.mjs "$rel"
+
+# After moving the aztec-avm-runtime pin in flake.nix/flake.lock: rewrite lib/runtime-pin.json from
+# the runtime the flake now builds, then commit it WITH the pin move (body-recheck-selftest fails
+# while the two disagree).
+runtime-pin-update:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    rt="$(nix build .#chain-runtime --no-link --print-out-paths)"
+    rev="$(jq -r '.nodes["aztec-avm-runtime"].locked.rev' flake.lock)"
+    p=tools/chain/lib/runtime-pin.json
+    jq --arg rev "$rev" \
+       --arg bs "$(sha256sum "$rt/replay/tools/body_store.mjs" | cut -d' ' -f1)" \
+       --arg pl "$(sha256sum "$rt/replay/package-lock.json" | cut -d' ' -f1)" \
+       '.rev = $rev | .files["replay/tools/body_store.mjs"] = $bs | .files["replay/package-lock.json"] = $pl' "$p" > "$p.tmp"
+    mv "$p.tmp" "$p"; git diff --stat -- "$p"
 
 # ── is a range ledger's coverage actually contiguous ────────────────────────
 #
@@ -1377,8 +1535,7 @@ noir-frames-fixture:
     node tools/chain/calltrace-fold-selftest.mjs
 
 # ── @blocktracer/client — the Client SDK (M12a) ─────────────────────────────
-# The chain-aware layer above the CodeTracer Embed SDK. See
-# codetracer-specs/BlockTracer/Client-SDK.md.
+# The chain-aware layer above the CodeTracer Embed SDK.
 
 # The consumer-side conformance suite. Deliberately needs NO debugger on the
 # Nim path: that the chain half compiles without one is the layering.
@@ -2005,14 +2162,34 @@ sui-capture RECORDER COMMIT OUT=".sui-capture/tree" *ARGS:
 # tools/chain/produce-aptos-snapshot.mjs over the lot. `--record DIR` writes the REST
 # conversation as a transcript, waiting out the public node's rate limit.
 #
+# THE TRANSCRIPT IS RECORDED BY DEFAULT. The producer publishes a module's verified source
+# only after rebuilding it itself from the package registries the capture read, which it
+# takes from the run's transcript; a run with no transcript publishes no source. So unless
+# ARGS names `--transcript` or `--record` itself (the two exclude each other), the recipe
+# adds `--record .aptos-range/run-<UTC time>-<pid>/transcript`, a directory created fresh
+# for this run (the creation fails rather than reuse one) and never shared with another.
+#
 #   just aptos-range ../codetracer-move-recorder/target/release/codetracer-move-recorder \
 #     $(git -C ../codetracer-move-recorder rev-parse HEAD) PATH/TO/aptos --from H --to H
 #
 # NOT in any gate: it needs the network, the recorder and the fork's CLI. Its offline
 # half is `aptos-producer-selftest.mjs` in `chain-selftest`.
 aptos-range RECORDER COMMIT APTOS *ARGS:
+    #!/usr/bin/env bash
+    set -euo pipefail
+    record=()
+    case " {{ARGS}} " in
+      *" --transcript "*|*" --record "*) ;;
+      *)
+        run=".aptos-range/run-$(date -u +%Y%m%dT%H%M%SZ)-$$"
+        mkdir -p .aptos-range
+        mkdir "$run"
+        mkdir "$run/transcript"
+        record=(--record "$run/transcript")
+        ;;
+    esac
     node tools/chain/capture-aptos-range.mjs --recorder {{RECORDER}} --recorder-commit {{COMMIT}} \
-      --positions-reader {{RECORDER}} --aptos {{APTOS}} {{ARGS}}
+      --positions-reader {{RECORDER}} --aptos {{APTOS}} "${record[@]}" {{ARGS}}
 
 # The same capture with NO network, from the committed REST transcript of mainnet blocks
 # 1,158,421,321..1,158,421,323 (fixtures/chain-inputs/aptos-mainnet/), served on loopback:
@@ -2072,21 +2249,52 @@ journeys-aptos APTOS_TREE=".aptos-capture/tree":
 sui-horizon *ARGS:
     node tools/chain/sui-horizon-probe.mjs {{ARGS}}
 
+# How far back does each Aptos REST endpoint (the public fullnode, the public API host,
+# the keyless archive) serve the state a replay reads at V−1, and is that still what the
+# committed reading says? tools/chain/aptos-horizon-probe.mjs maps a ladder of ages
+# (1 h … 2 y, and version 1,000,000) to versions against the archive, asks each endpoint
+# for state there, brackets each endpoint's self-reported oldest version, and requires a
+# version past the head to be refused. Exit 1 names a rung inside the window that stopped
+# being served, or a window that shrank by more than 5%. `--record` re-takes
+# tools/chain/measurements/aptos-endpoint-horizon.json. Needs the network (~80 paced
+# requests), so it is not in `chain-selftest`; its verdict logic is.
+aptos-horizon *ARGS:
+    node tools/chain/aptos-horizon-probe.mjs {{ARGS}}
+
+# Aptos mainnet's five yield windows: chosen by the rule in tools/chain/lib/aptos-windows.mjs
+# (four fractions of the chain's elapsed time and one day back, ten blocks each), counted
+# against the keyless archive (user / system / other transactions and the distinct entry
+# modules), and the archive's anonymous rate limit read over one window's fetch set and
+# over the committed capture transcript's replay reads. Writes
+# tools/chain/measurements/aptos-yield-windows.json after every phase; `--resume` finishes a
+# phase a rate limit stopped without re-selecting the windows. Needs the network, so it is
+# not in `chain-selftest`; the selection rule and the committed pin are
+# (`aptos-producer-selftest.mjs` §9).
+aptos-yield-windows *ARGS:
+    node tools/chain/aptos-yield-windows.mjs {{ARGS}}
+
 # Publish a generated tree into a local object-store directory (M8 delta publisher).
 # Idempotent + resumable: re-run to upload only new objects and flip current.json.
 # SIGTERM releases the publisher's held lease (Publishing-And-Caching §2.5),
-# against a stand-in `aws` that blocks mid-publish, with SIGKILL as the negative
-# control. Builds the CLI and a demo tree into a temp dir.
+# against a stand-in `aws` that names the moment the lease is held and blocks
+# after it, with SIGKILL as the negative control. `--mutants` also builds two
+# publisher variants and checks that each check bites on its own line (no
+# SIGTERM handler; a store that never grants the lease; a lease put without
+# `--if-none-match`). Builds the CLI and a demo tree into a temp dir.
 test-publish-sigterm:
     #!/usr/bin/env bash
     set -euo pipefail
     w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
     nim c --hints:off --warnings:off -o:"$w/blocktracer-publish" src/blocktracer_publish.nim
     nim c -r --hints:off --warnings:off -o:"$w/gen" src/blocktracer_demo_gen.nim --out:"$w/tree" --seed:sigterm >/dev/null
-    tests/publish-sigterm-selftest.sh "$w/blocktracer-publish" "$w/tree"
+    tests/publish-sigterm-selftest.sh --mutants "$w/blocktracer-publish" "$w/tree"
 
+# Behind the container scan of the tree over the store (`tools/chain/scanned-publish.mjs`):
+# the publisher switches no chain without that scan's passing verdict.
 publish tree="demo-site" dest="published":
-    nim c -r --hints:off src/blocktracer_publish.nim --tree {{tree}} --backend local --dest {{dest}}
+    nim c --hints:off -o:blocktracer-publish src/blocktracer_publish.nim
+    node tools/chain/scanned-publish.mjs --publish-bin ./blocktracer-publish -- \
+      --tree {{tree}} --backend local --dest {{dest}}
 
 # ── does the Ethereum range capture reach an object store, and do the four ──
 #    properties a deployed follower rests on hold for it?
@@ -2312,7 +2520,7 @@ engine-pin-check:
 # `build-freshness-selftest.mjs`'s `SITES` held ten, having been re-measured on
 # 2026-09-05 (the register before that said fifteen across both repos and the
 # tree said otherwise) and never moved again as sites were added. It is the same
-# copy-goes-stale failure as the `chain-selftest` header above, in a second
+# copy-goes-stale failure the `chain-selftest` header above once had, in a second
 # comment, and it was found the same way — by reading the tool instead of the
 # sentence. The suite now parses this line and compares it to its own list, so a
 # site added there without moving this number is a red rather than a drift.
@@ -2684,6 +2892,15 @@ byte-identity REF:
 
 byte-identity-mutant REF:
     tools/chain/byte-identity.sh --ref {{REF}} --mutant
+
+# CPC-7's verification, RE-BASED across the `@2` -> `@3` snapshot-token bump: the BEFORE
+# build reads each capture as REF committed it (the pre-bump build refuses `@3` and writes
+# nothing), after proving the two inputs differ in `format` alone, and the mutant control
+# runs. REF must be a PRE-bump commit (it writes `@2`); the script refuses otherwise, and
+# refuses by name on any missing tool or generated container. Heavy, like the two above:
+# run it on a capable host, at the next full re-run of the producers.
+byte-identity-cpc7 REF:
+    tools/chain/byte-identity-cpc7.sh --ref {{REF}}
 
 # ── Flow mainnet (Chain-Delivery DEL-6) ─────────────────────────────────────────
 #

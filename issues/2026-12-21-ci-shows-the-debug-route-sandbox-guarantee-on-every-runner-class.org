@@ -1,0 +1,35 @@
+#+TITLE: CI shows the debug-route sandbox guarantee on every runner class it uses
+
+* Issue
+  :PROPERTIES:
+  :status: open
+  :recorded: 2026-12-21
+  :observed_in: blocktracer @ a02fd506
+  :area: .github/workflows/ci.yml (debug-route), tools/chain/sui-producer-selftest.mjs
+  :scheduled: the fourth promotion cut
+  :END:
+
+* Observed
+
+  In Actions run 50745117645 (PR #163, head =a02fd506=) the debug-route job's
+  sandbox step did not pass on a self-hosted runner, so that run did not show
+  the sandbox guarantee there. Commit =d7f2f44c= has since changed the step to
+  name the runner's own =nix-store=. This record holds no run after that commit
+  yet.
+
+* Expected
+
+  Not specified in a document under =docs/=. Proposed: on every runner class
+  the =debug-route= job uses, the step "Do the Sui compiler's and fetch
+  clients' bubblewrap sandboxes hold, made for real?" measures all eleven of
+  its sandbox arms and is green. The record is deleted when a run after
+  =d7f2f44c= shows that.
+
+* Evidence
+
+  - Actions run 50745117645, =debug-route= job, the step named above.
+  - The remaining details are kept in the project's private tracker.
+
+* Related
+
+  - PR #163, where it was observed.

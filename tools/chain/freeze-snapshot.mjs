@@ -47,7 +47,9 @@
 // A snapshot that fails any check is NOT frozen and the file is not written. Refusing to
 // freeze is the safe outcome; publishing a frozen claim over an unverified snapshot is not.
 
+import { statedBytesProblem, readIfThere, REPLACING_NOTE } from './lib/stated-bytes.mjs';
 import { readFile, writeFile, rename } from 'node:fs/promises';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
@@ -168,6 +170,10 @@ for (const t of snap.transactions ?? []) {
   if (bytes.length !== t.containerBytes) {
     problems.push(`${t.txHash}: containerBytes says ${t.containerBytes}, the file is ${bytes.length}`);
   }
+  // S5-CONTAINER-BYTES, the stronger check: a row that states its files' digests names their bytes
+  // (lib/stated-bytes.mjs, the rule site-publish.mjs applies too).
+  const stale = statedBytesProblem(t, bytes, readIfThere(join(snapDir, t.sourceBundles ?? `sources/${t.txHash}.json`)));
+  if (stale) problems.push(`${t.txHash}: ${stale}; ${REPLACING_NOTE}`);
   if (!bytes.subarray(0, 5).equals(CTFS_MAGIC)) {
     problems.push(`${t.txHash}: container does not carry the CTFS magic; it cannot open`);
   }
@@ -196,6 +202,7 @@ snap.provenance = {
   completeBlocks: verifiedComplete,
 };
 const tmp = `${snapPath}.tmp`;
+assertPublishableProvenance(snap, 'tools/chain/freeze-snapshot.mjs'); // §4.9, the write-time gate
 await writeFile(tmp, JSON.stringify(snap, null, 1) + '\n');
 await rename(tmp, snapPath);
 console.error(`\nfreeze-snapshot: FROZEN — ${verifiedComplete.length} complete block(s): ${verifiedComplete.join(', ')}`);

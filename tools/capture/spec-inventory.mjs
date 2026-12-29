@@ -40,8 +40,7 @@ export const SPEC_SOURCE = {
  * prints the path it looked at.
  *
  * Looked for at `$CODETRACER_SPECS_SRC` first, then at the sibling checkout
- * `<repoRoot>/../codetracer-specs`, which is the layout every relative link in
- * `tools/capture/README.md` already assumes.
+ * `<repoRoot>/../codetracer-specs`, the usual sibling-checkout layout.
  */
 export async function readSpecLastUpdated(repoRoot) {
   const { readFile } = await import("node:fs/promises");

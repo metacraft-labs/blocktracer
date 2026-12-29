@@ -207,8 +207,8 @@ suite "below the floor a transaction is listed and offers no trace":
   let listed = addressSegmentPaths(staging, info, historyAddr)
   let oldest = readAddressSegment(info, listed.paths[^1])
   let newest = readAddressSegment(info, listed.paths[0])
-  let oldestId = listed.paths[^1].lastPathPart.changeFileExt("")
-  let newestId = listed.paths[0].lastPathPart.changeFileExt("")
+  let oldestId = segmentIdOf(listed.paths[^1])
+  let newestId = segmentIdOf(listed.paths[0])
 
   test "the floor on the registry row is the window's own replay boundary":
     let row = parseJson(readFile(stagingTree / "registry" /

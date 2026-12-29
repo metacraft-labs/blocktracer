@@ -24,8 +24,8 @@ name: Deploy
 # request's number and commit, and /build-id.txt records them.
 # A per-PR copy of a tree that carries every chain's whole history is not affordable, and a
 # per-PR host needs edge machinery that has not been measured. The next step is a preview that
-# carries only the software and reads chain data from dev (codetracer-pm
-# spec/BlockTracer/Deployment-And-Operations.md §6c.4). Nothing is cleaned up when a pull
+# carries only the software and reads chain data from dev (the Deployment-And-Operations
+# spec, §6c.4). Nothing is cleaned up when a pull
 # request closes: the next preview supersedes it.
 #
 # A FORK'S PULL REQUEST DOES NOT PUBLISH. `deploy-r2` runs only when the head repository is
@@ -160,8 +160,8 @@ jobs:
     # retired 2026-10-25), and dev and PR previews are served from R2 by `deploy-r2` below
     # (2026-12-03). The blocktracer-staging and blocktracer-dev projects are left in place.
     if: >-
-      needs.ci-verdict.outputs.publish == 'true'
-      && github.event_name == 'push' && github.ref_name == 'live'
+      (needs.ci-verdict.outputs.publish == 'true'
+      && github.event_name == 'push' && github.ref_name == 'live') && (github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository)
     uses: ./.github/workflows/deploy-cloudflare-pages.yml
     permissions:
       contents: read

@@ -286,6 +286,30 @@ INERT class ct-origin-*
     the family, which the tree does not emit — and the lookalike is not in it" \
 	"${FLOORS[@]}"
 
+# ── 13. the hydration bundle is found under its hash ──────────────────────
+# The decoder is validated against two words the hydration bundle is known to
+# carry, and the export names that bundle by the hash of its bytes. A lookup that
+# missed the name would SKIP that tier and stay green, so the first arm is a
+# bundle without the words, which has to be red, and the control has them.
+t="${work}/t13"
+build_tree "${t}" 10 "lm_tab" "lm_tab" "noise"
+mkdir -p "${t}/site/_a"
+printf 'var a = "noise";\n' >"${t}/site/_a/0123456789abcdef.js"
+register13="LIVE class lm_tab
+    the tab strip, emitted by the stack renderer and present in the tree
+INERT class ct-origin-*
+    no badge markup exists, so nothing can match these"
+expect "13 a hydration bundle without the decoder's known words is RED" 1 "${t}" \
+	"${register13}" "${FLOORS[@]}"
+
+{
+	printf 'var a = [99,111,112,121,97,98,108,101];\n'
+	printf 'var b = [105,100,101,110,116,105,102,105,101,114];\n'
+	printf 'var c = "identifier";\n'
+} >"${t}/site/_a/0123456789abcdef.js"
+expect "13c CONTROL: the same bundle carrying them is GREEN" 0 "${t}" \
+	"${register13}" "${FLOORS[@]}"
+
 echo
 echo "ct-css-reachable-test.sh: ${pass} passed, ${fail} failed, ${case_no} cases"
 [ "${fail}" -eq 0 ] || exit 1

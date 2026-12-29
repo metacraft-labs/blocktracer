@@ -42,6 +42,7 @@ import ../src/debugger/source_island
 import ../src/components/debugger as dbgc
 import blocktracer/demo/generator
 import blocktracer/chain/ingest
+import bound_capture
 
 let
   clientRoot = currentSourcePath().parentDir.parentDir
@@ -67,8 +68,18 @@ for kind, path in walkDir(chainFixtures):
   if kind == pcDir and fileExists(path / "snapshot.json"): captureDirs.add path
 captureDirs.sort()
 doAssert captureDirs.len > 0, "no chain captures under " & chainFixtures
+# EACH CAPTURE IS INGESTED FROM A BOUND COPY (`bound_capture.boundCopy`, whose header
+# justifies the edit). The committed captures state no binding, so as committed every
+# class is shown at the bytecode level, and the suites below grade the pane where
+# source IS allowed beside the listing as well as where it is not. Suite 10 keeps the
+# arm over the captures as committed. The committed `artifact-resolution.json`
+# sidecars are SYNTHETIC fixtures (client/fixtures/chain/README.md), so the ingest is
+# asked to read them (`syntheticSidecars`), which only a test build can be.
 for d in captureDirs:
-  discard ingestSnapshot(IngestConfig(outDir: workDir, snapshotDir: d))
+  let bound = boundCopy(d, "instr")
+  discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: workDir, snapshotDir: bound,
+                                      syntheticSidecars: true))
+  removeDir bound
 let root = newDataRoot(workDir)
 # EVERY chain in the tree, real and synthetic. The synthetic one is not
 # decoration here: it is the only source-level recording this tree can publish,
@@ -920,7 +931,7 @@ suite "5 — source and instructions coexist; neither is hard-coded":
     createDir(outDir)
     var refused = false
     try:
-      discard ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: mutDir))
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, snapshotDir: mutDir))
     except ValueError as e:
       refused = e.msg.contains("refusing to publish a listing")
     ck refused
@@ -931,7 +942,7 @@ suite "5 — source and instructions coexist; neither is hard-coded":
     createDir(okDir)
     var published = false
     try:
-      discard ingestSnapshot(IngestConfig(outDir: okDir, snapshotDir: src))
+      discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: okDir, snapshotDir: src))
       published = true
     except CatchableError:
       published = false
@@ -1782,3 +1793,72 @@ suite "9 — Starknet's stream is read: a pc on every step, the kind by name":
   test "assertion count":
     # 6 (decode) + 5 (rows) + 3 (caption) + 2 (AVM control) + 3 (refusals) = 19.
     expectCount(19)
+
+
+# ---------------------------------------------------------------------------
+# SUITE 10 — THE BOUND COPY IS WHAT SHOWS SOURCE, AND THE COMMITTED CAPTURE DOES NOT
+#
+# The tree above is ingested from bound copies. This suite holds both directions of
+# that choice over the real ingest and the shipping `debugSessionFor`: the bound tree
+# renders source for its positioned recordings (POSITIVE), and the same captures with
+# their binding removed (`unbindCapture`: the captures as their runtime wrote them, before
+# `tools/chain/bind-pinned-records.mjs` bound the committed frames capture) render every
+# one of those recordings at the instruction level, with the listing and no source
+# document (NEGATIVE).
+suite "10 — source beside the listing only where the rule shows the class":
+  asserted = 0
+  let committedDir = getTempDir() / ("blocktracer-instr-committed-" & $getCurrentProcessId())
+  removeDir(committedDir)
+  createDir(committedDir)
+  for d in captureDirs:
+    let unbound = getTempDir() / ("blocktracer-instr-unbound-" & d.extractFilename & "-" &
+                                  $getCurrentProcessId())
+    removeDir unbound
+    copyDir(d, unbound)
+    unbindCapture(unbound)
+    discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: committedDir, snapshotDir: unbound))
+    removeDir unbound
+  let committed = newDataRoot(committedDir)
+
+  test "POSITIVE: the bound tree renders source for its positioned recordings":
+    ck positionedSubjects.len > 0
+    for s in positionedSubjects:
+      ck debugSessionFor(root, s.chain, s.tx).editor.availability == srcSourceLevel
+
+  test "NEGATIVE: the same recordings, stating no binding, are at the instruction level":
+    for s in positionedSubjects:
+      let e = debugSessionFor(committed, s.chain, s.tx).editor
+      ck e.availability != srcSourceLevel
+      ck e.documentIndex(ListingPath) >= 0
+      var noir = 0
+      for d in e.documents:
+        if d.path.endsWith(".nr"): inc noir
+      ck noir == 0
+
+  test "assertion count":
+    expectCount(1 + positionedSubjects.len + 3 * positionedSubjects.len)
+  removeDir(committedDir)
+
+suite "11 — a recording too long for values beside its lines says so":
+  test "the engine is asked only where a line can show a value, and only up to the limit":
+    check inlineValuesLoaded(true, InlineValuesMaxSteps)
+    check not inlineValuesLoaded(true, InlineValuesMaxSteps + 1)
+    check not inlineValuesLoaded(false, 1)
+
+  test "the sentence stands on the page exactly when the values are missing for that reason":
+    let doc = newSourceDocument("src/main.nr", "noir", "fn main() {\n}\n")
+    for (published, steps, said) in [(true, InlineValuesMaxSteps, false),
+                                     (true, InlineValuesMaxSteps + 1, true),
+                                     (false, InlineValuesMaxSteps + 1, false)]:
+      let pane = EditorPane(
+        availability: if published: srcSourceLevel else: srcUnverified,
+        documents: @[doc],
+        valuesNote: inlineValuesNote(published, steps))
+      check (pane.valuesNote.len > 0) == said
+      let island = decodeSourceIsland(encodeSourceIsland(pane), "src/main.nr", 1)
+      check island.valuesNote == pane.valuesNote
+      if said:
+        check pane.valuesNote in dbgc.renderSource(pane)
+        check pane.valuesNote in dbgc.renderSource(island)
+      else:
+        check "too long to show values" notin dbgc.renderSource(pane)

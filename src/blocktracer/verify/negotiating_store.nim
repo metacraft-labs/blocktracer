@@ -3,7 +3,7 @@
 ##
 ## ## Why this exists, and why it is not in the SDK
 ##
-## `CTFS-Compact-Profile.milestones.org` CCP-6 requires each conformance kit to "either
+## CCP-6 requires each conformance kit to "either
 ## negotiate or decompress explicitly". Two of the three can: they read a published tree
 ## and can run a codec. The third reads through the Client SDK, and the SDK **must not**
 ## hold a codec — `ci/test/client-sdk-boundary.sh` bans `osproc` from its import closure

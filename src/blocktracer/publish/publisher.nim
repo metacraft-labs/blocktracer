@@ -5,7 +5,7 @@
 ## contract) and reconciles it against an `ObjectStore` so that only what is missing
 ## is uploaded, in an order that never lets a visible reference dangle, and the
 ## per-chain pointer flips last. It implements, from
-## `codetracer-specs/BlockTracer/Publishing-And-Caching.md`:
+## the publishing and caching specification:
 ##
 ##   §2.1 **Delta** — three upload strategies, one per object class:
 ##        * content-addressed (blocks, tx facts, overlays, segments, generation
@@ -36,9 +36,15 @@
 ##   published `current.json`, so a killed-and-restarted run re-diffs against the
 ##   store and resumes with no gap and no double-upload.
 
-import std/[json, os, strutils, algorithm, sequtils, tables, md5, sets, posix, times]
+import std/[json, os, strutils, algorithm, sequtils, tables, md5, sets, posix, times, random, options, tempfiles]
+import ../chain/source_display
+import ../verify/checker_version
+import ../contract/sha256
+from ../contract/shards import txStateShardEpoch
 
 import ./objectstore
+import ./cache_policy
+export cache_policy
 
 # ---------------------------------------------------------------------------
 # Object classification (§2.1) and ordering rank (§2.2).
@@ -100,6 +106,8 @@ func classOf*(key: string): ObjClass =
     return ocAsset
   if k == "index.html" or k == "sitemap.xml" or k == "robots.txt":
     return ocPointer                               # site home / release pointers
+  if k.startsWith("sitemap/") and k.endsWith(".xml"):
+    return ocPointer                               # a sitemap part: rewritten, it grows (S1)
   if k.endsWith(".html"):
     return ocEntryPage
   # Anything unrecognised is treated as immutable content: safe (skip-if-present),
@@ -111,6 +119,76 @@ func strategyOf*(cls: ObjClass): Strategy =
   of ocTraceContainer, ocTraceManifest: stContentHash
   of ocPointer, ocCurrent: stUnconditional
   else: stKeyExistence
+
+func isTraceRecordKey*(k: string): bool =
+  ## A trace record, EXACTLY: six segments, `d`, a chain, `ts`, a version, a shard and a
+  ## `.json` name (`shards.nim`, `traceSelectionPath`).
+  let p = k.split('/')
+  p.len == 6 and p[0] == "d" and p[1].len > 0 and p[2] == "ts" and p[3].len > 0 and
+    p[4].len > 0 and p[5].len > ".json".len and p[5].endsWith(".json")
+
+func isFactsKey*(k: string): bool =
+  ## A transaction's facts, EXACTLY: five segments, `d`, a chain, `tx`, a shard and a `.json`
+  ## name (`shards.nim`, `txFactsPath`).
+  let p = k.split('/')
+  p.len == 5 and p[0] == "d" and p[1].len > 0 and p[2] == "tx" and p[3].len > 0 and
+    p[4].len > ".json".len and p[4].endsWith(".json")
+
+func isTransactionKey*(k: string): bool =
+  ## The two objects of a transaction that are immutable once a generation lists it.
+  isTraceRecordKey(k) or isFactsKey(k)
+
+func supersedableKey*(k: string): bool =
+  ## A BLOCK OBJECT (`d/{chain}/block/{hash}.json`) is keyed by the block, and its content is
+  ## the producer's rendering of it, including the block's transaction list. That list can
+  ## GROW after the object is first written: a later pass finds a transaction the first one
+  ## had not seen. So a block object is superseded whenever its bytes change, on every
+  ## publish (the same ETag/byte compare `--refresh` makes), instead of skip-if-present,
+  ## which left 27 served mainnet transactions missing from their blocks' pages. Every other
+  ## content object keeps skip-if-present unless `--refresh`. An unchanged block object is
+  ## still not rewritten.
+  ## EXACTLY that shape: four segments, `d`, a chain, `block`, a `.json` name. A look-alike
+  ## (`d/x/blocks/…`, `d/x/y/block/…`, `t/…/block/…`) is not a block object.
+  ##
+  ## A TRACE RECORD (`isTraceRecordKey`) is superseded too, but only where no served generation
+  ## lists its transaction, and `assertTraceRecordsSupersedable` decides that before the run
+  ## writes anything. The case it is for: a publish stopped before its pointer moved
+  ## leaves the records of transactions no served generation lists yet; if the row changes
+  ## before the next tick, that tick writes the same key with other bytes, and skipping it
+  ## would serve the stopped tick's record from then on in place of the one this run decided.
+  ##
+  ## A TRANSACTION'S FACTS (`isFactsKey`) are superseded under the same guard and for the same
+  ## case. A delta ingest compares them with its base, which never saw a stopped publish: kept,
+  ## the stopped one's facts would stand beside this run's record, which does not say that they
+  ## differ (`contract/trace_record`).
+  let p = k.split('/')
+  isTransactionKey(k) or
+    (p.len == 4 and p[0] == "d" and p[1].len > 0 and p[2] == "block" and p[3].endsWith(".json"))
+
+func immutableCacheProblem*(key, cacheControl: string): string =
+  ## A SUPERSEDED BLOCK OBJECT must never be uploaded with a header that lets an edge keep it
+  ## unchanged: `immutable`, or a max-age / s-maxage above one hour. A cached old block object
+  ## would outlive the supersede. "" when acceptable.
+  ##
+  ## A trace record is left out on purpose: `/ts/**` IS immutable at the edge (one version, one
+  ## content), and the only record ever superseded is one whose transaction no served
+  ## generation lists (`assertTraceRecordsSupersedable`). What that leaves open: the client
+  ## reads a transaction's record whenever its facts exist, listed or not, so a reader who
+  ## looked the transaction up by hash between a stopped publish and the next tick may have
+  ## the stopped publish's record in an edge cache.
+  ## A transaction's facts are the same case.
+  if isTransactionKey(key) or not supersedableKey(key) or cacheControl.len == 0: return ""
+  let c = cacheControl.toLowerAscii
+  if "immutable" in c:
+    return key & " would be uploaded as immutable (" & cacheControl & ") and it is superseded when its content changes"
+  for d in c.split(','):
+    let kv = d.strip.split('=')
+    if kv.len == 2 and kv[0].strip in ["max-age", "s-maxage"]:
+      try:
+        if parseInt(kv[1].strip) > 3600:
+          return key & " would be cached for " & kv[1].strip & "s (" & cacheControl & ") and it is superseded when its content changes"
+      except ValueError: discard
+  ""
 
 func rankOf*(cls: ObjClass): int =
   ## Upload order (§2.2). Lower first; `ocCurrent` is always last.
@@ -195,6 +273,16 @@ proc readSyncState*(store: ObjectStore, chain: string): SyncState =
 # ---------------------------------------------------------------------------
 
 type
+  PublishRaceError* = object of PublishError
+    ## The publish switched the chain, and then found that a concurrent publish had
+    ## changed a source pointer it wrote. The served tree mixes two publishes'
+    ## pointers until a re-run rewrites them; the CLI exits `ExitPublishRaced`. Also raised
+    ## when everything is published but the hash index's descriptor (`mergeHashIndexUnderCas`).
+
+  PublishRetryError* = object of PublishError
+    ## Refused before the switch only because other publishes were quicker, not because of
+    ## anything in the tree: the same tree may be offered again. The CLI exits `ExitPublishRetry`.
+
   PublishResult* = object
     chain*: string
     resumedFrom*: SyncState        ## what the store said on entry
@@ -204,13 +292,46 @@ type
     contentRefreshed*: seq[string] ## present with DIFFERENT bytes and rewritten (§refresh)
     pointersWritten*: seq[string]  ## ◆ objects rewritten unconditionally
     determinismIncidents*: seq[string]  ## input-addressed key present with different bytes
+    traceRecordsSuperseded*: seq[string] ## trace records stored with other bytes and rewritten from
+                                   ## the tree (under `pointerCas`, or `refreshContent`). An edge
+                                   ## may still hold the old bytes (`/ts/**` is immutable there),
+                                   ## so the caller's report lists every one for a purge.
+    traceRecordsKept*: seq[string] ## trace records stored with OTHER bytes and kept, since the
+                                   ## run had no `--pointer-cas` (`supersedes`): served as stored
+    traceRecordsUncompared*: int   ## …stored trace records kept and not compared: the listing
+                                   ## gave no MD5 ETag, and a compare would cost a read each
     pointerFlipped*: bool          ## did `current.json` get (re)written this run
     haltedBeforePointer*: bool     ## crash simulated before the visibility flip
     registryMerged*: bool          ## the registry row was merged into the stored one (§2.5)
     registryWritten*: bool         ## …and the merge changed it, so it was written
+    hashIndexMerged*: bool         ## this chain's index layers were merged into the stored descriptor
+    hashIndexWritten*: bool        ## …and the merge changed it, so it was written
+    hashIndexNotWritten*: string   ## non-empty: why the descriptor could NOT be written. The publish
+                                   ## goes on, and search does not find what this one added
+    hashIndexRetry*: bool          ## …and whether another run of the same tree can still write it
+    sitemapIndexParts*: int        ## parts the merged sitemap index names (0 = not merged)
+    sitemapIndexWritten*: bool     ## …and the merge changed it, so it was written
+    sitemapLegacyReplaced*: bool   ## the stored sitemap.xml was a single urlset, now an index
+    sitemapIndexDeferred*: string  ## non-empty: the merge was refused AFTER the flip; the next tick retries
     pagesRewritten*: seq[string]   ## existing pages a pack overwrote, after the pointer
     pagesGuarded*: seq[string]     ## …and those skipped because the stored one is newer
     listedPrefixes*: seq[string]   ## the prefixes the store was listed under (§2.5)
+    pointersWithdrawn*: seq[string] ## served source pointers of classes this generation
+                                    ## does not judge, withdrawn because the current
+                                    ## source-display list no longer admits their bundle
+
+  ContainerScanner* = proc (store: ObjectStore, treeDir: string,
+                            servedKeys: seq[string],
+                            fromStore: HashSet[string]): seq[string] {.closure.}
+    ## The container scan run IN THIS PROCESS, once per run and before the run writes
+    ## anything (`assertRunScanned`): every finding over the keys `servedKeys` of
+    ## `treeDir` that a publish into `store` serves (its containers, and the trace
+    ## directories it writes into), `[]` when they pass
+    ## (`verify/publish_scan.publishContainerScanner`). `fromStore` names the tree keys
+    ## the origin already holds and the run leaves in place (`storedCopiesKept`): the
+    ## scan reads those from the store, since the stored copy is what stays served. A
+    ## type here so this module does not import the decoder; `blocktracer-publish`
+    ## always sets one.
 
   PublishOptions* = object
     chain*: string             ## "" ⇒ discover chains under d/
@@ -230,6 +351,34 @@ type
                                  ## when present, after the pointer, guarded by `bt-head`
     baseGeneration*: string    ## with pointerCas: the generation this tree built on
                                ## ("" = the store's pointer must be absent)
+    withdrawUnadmittedUnjudged*: bool
+      ## Write a withdrawal for a served pointer of a class this generation does not
+      ## judge whose bundle the current source-display list no longer admits
+      ## (`withdrawDroppedClasses`). OFF by default, pending a decision on whether a
+      ## publish may withdraw a class it did not judge. Off, such a pointer is left
+      ## in place and the deploy-time check fails on it (`checkServedPointers`), so
+      ## the chain is not switched: fail-closed, never served.
+    dropsAllowList*: string
+      ## The reviewed allow-list of drops (`tools/chain/source-display-drops.json`'s
+      ## shape) the deploy-time drop check reads; "" is the committed list, compiled in.
+    containerScanner*: ContainerScanner
+      ## The in-process container scan (see `ContainerScanner`). Set, it runs once per
+      ## run, before anything is written, and any finding refuses the whole run; a verdict, when one is given too, is
+      ## checked IN ADDITION and never instead. `blocktracer-publish` always sets it.
+      ## Nil only for a library caller (the publisher's own suites, the rehearsal
+      ## drill over scratch stores), which must then hand a verdict.
+    afterScan*: proc () {.closure.}
+      ## Run once the run's container scan has passed (`assertRunScanned`) and before
+      ## the run's first write; nil runs nothing. `blocktracer-publish --recover-own-lease`
+      ## recovers its own dead leases here, so a lease is deleted only by a run whose scan
+      ## passed: a refused run writes and deletes nothing (SEC-962).
+    containerScanVerdict*: string
+      ## The container scan's verdict document (`tools/chain/check-served-trees.mjs
+      ## --verdict-out FILE`). A run writes anything only when it states PASS for exactly
+      ## the generation each switching chain makes current, under the private-path
+      ## patterns and upstream allow-list below, and lists every container the run
+      ## serves from the tree with the bytes it judged (`containerScanVerdictFindings`).
+      ## With no in-process scanner, "" (none given) refuses every run.
 
   ## ── `refreshContent`, and why "present ⇒ skip" is not enough on its own ────
   ##
@@ -260,11 +409,28 @@ type
   ## whose bytes moved under a fixed input is a non-deterministic recorder, and
   ## quietly overwriting it is the one thing §2.8a exists to prevent.
 
+const ExitPublishRaced* = 4
+  ## The `blocktracer-publish` exit status for a `PublishRaceError`: the publish
+  ## must be run again. Not 75 (the follower's caught-up status, which the unit
+  ## treats as success), so a raced tick colours the unit red as well.
+
+const ExitPublishRetry* = 5
+  ## The `blocktracer-publish` exit status for a `PublishRetryError`: nothing was switched,
+  ## and the caller may keep the tree for its next run.
+
 proc defaultOptions*(): PublishOptions =
   PublishOptions(chain: "", writer: "publisher-" & $getCurrentProcessId(),
                  takeLease: true, haltBeforePointer: false, maxContentUploads: 0,
                  refreshContent: false, mergeRegistry: false, allowNewChain: false,
                  pointerCas: false)
+
+func supersedes*(key: string, opts: PublishOptions): bool =
+  ## Whether a stored key whose bytes differ is rewritten by this run without `--refresh`. A
+  ## block object always is. A trace record or a transaction's facts only under `--pointer-cas`: that is the run that
+  ## states the generation it was built on, which `assertTraceRecordsSupersedable` needs to
+  ## tell a stopped publish's leftover from a record a reader read. Without it a differing
+  ## record is kept, as it always was, and named in `traceRecordsKept`.
+  supersedableKey(key) and (opts.pointerCas or not isTransactionKey(key))
 
 # ---------------------------------------------------------------------------
 # Lease (§2.3): one writer per chain, enforced by an atomic putIfAbsent.
@@ -276,9 +442,11 @@ const leasePrefix = "_leases"
 proc leaseKey*(chain: string): string = leasePrefix / chain & ".lock"
 
 const registryLeaseName* = "registry"
-  ## R4: `_leases/registry.lock` serialises every registry read-merge-write. It is
-  ## a name no chain may take, because chain slugs are lowercase-hyphenated and a
-  ## chain called `registry` would collide with this lease and with nothing else.
+  ## `_leases/registry.lock` serialises every read-merge-write of `sitemap.xml` (S2). It
+  ## has the registry's name because it once held that merge too, which is a
+  ## compare-and-set now (R4). It is a name no chain may take, because chain slugs are
+  ## lowercase-hyphenated and a chain called `registry` would collide with this lease and
+  ## with nothing else.
 
 var leaseHeld*: proc (key: string) {.nimcall.} = nil
 var leaseDropped*: proc (key: string) {.nimcall.} = nil
@@ -309,58 +477,132 @@ proc releaseLease*(store: ObjectStore, chain, writer: string) =
 #   own   the writer id has this writer's unit AND this host's machine id, a pair
 #         only one unit on one host ever writes, and systemd never overlaps a
 #         oneshot with itself;
-#   dead  the holder's boot id is not this boot, or its pid is not alive.
+#   dead  on this unit and host, the holder's pid is gone (`kill(pid, 0)` fails
+#         with ESRCH), whatever boot it ran in; or this boot is known, both
+#         ids record a boot, and the holder's is not this boot.
 #
 # Writer ids that do not parse are never "own". Another writer's lease is never
 # deleted by anything in this module.
+#
+# A boot id is UNKNOWN when this process cannot read its own (a unit with
+# `ProcSubset=pid`, a restricted /proc) or when the lease or this writer's id
+# records an empty one (what an id built from an unreadable boot id carries).
+# An unknown boot never makes a lease dead, and it does not need to for the
+# one proof left: a missing pid is dead in any boot. What it leaves undecided
+# is a LIVE pid, which proves nothing across boots because pids are reused, so
+# that lease is kept and the refusal is named `boot-id-unknown`. This process's
+# own pid is always live.
 
 type WriterId* = object
   unit*, machine*, boot*: string
   pid*: int
 
-proc parseWriterId*(s: string): tuple[id: WriterId, ok: bool] =
-  ## `<unit>@<machine-id>:<boot-id>:<pid>[:<nonce>]`.
+proc parseWriterIdFields(s: string, allowEmptyBoot: bool):
+                        tuple[id: WriterId, ok: bool] =
   let w = s.strip()
   let at = w.rfind('@')
   if at <= 0: return
   let f = w[at + 1 .. ^1].split(':')
-  if f.len < 3 or f[0].len == 0 or f[1].len == 0: return
+  if f.len < 3 or f[0].len == 0: return
+  if f[1].len == 0 and not allowEmptyBoot: return
   var pid = 0
   try: pid = parseInt(f[2]) except ValueError: return
-  if pid <= 0: return
+  # A pid is a positive pid_t: `pidAliveHere` hands it to kill(2), and a value
+  # outside pid_t's range would raise on the conversion instead of answering.
+  if pid <= 0 or pid > int(high(Pid)): return
   (WriterId(unit: w[0 ..< at], machine: f[0], boot: f[1], pid: pid), true)
 
-proc ownDeadLease*(holder, mine: string, currentBoot: string,
+proc parseWriterId*(s: string): tuple[id: WriterId, ok: bool] =
+  ## `<unit>@<machine-id>:<boot-id>:<pid>[:<nonce>]`. Every field but the nonce
+  ## must be present; an empty boot id does not parse, and neither does a pid
+  ## that is not a positive pid_t.
+  parseWriterIdFields(s, allowEmptyBoot = false)
+
+type LeaseVerdict* = enum
+  ## Why a writer may, or may not, delete a lease. The string values are the
+  ## names the CLI reports.
+  lvAbsent = "absent"               ## no lease to recover
+  lvNotOwn = "not-own"              ## another unit's, another host's, or unparseable
+  lvLive = "live"                   ## own, and its process may still be running
+  lvBootUnknown = "boot-id-unknown" ## own unit and host, its pid is alive, and
+                                    ## the boot it ran in cannot be confirmed:
+                                    ## this boot cannot be read, or the lease or
+                                    ## this writer's id records an empty one.
+                                    ## Treated as live
+  lvDead = "dead"                   ## own, and provably dead
+
+proc ownLeaseVerdict*(holder, mine: string, currentBoot: Option[string],
+                      pidAlive: proc (pid: int): bool): LeaseVerdict =
+  ## Pure: judge `holder` (a lease body) against `mine` (this writer's id).
+  ## `currentBoot` is `none` when this process cannot read its boot id.
+  # Parsed allowing an empty boot field: on this unit and host such a lease is
+  # still own, and judged by its pid alone.
+  let (h, hok) = parseWriterIdFields(holder, allowEmptyBoot = true)
+  let (m, mok) = parseWriterIdFields(mine, allowEmptyBoot = true)
+  if not (hok and mok): return lvNotOwn
+  if h.unit != m.unit or h.machine != m.machine: return lvNotOwn
+  let bootKnown = currentBoot.isSome and h.boot.len > 0 and m.boot.len > 0
+  if bootKnown and h.boot != currentBoot.get: return lvDead
+  if h.pid == m.pid: return lvLive        # this very process: not dead
+  if not pidAlive(h.pid): return lvDead   # gone: dead in any boot
+  # Alive. In this boot that is a live holder; across boots it proves nothing.
+  if bootKnown: lvLive else: lvBootUnknown
+
+proc ownDeadLease*(holder, mine: string, currentBoot: Option[string],
                    pidAlive: proc (pid: int): bool): bool =
   ## Pure: is `holder` (a lease body) a lease of `mine`'s unit on `mine`'s host
   ## that provably no longer has a live process behind it?
-  let (h, hok) = parseWriterId(holder)
-  let (m, mok) = parseWriterId(mine)
-  if not (hok and mok): return false
-  if h.unit != m.unit or h.machine != m.machine: return false
-  if h.boot != currentBoot: return true
-  if h.pid == m.pid: return false          # this very process: not dead
-  not pidAlive(h.pid)
+  ownLeaseVerdict(holder, mine, currentBoot, pidAlive) == lvDead
 
 proc pidAliveHere*(pid: int): bool =
   ## `kill(pid, 0)`: alive unless the kernel says there is no such process.
   posix.kill(Pid(pid), 0) == 0 or errno == EPERM
 
-proc currentBootId*(): string =
-  try: readFile("/proc/sys/kernel/random/boot_id").strip() except CatchableError: ""
+const bootIdPath* = "/proc/sys/kernel/random/boot_id"
+
+proc currentBootId*(path = bootIdPath): Option[string] =
+  ## This boot's id, or `none` when it cannot be read (a unit with
+  ## `ProcSubset=pid`, a restricted /proc) or reads empty. `path` exists so a
+  ## test can stand in for an unreadable /proc.
+  let b = try: readFile(path).strip()
+          except CatchableError: ""
+  if b.len > 0: some(b) else: none(string)
+
+proc tryRecoverOwnLease*(store: ObjectStore, name, mine: string,
+                         currentBoot = currentBootId(),
+                         pidAlive: proc (pid: int): bool = pidAliveHere):
+                        tuple[recovered: bool, reason: LeaseVerdict] =
+  ## Delete `_leases/<name>.lock` iff it is `mine`'s own dead lease, and say
+  ## why not otherwise. The read and the delete are not atomic, and need not be:
+  ## the only writer that can create a lease with this unit-and-host prefix is
+  ## this unit, and this unit is the one running.
+  let (data, ok) = store.get(leaseKey(name))
+  if not ok: return (false, lvAbsent)
+  let v = ownLeaseVerdict(data, mine, currentBoot, pidAlive)
+  if v != lvDead: return (false, v)
+  store.del(leaseKey(name))
+  (true, lvDead)
 
 proc recoverOwnLease*(store: ObjectStore, name, mine: string,
                       currentBoot = currentBootId(),
                       pidAlive: proc (pid: int): bool = pidAliveHere): bool =
-  ## Delete `_leases/<name>.lock` iff it is `mine`'s own dead lease. Returns
-  ## whether it did. The read and the delete are not atomic, and need not be: the
-  ## only writer that can create a lease with this unit-and-host prefix is this
-  ## unit, and this unit is the one running.
-  let (data, ok) = store.get(leaseKey(name))
-  if not ok: return false
-  if not ownDeadLease(data, mine, currentBoot, pidAlive): return false
-  store.del(leaseKey(name))
-  true
+  ## `tryRecoverOwnLease`, answering only whether the lease was deleted.
+  tryRecoverOwnLease(store, name, mine, currentBoot, pidAlive).recovered
+
+proc breakStaleLeases*(store: ObjectStore): seq[tuple[key, holder: string]] =
+  ## Delete EVERY lease under `_leases/`, whoever holds it, and return each key with the
+  ## holder it named. This is the operator's "a lease present now is stale" step, for an
+  ## origin that only one serialized workflow writes (its concurrency group runs one
+  ## publish at a time, so a lease left there belongs to a run that was killed). It
+  ## breaks the single-writer guarantee for any writer that is in fact running, which is
+  ## why it is only ever an explicit choice (`blocktracer-publish --break-stale-leases`),
+  ## and it runs only after the run's container scan has passed (`afterScan`), so a run
+  ## the scan refuses deletes nothing (SEC-962).
+  for key in store.list(leasePrefix & "/"):
+    if not key.endsWith(".lock"): continue
+    let (data, ok) = store.get(key)
+    store.del(key)
+    result.add (key, (if ok: data.strip() else: ""))
 
 # ---------------------------------------------------------------------------
 # Tree enumeration.
@@ -392,6 +634,32 @@ proc discoverChains(treeDir: string): seq[string] {.used.} =
     if entry.kind == pcDir: result.add extractFilename(entry.path)
   result.sort()
 
+proc keyBelongs(k, chain: string, treeChains: seq[string]): bool =
+  ## Whether a publish of `chain` carries tree key `k`: `d/{chain}/`, `src/{chain}/`,
+  ## the chain's own entry pages, and every site-level key (see `publishChain`, "AN
+  ## ALLOWLIST DROPPED EIGHT OBJECTS SILENTLY").
+  if k.startsWith("d/"): return k.startsWith("d/" & chain & "/")
+  # Source bundles are filed per chain under /src/{chain}/ (Source-Resolution
+  # §5). Without this, a manifest's `sourceBundles` recommendation is published
+  # while the bundle it names never is, and the debugger steps through code it
+  # cannot display.
+  if k.startsWith("src/"): return k.startsWith("src/" & chain & "/")
+  let seg = k.split('/')[0]
+  if seg in treeChains: return seg == chain          # some chain's entry pages
+  return true                                        # site-level: every chain carries it
+
+proc servedKeysOfRun*(treeDir: string, chains: seq[string]): seq[string] =
+  ## Every tree key a publish of `chains` from `treeDir` uploads, skips, compares or
+  ## rewrites: the union of each chain's cycle (`keyBelongs`), less `sitemap.xml`, which
+  ## is merged from the store and never uploaded. Sorted.
+  let treeChains = discoverChains(treeDir)
+  for k in enumerateTree(treeDir):
+    if k == "sitemap.xml": continue
+    for c in chains:
+      if keyBelongs(k, c, treeChains):
+        result.add k
+        break
+
 # ---------------------------------------------------------------------------
 # The registry merge (Publishing-And-Caching §2.5, R1–R5).
 # ---------------------------------------------------------------------------
@@ -407,7 +675,9 @@ proc discoverChains(treeDir: string): seq[string] {.used.} =
 #       because adding a slug is promotion (Deployment-And-Operations §6c.3)
 #   R3  the stored default recorder pin is KEPT and `recorders` is unioned; a
 #       tree whose traced rows rely on a different default is refused
-#   R4  read-merge-write happens under `_leases/registry.lock`
+#   R4  the merge is written only while the stored registry is the one it was made from
+#       (a compare-and-set, tried again on a loss). No lease: a dead holder of one may not
+#       stop the other chains
 #   R5  the publish carries no whole-site object the render pack did not declare
 #
 # A merge that changes nothing is not written.
@@ -452,6 +722,45 @@ proc unrecordedTracedRows*(treeDir, chain: string, limit = 5): seq[string] =
     if walk(j):
       result.add path.relativePath(treeDir)
       if result.len >= limit: return
+
+proc traceSchemaConflict*(stored, tree: JsonNode, chain: string): string =
+  ## R6. "" when `tree`'s row for `chain` addresses its traces under the stored
+  ## row's `traceSchema` (or either side states none); otherwise the refusal,
+  ## naming both.
+  let s = stored{"chains"}{chain}{"traceSchema"}.getStr
+  let t = tree{"chains"}{chain}{"traceSchema"}.getStr
+  if s.len == 0 or t.len == 0 or s == t: return ""
+  "R6: chain '" & chain & "' is registered with traceSchema '" & s & "' and this " &
+    "tree addresses its traces under '" & t & "'. Pages and clients derive every " &
+    "trace address from the registered schema, so these containers would be " &
+    "published where nothing looks for them, and a merge would strand every trace " &
+    "already published under '" & s & "'. Label the producer from its containers' " &
+    "own header (the schema the bytes are), or move the chain to the new schema " &
+    "deliberately, with its published traces."
+
+proc assertTraceSchemaAgreesWithStore*(store: ObjectStore, treeDir, chain: string,
+                                       keys: seq[string]) =
+  ## R6 against the store. FAILS CLOSED: a stored registry the store did not answer for, or
+  ## that does not parse, refuses the publish, because "could not check" is not "agrees".
+  ## An ABSENT registry has no row to disagree with.
+  let treeReg = treeRegistryRel(treeDir)
+  if treeReg.len == 0 or not keys.anyIt(it.startsWith("t/")): return
+  let (data, outcome) = store.fetch(treeReg)
+  case outcome
+  of foAbsent: return
+  of foUnreadable:
+    raise newException(PublishError,
+      "R6: cannot read the stored " & treeReg & ", so this tree's traceSchema cannot be " &
+      "checked against the registered one; refusing rather than publishing traces that " &
+      "may be addressed where nothing looks")
+  of foFound:
+    var stored: JsonNode
+    try: stored = parseJson(data)
+    except JsonParsingError as e:
+      raise newException(PublishError,
+        "R6: the stored " & treeReg & " does not parse (" & e.msg & "); refusing")
+    let why = traceSchemaConflict(stored, parseJson(readFile(treeDir / treeReg)), chain)
+    if why.len > 0: raise newException(PublishError, why)
 
 proc mergeRegistryRows*(stored, tree: JsonNode, chains: seq[string],
                         allowNewChain: bool,
@@ -530,19 +839,19 @@ proc assertMergedPublishIsScoped*(treeDir: string, chains, declared: seq[string]
       extra[0 ..< min(5, extra.len)].join(", ") & ". A one-chain tree's whole-site " &
       "objects were built without the other chains and would overwrite theirs.")
 
-proc mergeRegistryUnderLease(store: ObjectStore, treeDir, rel: string,
-                             chains: seq[string], opts: PublishOptions,
-                             res: var PublishResult) =
-  ## R4. The lease is taken, the store re-read, the merge redone against what is
-  ## there NOW, and the result written only if it differs.
-  if not store.putIfAbsent(leaseKey(registryLeaseName), opts.writer & "\n"):
-    raise newException(PublishError,
-      "registry lease " & leaseKey(registryLeaseName) & " is held by another " &
-      "writer; refusing to write the registry outside it (R4). Retry next tick.")
-  if leaseHeld != nil: leaseHeld(leaseKey(registryLeaseName))
-  try:
-    let tree = parseJson(readFile(treeDir / rel))
-    let (data, outcome) = store.fetch(rel)
+proc mergeRegistryUnderCas*(store: ObjectStore, treeDir, rel: string,
+                            chains: seq[string], opts: PublishOptions,
+                            res: var PublishResult, tries = 5) =
+  ## R4. The store is read, the merge redone against what is there NOW, and the result
+  ## written only while nobody changed the registry since that read, and only if it differs.
+  ## NO LEASE: a holder that was killed would keep every other chain from publishing until
+  ## its own unit ran again. Beaten in every try, the publish is refused before the switch,
+  ## and the same tree may be offered again (`PublishRetryError`).
+  var r = initRand(getCurrentProcessId() + int(epochTime() * 1000))
+  let tree = parseJson(readFile(treeDir / rel))
+  for attempt in 1 .. tries:
+    let (data, outcome, etag) = store.fetchTagged(rel)
+    var settled = false
     case outcome
     of foUnreadable:
       raise newException(PublishError, "cannot read " & rel & "; refusing to merge")
@@ -551,8 +860,8 @@ proc mergeRegistryUnderLease(store: ObjectStore, treeDir, rel: string,
         raise newException(PublishError,
           "R2: the store holds no " & rel & ", so every chain in this publish would " &
           "be new; pass --allow-new-chain on the run that is that decision.")
-      store.put(rel, readFile(treeDir / rel))
-      res.registryWritten = true
+      settled = store.putIfAbsent(rel, readFile(treeDir / rel))
+      res.registryWritten = settled
     of foFound:
       let stored = parseJson(data)
       let merged = mergeRegistryRows(stored, tree, chains, opts.allowNewChain,
@@ -563,13 +872,293 @@ proc mergeRegistryUnderLease(store: ObjectStore, treeDir, rel: string,
         for name, _ in storedChains.pairs:
           if merged{"chains"}{name} == nil:
             raise newException(PublishError, "merge dropped chain " & name)
-      if merged != stored:
-        store.put(rel, pretty(merged) & "\n")
-        res.registryWritten = true
-    res.registryMerged = true
-    res.pointersWritten.add rel
+      if merged == stored: settled = true
+      else:
+        settled = store.putIfMatch(rel, pretty(merged) & "\n", etag)
+        res.registryWritten = settled
+    if settled:
+      res.registryMerged = true
+      res.pointersWritten.add rel
+      return
+    if attempt < tries: sleep(200 + r.rand(800))
+  raise newException(PublishRetryError, "R4: another publish changed " & rel & " during each of " &
+    $tries & " tries; nothing was switched")
+
+# ---------------------------------------------------------------------------
+# The hash index's descriptor: one object that every chain's publish changes.
+# ---------------------------------------------------------------------------
+#
+# `idx/hash/meta.json` names the index's base and the layers that publishes added
+# (`client/src/hash_index.addIndexLayer`). A pack builds it from the stored one, minutes
+# before the publish. Written as it is, it would drop a layer that another chain's publish
+# added meanwhile, and search would not find that chain's newest transactions. So a merged
+# publish reads the stored descriptor again, replaces only its own chain's layers in it, and
+# writes it only while nobody changed it since that read (`putIfMatch`).
+#
+# An index that is not written is not made good by a later pack, which starts from the stored
+# descriptor. So a run that could not write it, for a reason that can pass, publishes its
+# pages, tries once more at its end, and then asks to be run again (`PublishRaceError`).
+#
+# A tree that carries BASE parts (a whole-site release, `--rebuild-hash-index`) replaces the
+# whole index on purpose, and its descriptor is written as it is. The caller has to say so: a
+# merged publish carries only the whole-site keys it was given with `--declared-globals` (R5),
+# and a pack never declares a base part, so a tick whose tree held one is refused.
+
+const hashIndexDescriptor* = "idx/hash/meta.json"
+
+func isHashIndexBasePart(k: string): bool =
+  ## `idx/hash/{format}/{prefix}.bin`; a layer's part has one segment more.
+  k.startsWith("idx/hash/") and k.endsWith(".bin") and k.count('/') == 3
+
+proc mergeHashIndexDescriptor*(stored, tree: JsonNode, chain: string): JsonNode =
+  ## `stored`, with the layers of `chain` replaced by those `tree` names, in every format both
+  ## know. The base and the layers of every other chain, or of none, stay as stored.
+  proc withLayers(node, ours: JsonNode): JsonNode =
+    if node{"prefixLen"} != ours{"prefixLen"}:
+      raise newException(PublishError, "the stored " & hashIndexDescriptor &
+        " has another prefixLen than this tree's layers")
+    result = node.copy()
+    var layers = newJArray()
+    let mine = ours{"deltas"}.getElems.filterIt(it{"chain"}.getStr == chain)
+    for d in node{"deltas"}.getElems:
+      if d{"chain"}.getStr != chain or d in mine: layers.add d
+    for d in mine:
+      if d notin layers.getElems: layers.add d
+    if layers.len > 0 or node.hasKey("deltas"): result["deltas"] = layers
+  if stored.kind != JObject or stored{"indexVersion"} != tree{"indexVersion"}:
+    raise newException(PublishError, "the stored " & hashIndexDescriptor &
+      " is of another format than this tree's")
+  result = withLayers(stored, tree)
+  if stored{"versions"} != nil:
+    var versions = newJArray()
+    for v in stored{"versions"}.getElems:
+      let ours = tree{"versions"}.getElems.filterIt(it{"version"} == v{"version"})
+      if ours.len != 1:
+        raise newException(PublishError, "the stored " & hashIndexDescriptor & " names format " &
+          v{"version"}.getStr & ", for which this tree has no layers")
+      versions.add withLayers(v, ours[0])
+    result["versions"] = versions
+
+proc mergeHashIndexUnderCas*(store: ObjectStore, treeDir, chain: string,
+                             res: var PublishResult, tries = 5) =
+  ## Bounded, and never raises: an index that cannot be written must not keep the chain's
+  ## pages back. What went wrong is said on stderr and in `hashIndexNotWritten`.
+  ## `hashIndexRetry` tells the two kinds apart: a store that failed or other publishes that
+  ## were quicker can go better next time; a descriptor that is damaged or of another format
+  ## cannot, and is left alone.
+  var r = initRand(getCurrentProcessId() + int(epochTime() * 1000))
+  var why = ""
+  res.hashIndexRetry = false
+  try:
+    let text = readFile(treeDir / hashIndexDescriptor)
+    let tree = parseJson(text)
+    for attempt in 1 .. tries:
+      var written = false
+      var stored: JsonNode
+      var tag = ""
+      var absent = false
+      try:
+        let (data, outcome, etag) = store.fetchTagged(hashIndexDescriptor)
+        tag = etag
+        case outcome
+        of foUnreadable: why = "the store did not answer for it"
+        of foAbsent: absent = true
+        of foFound: stored = parseJson(data)
+      except JsonParsingError: raise
+      except CatchableError as e: why = e.msg
+      if absent or stored != nil:
+        let merged = (if absent: tree else: mergeHashIndexDescriptor(stored, tree, chain))
+        if stored != nil and merged == stored:   # also a write that did land, though it failed here
+          res.hashIndexMerged = true
+          res.hashIndexNotWritten = ""
+          return
+        try:
+          written = (if absent: store.putIfAbsent(hashIndexDescriptor, text)
+                     else: store.putIfMatch(hashIndexDescriptor, pretty(merged), tag))
+          why = "another publish changed it during each of " & $attempt & " tries"
+        except CatchableError as e: why = e.msg
+      if written:
+        res.hashIndexMerged = true
+        res.hashIndexWritten = true
+        res.hashIndexNotWritten = ""
+        res.pointersWritten.add hashIndexDescriptor
+        return
+      if attempt < tries: sleep(100 + r.rand(400))
+    res.hashIndexRetry = true
+  except CatchableError as e: why = e.msg
+  res.hashIndexNotWritten = why
+  stderr.writeLine "hash index: ", hashIndexDescriptor, " NOT WRITTEN (", why, "). The pages of '",
+    chain, "' are published all the same; search does not find what this publish added."
+
+# ---------------------------------------------------------------------------
+# The sitemap index (Publishing-And-Caching §2.5, S1): a merged pointer, like the registry.
+# ---------------------------------------------------------------------------
+#
+# `sitemap.xml` is ONE global object over every chain's parts (`sitemap/site.xml`,
+# `sitemap/{chain}/lists.xml`, `…/e{epoch}.xml`, `…/a{c}.xml`). A tree holds one chain's
+# parts, so an index built from a tree names one chain, and uploading it would drop the
+# others' parts from search. So the tree's own `sitemap.xml` is NEVER uploaded; the index
+# is built here, from the STORE's parts plus this tree's, under a lease of its own:
+#
+#   S1  every part this tree carries is at most 50,000 URLs and 50 MB (the protocol's cap);
+#       refused before anything is uploaded
+#   S2  read-merge-write under `_leases/registry.lock`: the merge lists the parts in the store
+#       and reads the index, and no single object's tag covers both. A dead holder only defers
+#       the sitemap (S7), never a chain
+#   S3  the index names every part the stored index named; one it named that the store no
+#       longer holds is refused, never silently dropped
+#   S4  every part the index names is in the store (listed after this publish's uploads)
+#   S5  a stored single-urlset sitemap.xml (the pre-S1 format) is replaced by the index
+#   S6  a merge that changes nothing is not written
+#   S7  the merge runs AFTER the chain's pointer flip; a busy lease is retried (3 tries, jittered),
+#       and a merge still refused is DEFERRED, never a failed chain publish (the next tick retries)
+#   S8  a part an operator FORGOT (a logged tombstone, `forgetSitemapPart`) is left out of the
+#       index and never refused for being missing: the way out of S3 for a lost or demoted part
+#   S9  sitemap.xml and every part are uploaded Cache-Control "public, max-age=300,
+#       stale-while-revalidate=86400": mutable and short, never immutable (§2.9)
+
+type SitemapLeaseBusy* = object of PublishError
+
+const sitemapTombstonePrefix* = "sitemap/_forgotten/"
+
+proc forgetSitemapPart*(store: ObjectStore, part, reason, writer: string) =
+  ## S8. The operator's explicit, logged step for a part that is lost, or deleted on purpose
+  ## (a demoted chain): a tombstone the merge honours. It deletes nothing.
+  if not (part.startsWith("sitemap/") and part.endsWith(".xml")) or ".." in part or
+     part.startsWith(sitemapTombstonePrefix):
+    raise newException(PublishError, "forget: '" & part & "' is not a sitemap part key")
+  if reason.strip.len == 0:
+    raise newException(PublishError, "forget: a reason is required; it is the record")
+  let body = $(%*{"format": "blocktracer/sitemap-forget@1", "part": part, "reason": reason,
+                  "writer": writer, "at": $now().utc})
+  store.put(sitemapTombstonePrefix & part & ".json", body & "\n")
+  stderr.writeLine "sitemap: FORGOT ", part, " (", reason, ") by ", writer
+
+const sitemapPartMaxUrls* = 50_000
+const sitemapPartMaxBytes* = 50 * 1024 * 1024
+
+func isSitemapPart*(k: string): bool =
+  k.startsWith("sitemap/") and k.endsWith(".xml")
+
+func sitemapLocs*(xml: string): seq[string] =
+  ## Every `<loc>` value, in order.
+  var i = 0
+  while true:
+    let a = xml.find("<loc>", i)
+    if a < 0: break
+    let b = xml.find("</loc>", a)
+    if b < 0: break
+    result.add xml[a + 5 ..< b].strip
+    i = b + 6
+
+func sitemapPartProblem*(key, xml: string): string =
+  ## S1. "" when the part is within the protocol's limits.
+  if xml.len > sitemapPartMaxBytes:
+    return "S1: sitemap part " & key & " is " & $xml.len & " bytes, over the protocol's " &
+      $sitemapPartMaxBytes
+  let n = xml.count("<url>")
+  if n > sitemapPartMaxUrls:
+    return "S1: sitemap part " & key & " names " & $n & " URLs, over the protocol's " &
+      $sitemapPartMaxUrls & "; split it"
+  ""
+
+func siteOriginOf*(xml: string): string =
+  ## `scheme://host` of the first `<loc>` (a part's pages are on the site's own origin).
+  let locs = sitemapLocs(xml)
+  if locs.len == 0: return ""
+  let u = locs[0]
+  let s = u.find("://")
+  if s < 0: return ""
+  let e = u.find('/', s + 3)
+  if e < 0: u else: u[0 ..< e]
+
+func sitemapIndexXml*(origin: string, parts: seq[string]): string =
+  result = "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+  result.add "<sitemapindex xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n"
+  for p in parts:
+    result.add "  <sitemap><loc>" & origin & "/" & p & "</loc></sitemap>\n"
+  result.add "</sitemapindex>\n"
+
+proc mergeSitemapIndexUnderLease*(store: ObjectStore, treeDir: string, treeParts: seq[string],
+                                  writer: string, res: var PublishResult) =
+  ## S2–S6. `treeParts` are already uploaded and confirmed.
+  var origin = ""
+  for p in treeParts:
+    origin = siteOriginOf(readFile(treeDir / p))
+    if origin.len > 0: break
+  if origin.len == 0:
+    raise newException(PublishError, "sitemap: no part this tree carries names a page, so " &
+      "the site origin for the index is unknown; refusing to write sitemap.xml")
+  if not store.putIfAbsent(leaseKey(registryLeaseName), writer & "\n"):
+    raise newException(SitemapLeaseBusy,
+      "registry lease " & leaseKey(registryLeaseName) & " is held by another writer; " &
+      "refusing to write sitemap.xml outside it (S2). Retry next tick.")
+  if leaseHeld != nil: leaseHeld(leaseKey(registryLeaseName))
+  try:
+    var forgotten = initHashSet[string]()
+    var inStore = initHashSet[string]()
+    for k in store.list("sitemap/"):
+      if k.startsWith(sitemapTombstonePrefix) and k.endsWith(".xml.json"):
+        forgotten.incl k[sitemapTombstonePrefix.len ..< k.len - ".json".len]
+      elif isSitemapPart(k) and not k.startsWith(sitemapTombstonePrefix):
+        inStore.incl k
+    for f in forgotten: inStore.excl f                      # S8
+    for p in treeParts:
+      if p in forgotten: continue
+      if p notin inStore:
+        raise newException(PublishError, "S4: sitemap part " & p & " was uploaded and the " &
+          "store does not list it; refusing to name it in sitemap.xml")
+    let (data, outcome) = store.fetch("sitemap.xml")
+    var named: seq[string]
+    case outcome
+    of foUnreadable:
+      raise newException(PublishError, "cannot read sitemap.xml; refusing to merge (S2)")
+    of foAbsent: discard
+    of foFound:
+      if "<sitemapindex" in data:
+        for loc in sitemapLocs(data):
+          let i = loc.find("/sitemap/")
+          if i < 0:
+            raise newException(PublishError, "S3: the stored sitemap.xml names " & loc &
+              ", which is not a sitemap part; refusing to rewrite it")
+          named.add loc[i + 1 .. ^1]
+      else:
+        res.sitemapLegacyReplaced = true             # S5
+    for p in named:
+      if p notin inStore and p notin forgotten:
+        raise newException(PublishError, "S3: the stored sitemap.xml names " & p & ", and " &
+          "the store does not hold it; refusing to drop it silently or to name a missing part")
+    var parts = toSeq(inStore)
+    parts.sort()
+    let merged = sitemapIndexXml(origin, parts)
+    res.sitemapIndexParts = parts.len
+    if outcome != foFound or merged != data:          # S6
+      let tmp = getTempDir() / "bt-sitemap-index-" & $getCurrentProcessId() & ".xml"
+      writeFile(tmp, merged)
+      defer: removeFile(tmp)
+      store.putMany(@[BulkItem(key: "sitemap.xml", srcPath: tmp)])
+      res.sitemapIndexWritten = true
+      res.pointersWritten.add "sitemap.xml"
   finally:
-    releaseLease(store, registryLeaseName, opts.writer)
+    releaseLease(store, registryLeaseName, writer)
+
+proc mergeSitemapIndexAfterFlip*(store: ObjectStore, treeDir: string, treeParts: seq[string],
+                                 writer: string, res: var PublishResult, tries = 3) =
+  ## S7. Retries a busy lease with jitter; any refusal left is DEFERRED, never raised: the
+  ## chain's pointer has already flipped, and the next tick merges again.
+  var r = initRand(getCurrentProcessId() + int(epochTime() * 1000))
+  for attempt in 1 .. tries:
+    try:
+      mergeSitemapIndexUnderLease(store, treeDir, treeParts, writer, res)
+      res.sitemapIndexDeferred = ""
+      return
+    except SitemapLeaseBusy as e:
+      res.sitemapIndexDeferred = e.msg
+      if attempt < tries: sleep(500 + r.rand(1500))
+    except PublishError as e:
+      res.sitemapIndexDeferred = e.msg
+      break
+  stderr.writeLine "sitemap: index merge DEFERRED to the next tick: ", res.sitemapIndexDeferred
 
 # ---------------------------------------------------------------------------
 # Scoped listing: the store is listed under the prefixes this publish touches,
@@ -672,12 +1261,667 @@ proc storedIsAhead*(stored, ours: string): bool =
     if chain in o and h > o[chain]: return true
   false
 
-proc publishChain*(store: ObjectStore, treeDir, chain: string,
-                   opts: PublishOptions, done: var HashSet[string]): PublishResult =
+proc chainJudgedBySourceDisplay*(treeDir, chain: string): bool =
+  ## Whether the source-display rule judges `chain`, from its slug and the recorder
+  ## its row in the tree's registry pins (`source_display.sourceDisplayInScope`).
+  var recorder = ""
+  let rel = treeRegistryRel(treeDir)
+  if rel.len > 0:
+    try:
+      let row = parseJson(readFile(treeDir / rel)){"chains"}{chain}
+      if row != nil: recorder = row{"recorder"}{"id"}.getStr
+    except CatchableError: discard
+  sourceDisplayInScope(chain, recorder, [])
+
+proc treeGenerationIsSynthetic(treeDir, chain: string): bool =
+  ## Whether the tree's generation for `chain` declares itself synthetic, half of
+  ## the demo fixture exemption (`source_display.isSyntheticFixtureBundle`).
+  try:
+    let gen = parseJson(readFile(treeDir / "d" / chain / "current.json")){"generation"}.getStr
+    let summary = parseJson(readFile(treeDir / "d" / chain / "g" / gen / "summary.json"))
+    summary{"provenance"}{"kind"}.getStr == "synthetic"
+  except CatchableError: false
+
+proc storeReader(store: ObjectStore): PublishedRead =
+  ## `source_display.PublishedRead` over an object store.
+  result = proc (rel: string): tuple[found: bool, node: JsonNode, error: string,
+                                     data: string] =
+    let (data, outcome) = store.fetch(rel)
+    case outcome
+    of foAbsent: (false, nil, "", "")
+    of foUnreadable: (true, nil, rel & " could not be read from the origin", "")
+    of foFound:
+      try: (true, parseJson(data), "", data)
+      except CatchableError: (true, nil, rel & " is not JSON", data)
+
+type ServedCheck* = object
+  present*: bool   ## whether the origin serves `d/{chain}/current.json`
+  etag*: string    ## its ETag as the check read it, the switch's compare value
+
+proc checkServedPointers*(store: ObjectStore, treeDir, chain: string): ServedCheck =
+  ## THE DEPLOY-TIME CHECK (Static-Site-Architecture.md §2.1a). Reads the chain's
+  ## `current.json` with its ETag, which is what the switch compares against, and
+  ## then every `/src/{chain}/{codeHash}/current.json` the origin serves. Where the
+  ## source-display rule judges the chain, the publish fails, naming each, on a
+  ## pointer that is malformed or unreadable, an admitted pointer the one admission
+  ## function does not admit (its bundle missing, another class's, or without an
+  ## admissible binding), and a pointer for a class this generation judges (one its
+  ## tree writes) that differs from the one it wrote.
+  let ck = "d" / chain / "current.json"
+  let (_, outcome, etag) = store.fetchTagged(ck)
+  case outcome
+  of foUnreadable:
+    raise newException(PublishError, "cannot read " & ck & " with its ETag; the " &
+      "switch must be conditional, so nothing is switched")
+  of foAbsent: result = ServedCheck(present: false)
+  of foFound: result = ServedCheck(present: true, etag: etag)
+  if not chainJudgedBySourceDisplay(treeDir, chain): return
+  let synthetic = treeGenerationIsSynthetic(treeDir, chain)
+  let read = storeReader(store)
+  var findings: seq[string]
+  var served = store.list("src/" & chain & "/")
+  served.sort()
+  for key in served:
+    let parts = key.split('/')
+    if parts.len != 4 or parts[3] != "current.json": continue
+    let codeHash = parts[2]
+    let pr = read(key)
+    if pr.found and pr.error.len > 0:
+      findings.add key & ": " & pr.error
+      continue
+    let p = readSourcePointer((if pr.found: pr.node else: nil), chain, codeHash)
+    case p.kind
+    of pkRefused:
+      findings.add key & ": " & p.why
+      continue
+    of pkNames:
+      let a = admissionOf(chain, codeHash, true, synthetic, read)
+      if not a.admitted:
+        findings.add key & ": the admitted pointer's bundle is not admitted: " &
+          (if a.error.len > 0: a.error else: a.why)
+    of pkAbsent, pkWithheld: discard
+    if fileExists(treeDir / key):
+      var wrote: JsonNode
+      try: wrote = parseJson(readFile(treeDir / key))
+      except CatchableError: wrote = nil
+      if wrote == nil or pr.node != wrote:
+        findings.add key & ": the generation judges this class and the origin " &
+          "serves a pointer that differs from the one it wrote"
+  if findings.len > 0:
+    raise newException(PublishError, "the served source pointers of chain '" & chain &
+      "' fail the deploy-time check, so the chain is not switched: " &
+      findings.join("; "))
+
+# ---------------------------------------------------------------------------
+# THE SERVED-TREE GATES THE PUBLISH RUNS BEFORE THE SWITCH (SEC-962; Static-Site-
+# Architecture.md §2.1a). `tools/chain/check-served-trees.mjs` runs the same two rules
+# over a staged copy of the origin before an upload; these run inside the publish,
+# against the store itself, so a publish cannot switch a chain without them.
+#
+#  * THE GENERATION GATE: where the source-display rule judges the chain, the
+#    generation the switch makes current states `sourceDecision: "class-decision@1"`
+#    in its `summary.json`, and so does every generation its root reads shards from.
+#    A delta inherits the marker only from a marked base.
+#  * THE DROP CHECK: a class whose served pointer named a bundle when the publish
+#    began (it was shown at source level) and that the store, as the switch would
+#    leave it, no longer admits through the one admission function is a drop; it
+#    fails unless the reviewed allow-list names it. The pointer is the published
+#    decision (every reader decides from it alone), so it is what "was shown" means.
+# ---------------------------------------------------------------------------
+
+const DropsFormat* = "blocktracer/source-display-drops@1"
+const committedDropsJson = staticRead("../../../tools/chain/source-display-drops.json")
+
+proc dropsFindings*(doc: JsonNode): seq[string] =
+  ## The shape of `tools/chain/source-display-drops.json`: the format, and a
+  ## `drops` list whose every entry names a `chain`, a `codeHash`, a non-empty
+  ## `reason` and a `review` with a non-empty `by` and one or more `{id, date}`
+  ## records, each with its own ISO date (the trust table's review shape).
+  if doc == nil or doc.kind != JObject:
+    return @["the allow-list is not a JSON object"]
+  if doc{"format"}.getStr != DropsFormat:
+    result.add "the allow-list states format '" & doc{"format"}.getStr & "', not " & DropsFormat
+  let drops = doc{"drops"}
+  if drops == nil or drops.kind != JArray:
+    result.add "`drops` is not a list"
+    return
+  for i, e in drops.getElems:
+    let at = "drops[" & $i & "]"
+    if e.kind != JObject:
+      result.add at & " is not an object"
+      continue
+    for k in ["chain", "codeHash", "reason"]:
+      if e{k}.getStr.strip.len == 0: result.add at & " states no `" & k & "`"
+    let r = e{"review"}
+    if r == nil or r.kind != JObject or r{"by"}.getStr.strip.len == 0:
+      result.add at & " carries no `review` stating `by`"
+      continue
+    let recs = r{"record"}
+    var ok = recs != nil and recs.kind == JArray and recs.len > 0
+    if ok:
+      for x in recs:
+        if x.kind != JObject or x{"id"}.getStr.strip.len == 0 or
+           x{"date"} == nil or x{"date"}.kind != JString or not isIsoDate(x{"date"}.getStr):
+          ok = false
+    if not ok:
+      result.add at & " carries no `record` list of `{id, date}` records with ISO dates"
+
+proc allowedDrops*(doc: JsonNode): HashSet[string] =
+  ## The `chain/codeHash` keys an allow-list of the right shape names.
+  result = initHashSet[string]()
+  if doc != nil and doc.kind == JObject and doc{"drops"} != nil and doc{"drops"}.kind == JArray:
+    for e in doc{"drops"}.getElems:
+      if e.kind == JObject: result.incl e{"chain"}.getStr & "/" & e{"codeHash"}.getStr
+
+proc droppedClassFindings*(chain: string, before: OrderedTable[string, string],
+                           synthetic: bool, read: PublishedRead,
+                           allowed: HashSet[string]): seq[tuple[cls, where, what: string]] =
+  ## THE DROP RULE, the one implementation the publish and the served-trees check
+  ## share: every class of `before` (class -> where it was shown) that the tree read
+  ## through `read` no longer admits, and that `allowed` does not list.
+  for cls, where in before:
+    let a = admissionOf(chain, cls, true, synthetic, read)
+    if a.admitted: continue
+    if (chain & "/" & cls) in allowed: continue
+    result.add (cls, where, "class '" & cls & "' was shown at source level and " &
+      "the current decision shows it at the bytecode level (" &
+      (if a.error.len > 0: a.error else: a.why) & "); it is not in " &
+      "tools/chain/source-display-drops.json")
+
+proc servedShownClasses*(store: ObjectStore, chain: string): OrderedTable[string, string] =
+  ## The classes of `chain` whose served pointer names a bundle (not absent, not a
+  ## withdrawal, not malformed), each with its pointer key: what the origin shows at
+  ## source level now.
+  result = initOrderedTable[string, string]()
+  var served = store.list("src/" & chain & "/")
+  served.sort()
+  for key in served:
+    let parts = key.split('/')
+    if parts.len != 4 or parts[3] != "current.json": continue
+    let (data, outcome) = store.fetch(key)
+    if outcome != foFound: continue
+    var node: JsonNode
+    try: node = parseJson(data)
+    except CatchableError: continue
+    if readSourcePointer(node, chain, parts[2]).kind == pkNames:
+      result[parts[2]] = key
+
+proc generationsReadByRoot*(root: JsonNode, chain: string): seq[string] =
+  ## The generations a generation root reads shards from, by the `d/{chain}/g/{gen}/`
+  ## paths it lists (`check-served-trees.mjs` `generationsReadBy`).
+  let prefix = "d/" & chain & "/g/"
+  var gens = initHashSet[string]()
+  proc walk(v: JsonNode) =
+    case v.kind
+    of JString:
+      let s = v.getStr
+      let i = s.find(prefix)
+      if i >= 0:
+        let g = s[i + prefix.len .. ^1].split('/')[0]
+        if g.len > 0: gens.incl g
+    of JArray:
+      for x in v: walk(x)
+    of JObject:
+      for _, x in v: walk(x)
+    else: discard
+  if root != nil: walk(root)
+  for g in gens: result.add g
+  result.sort()
+
+proc generationGateFindings*(store: ObjectStore, treeDir, chain: string): seq[string] =
+  ## THE GENERATION GATE (see above): where the rule judges `chain`, the tree's
+  ## generation and every generation its root reads state the marker. A generation
+  ## the tree carries is read from the tree, any other from the store.
+  if not chainJudgedBySourceDisplay(treeDir, chain): return
+  var gen = ""
+  try: gen = parseJson(readFile(treeDir / "d" / chain / "current.json")){"generation"}.getStr
+  except CatchableError: discard
+  if gen.len == 0:
+    return @["the tree names no generation of " & chain & " in d/" & chain & "/current.json"]
+  proc summaryOf(g: string): tuple[found: bool, node: JsonNode] =
+    let rel = "d" / chain / "g" / g / "summary.json"
+    if fileExists(treeDir / rel):
+      try: return (true, parseJson(readFile(treeDir / rel)))
+      except CatchableError: return (true, nil)
+    let (data, outcome) = store.fetch(rel)
+    if outcome != foFound: return (false, nil)
+    try: (true, parseJson(data)) except CatchableError: (true, nil)
+  var root: JsonNode = nil
+  try: root = parseJson(readFile(treeDir / "d" / chain / "g" / gen / "root.json"))
+  except CatchableError:
+    result.add "d/" & chain & "/g/" & gen & "/root.json cannot be read from the tree"
+  var gens = @[gen]
+  for g in generationsReadByRoot(root, chain):
+    if g notin gens: gens.add g
+  for g in gens:
+    let (found, s) = summaryOf(g)
+    if not found or s == nil:
+      result.add "d/" & chain & "/g/" & g & "/summary.json cannot be read"
+    elif s.kind != JObject or s{"sourceDecision"}.getStr != SourceDecisionRule:
+      result.add "generation " & gen & " of " & chain &
+        (if g == gen: "" else: ", which reads generation " & g & ",") &
+        " is unmarked: d/" & chain & "/g/" & g & "/summary.json does not state " &
+        "sourceDecision \"" & SourceDecisionRule & "\""
+
+# ---------------------------------------------------------------------------
+# THE PUBLISH RUNS ONLY BEHIND THE CONTAINER SCAN OF ITS OWN GENERATION (SEC-962;
+# Static-Site-Architecture.md §2.1a, "The publish runs the container scan itself").
+#
+# A publish writes NOTHING unless the container scan PASSED, once per run and before the
+# first lease, upload, pointer, registry merge or withdrawal (`assertRunScanned`), over
+# every key the run serves (`servedKeysOfRun`), whether or not a chain of the run
+# switches; and for each chain that switches, for exactly the generation it switches
+# to: every served trace container decoded and judged as the served-tree check judges
+# it (the per-class decision, the private-path patterns and the
+# upstream allow-list, the withheld-execution rules). The decoder is the pinned
+# trace-format library (`verify/container_scan`). `blocktracer-publish` runs it IN
+# PROCESS (`PublishOptions.containerScanner`, `verify/publish_scan`), and a verdict
+# it is given is checked in addition. A library caller without a scanner must hand a
+# passing verdict BOUND to the generation it switches to. The verdict is
+# the document `tools/chain/check-served-trees.mjs --verdict-out FILE` writes from
+# the one run of that check (the upload tree laid over a staged copy of the live
+# origin), and it binds in four ways, each checked here before the switch:
+#
+#  * the generation: it names, for this chain, the generation id this publish makes
+#    current. A verdict for another generation, or a "recent pass", is not one;
+#  * the bytes: every container this cycle serves from the tree is listed with the
+#    sha256 of the bytes the scan judged, so a container changed after the scan, or
+#    one the scan never saw, refuses the switch even under the right id;
+#  * the inputs: it states the sha256 of the private-path patterns and of the
+#    upstream allow-list it ran under, and they must be the ones this publish holds
+#    (the committed files unless the options name others); a verdict reached under
+#    weaker patterns or a wider allow-list, or one that names none, is not one;
+#  * the outcome: it states `pass` with no finding. A failing verdict refuses the
+#    switch naming its findings.
+#
+# A workflow step that runs the same check does not replace this: the publish itself
+# refuses. Nothing here is cached: the verdict is read and judged on every switch.
+# ---------------------------------------------------------------------------
+
+const ContainerScanVerdictFormat* = "blocktracer/container-scan-verdict@1"
+const committedPatternsJson = staticRead("../../../tools/chain/private-path-patterns.json")
+const committedAllowlistJson = staticRead("../../../tools/chain/private-path-allowlist.json")
+
+proc committedScanInputsSha256*(): tuple[patterns, allowlist: string] =
+  ## The sha256 of the committed private-path patterns and upstream allow-list, the
+  ## inputs a verdict must name when the options name no others.
+  (sha256Hex(committedPatternsJson), sha256Hex(committedAllowlistJson))
+
+proc containerDigest*(bytes: string): string =
+  ## How a verdict names a container's bytes: `sha256:` and 64 lowercase hex digits.
+  "sha256:" & sha256Hex(bytes)
+
+proc containerScanVerdictFindings*(doc: JsonNode, generations: OrderedTable[string, string],
+                                   served: OrderedTable[string, string],
+                                   patternsSha256, allowlistSha256: string): seq[string] =
+  ## Why `doc` is not a passing container-scan verdict for the run that switches each
+  ## chain of `generations` to its generation, or `[]`. `served` maps every container
+  ## key the run serves from the tree to its `containerDigest`; `patternsSha256` and
+  ## `allowlistSha256` are the sha256 of the private-path patterns and upstream
+  ## allow-list the publish holds.
+  if doc == nil or doc.kind != JObject:
+    return @["the verdict is not a JSON object"]
+  if doc{"format"}.getStr != ContainerScanVerdictFormat:
+    return @["the verdict states format '" & doc{"format"}.getStr & "', not " &
+             ContainerScanVerdictFormat]
+  let gens = doc{"generations"}
+  for chain, generation in generations:
+    let g = (if gens != nil and gens.kind == JObject: gens{chain} else: nil)
+    if g == nil or g.kind != JString or g.getStr.len == 0:
+      result.add "the verdict names no generation of chain '" & chain & "'"
+    elif g.getStr != generation:
+      result.add "the verdict was reached for generation " & g.getStr & " of chain '" &
+        chain & "', not generation " & generation & ", which this publish switches to"
+  let findings = doc{"findings"}
+  let nFindings = (if findings != nil and findings.kind == JArray: findings.len else: 0)
+  if doc{"verdict"}.getStr != "pass":
+    var line = "the container scan did not pass (verdict '" & doc{"verdict"}.getStr & "')"
+    if nFindings > 0:
+      var named: seq[string]
+      for f in findings.getElems:
+        if named.len >= 10: break
+        named.add (if f.kind == JString: f.getStr else: $f)
+      line.add ": " & named.join("; ")
+      if nFindings > named.len: line.add "; and " & $(nFindings - named.len) & " more"
+    result.add line
+  elif findings == nil or findings.kind != JArray or nFindings > 0:
+    result.add "the verdict states pass but does not state an empty `findings` list"
+  # THE CHECKER IS THE ONE THIS PUBLISHER WAS BUILT WITH (`checker_version`): exactly,
+  # under the committed patterns and allow-list. Any other version, older, newer or from
+  # another decoder, is refused by name.
+  let wantChecker = checkerVersionUnder(patternsSha256, allowlistSha256)
+  let gotChecker = doc{"checkerVersion"}.getStr
+  if gotChecker.len == 0:
+    result.add "the verdict names no checker version"
+  elif gotChecker != wantChecker:
+    result.add "the verdict was reached by checker '" & gotChecker & "', and this " &
+      "publisher accepts only the checker it was built with ('" & wantChecker & "')"
+  for (field, what, want) in [("privatePathPatternsSha256", "private-path patterns", patternsSha256),
+                              ("privatePathAllowlistSha256", "upstream allow-list", allowlistSha256)]:
+    let got = doc{field}.getStr
+    if got.len == 0:
+      result.add "the verdict states no " & what & " (`" & field & "`): a scan without them is not one"
+    elif got != want:
+      result.add "the verdict was reached under " & what & " sha256 " & got &
+        ", not the ones this publish holds (sha256 " & want & ")"
+  let judged = doc{"containers"}
+  if judged == nil or judged.kind != JObject:
+    result.add "the verdict lists no `containers` it judged"
+    return
+  var unjudged: seq[string]
+  for key, digest in served:
+    let j = judged{key}
+    if j == nil or j.kind != JString:
+      unjudged.add "container " & key & ", which this generation serves, was not judged by the scan"
+    elif j.getStr != digest:
+      unjudged.add "container " & key & " differs from the bytes the scan judged (judged " &
+        j.getStr & ", serving " & digest & ")"
+  for i, u in unjudged:
+    if i >= 10:
+      result.add "and " & $(unjudged.len - 10) & " more container(s) the scan did not judge as served"
+      break
+    result.add u
+
+proc containerScanFindings*(treeDir: string, generations: OrderedTable[string, string],
+                            containerKeys: seq[string], opts: PublishOptions): seq[string] =
+  ## THE CONTAINER-SCAN GATE (see above), from the options: the verdict file is read
+  ## now, and a missing or unreadable one is a finding naming it, so the run is refused
+  ## (fail closed). The patterns and allow-list a verdict must name are the committed
+  ## ones; no option replaces them.
+  let (patterns, allow) = committedScanInputsSha256()
+  if opts.containerScanVerdict.len == 0:
+    result.add "no container-scan verdict was given (--container-scan-verdict FILE, " &
+      "written by tools/chain/check-served-trees.mjs --verdict-out)"
+    return
+  var doc: JsonNode
+  try: doc = parseJson(readFile(opts.containerScanVerdict))
+  except CatchableError as e:
+    result.add "the container-scan verdict " & opts.containerScanVerdict &
+      " cannot be read (" & e.msg & ")"
+    return
+  if result.len > 0: return
+  var served = initOrderedTable[string, string]()
+  for k in containerKeys:
+    try: served[k] = containerDigest(readFile(treeDir / k))
+    except CatchableError as e:
+      result.add "container " & k & " cannot be read from the tree (" & e.msg & ")"
+  if result.len > 0: return
+  containerScanVerdictFindings(doc, generations, served, patterns, allow)
+
+type StoredBytes* = Table[string, tuple[data: string, ok: bool]]
+  ## Stored objects' bytes, as `ObjectStore.getMany` answers.
+
+proc storedTraceConflicts*(store: ObjectStore, treeDir: string,
+                           keys: seq[string]): tuple[findings: seq[string],
+                                                     stored: StoredBytes] =
+  ## THE BYTES THE ORIGIN WILL SERVE ARE THE BYTES THE SCAN JUDGED (SEC-962), for every
+  ## trace object. A container the origin already holds is never overwritten: under
+  ## `/t/**` a differing copy is a determinism incident (§2.8a), and any other `.ct` key
+  ## is skipped when present. The rest of a trace directory, its manifest, position
+  ## stream, call trace and instruction listing, is judged with its container as ONE
+  ## UNIT (the container is read through the manifest beside it, and the objects beside
+  ## it are judged against the same transaction), so a stored copy of any of them that
+  ## differs from the tree's is refused too, whatever `--refresh` says: a unit made of
+  ## the tree's container and a stored manifest was never judged. So for every key of
+  ## `keys` (the run's `/t/**` keys and containers) the origin holds, its stored bytes
+  ## must equal the tree's, the bytes the scan reads; one that differs, or that the
+  ## origin lists and cannot return, is a finding and the run is refused. `stored` is
+  ## what was read, handed to the cycle so it does not read the same objects again.
+  if keys.len == 0: return
+  let listed = listScoped(store, listingPrefixes(keys))
+  let present = keys.filterIt(listed.hasKey(it))
+  result.stored = store.getMany(present)
+  for k in present:
+    let what = (if k.endsWith(".ct"): "container " else: "trace object ")
+    let (sd, sok) = result.stored[k]
+    if not sok:
+      result.findings.add what & k & " is held by the origin and cannot be read " &
+        "back, so the bytes it would serve cannot be compared with the ones the scan judged"
+    elif sd != readFile(treeDir / k):
+      result.findings.add what & k & ": the origin already holds different bytes " &
+        "at this key, and a trace directory is judged as one unit and never " &
+        "overwritten (a determinism incident), so the origin would serve bytes the " &
+        "scan did not judge"
+
+proc keepsStoredCopy*(key: string, opts: PublishOptions): bool =
+  ## Whether a run with `opts` leaves the origin's copy of tree key `key` in place when
+  ## the origin already holds one, so that the STORED bytes, not the tree's, are what
+  ## the key serves after the run (SEC-962). Read from the cycle's own strategy:
+  ##
+  ## * a pointer and `current.json` (`stUnconditional`) are rewritten from the tree, and
+  ##   so is a page `overwritePages` names (rewritten after the switch; a stored page
+  ##   whose `bt-head` mark is ahead is kept, and no scan reads a page);
+  ## * `/t/**` containers and manifests (`stContentHash`) are never overwritten;
+  ## * any other content (`stKeyExistence`) is skipped when present, unless the run
+  ##   supersedes it: under `refreshContent`, for a block object always, and for a trace
+  ##   record or a transaction's facts under `pointerCas` (`supersedes`), a differing stored
+  ##   copy is replaced by the tree's bytes.
+  if key in opts.overwritePages: return false
+  case strategyOf(classOf(key))
+  of stUnconditional: false
+  of stContentHash: true
+  of stKeyExistence: not (opts.refreshContent or supersedes(key, opts))
+
+proc storedCopiesKept*(store: ObjectStore, servedKeys: seq[string],
+                       opts: PublishOptions): HashSet[string] =
+  ## THE NON-CONTAINER OBJECTS THE ORIGIN WILL GO ON SERVING FROM ITS OWN COPY
+  ## (SEC-962): every JSON key of `servedKeys` the origin already holds and the run
+  ## leaves in place (`keepsStoredCopy`). The in-process scan reads these from the
+  ## store, so the facts, manifests, position streams, call traces, instruction
+  ## listings, bundles and generation maps it judges are the bytes the origin serves
+  ## after the run, not the tree's. Trace objects (`/t/**`) and containers are not here:
+  ## a stored one must equal the tree's (`storedTraceConflicts`), so the tree's bytes are
+  ## the served ones. The scan reads only JSON objects and containers, so a page or an asset is
+  ## never asked for. One scoped listing; it reads nothing and writes nothing.
+  let candidates = servedKeys.filterIt(it.endsWith(".json") and not it.startsWith("t/") and
+                                       keepsStoredCopy(it, opts))
+  if candidates.len == 0: return
+  let listed = listScoped(store, listingPrefixes(candidates))
+  for k in candidates:
+    if listed.hasKey(k): result.incl k
+
+proc runScanFindings*(store: ObjectStore, treeDir: string, chains: seq[string],
+                      opts: PublishOptions): tuple[subject: string, findings: seq[string],
+                                                   stored: StoredBytes] =
+  ## THE RUN'S CONTAINER SCAN (see above): every finding over the keys a publish of
+  ## `chains` from `treeDir` serves (`servedKeysOfRun`), from the in-process scanner
+  ## when one is set (a verdict, when given too, is checked in addition) and otherwise
+  ## from the verdict alone. `subject` names what the run switches, for the refusal.
+  ## The in-process scanner judges the stored copy of every object the run leaves in
+  ## place (`storedCopiesKept`); a verdict binds containers only, and judges none of
+  ## them, which is one reason a verdict alone is for library callers.
+  ## Reads only: nothing is written to `store`.
+  var generations = initOrderedTable[string, string]()
+  var subjects: seq[string]
+  for chain in chains:
+    let cur = treeDir / "d" / chain / "current.json"
+    if not fileExists(cur):
+      subjects.add "chain '" & chain & "' (whose tree switches no generation)"
+      continue
+    var g = ""
+    try: g = parseJson(readFile(cur)){"generation"}.getStr
+    except CatchableError: discard
+    if g.len == 0:
+      result.findings.add "d/" & chain & "/current.json in the tree names no " &
+        "generation, so no container-scan verdict can be bound to it"
+      subjects.add "chain '" & chain & "'"
+      continue
+    generations[chain] = g
+    subjects.add "generation " & g & " of chain '" & chain & "'"
+  result.subject = subjects.join(", ")
+  if result.findings.len > 0: return
+  let served = servedKeysOfRun(treeDir, chains)
+  let containers = served.filterIt(it.endsWith(".ct"))
+  let conflicts = storedTraceConflicts(store, treeDir,
+                                       served.filterIt(it.startsWith("t/") or it.endsWith(".ct")))
+  result.findings.add conflicts.findings
+  result.stored = conflicts.stored
+  if opts.containerScanner != nil:
+    let fromStore = storedCopiesKept(store, served, opts)
+    result.findings.add opts.containerScanner(store, treeDir, served, fromStore)
+    if opts.containerScanVerdict.len > 0:
+      result.findings.add containerScanFindings(treeDir, generations, containers, opts)
+  else:
+    result.findings.add containerScanFindings(treeDir, generations, containers, opts)
+
+proc assertRunScanned*(store: ObjectStore, treeDir: string, chains: seq[string],
+                       opts: PublishOptions): StoredBytes {.discardable.} =
+  ## Refuse the run, before it writes anything, unless its container scan passes
+  ## (`runScanFindings`). Returns the stored containers it read, for the cycle.
+  let (subject, findings, stored) = runScanFindings(store, treeDir, chains, opts)
+  result = stored
+  if findings.len > 0:
+    raise newException(PublishError, "the container scan has not passed for " & subject &
+      ", so nothing is published or switched: " & findings.join("; "))
+
+proc withdrawDroppedClasses*(store: ObjectStore, treeDir, chain: string): seq[string] =
+  ## Write a withdrawal for every class whose pointer the store serves, that this
+  ## tree does not write a pointer for (the generation does not judge it), and whose
+  ## served bundle the current source-display list no longer admits
+  ## (`source_display.servedBundleNoLongerAdmitted`). Returns the pointer keys it
+  ## wrote. Nothing is written where the rule does not judge the chain.
+  if not chainJudgedBySourceDisplay(treeDir, chain): return
+  let synthetic = treeGenerationIsSynthetic(treeDir, chain)
+  let read = storeReader(store)
+  var served = store.list("src/" & chain & "/")
+  served.sort()
+  for key in served:
+    if not key.endsWith("/current.json"): continue
+    let parts = key.split('/')
+    if parts.len != 4: continue
+    if fileExists(treeDir / key): continue          # judged: the generation wrote its own
+    let codeHash = parts[2]
+    if servedBundleNoLongerAdmitted(chain, codeHash, read, synthetic):
+      store.put(key, pretty(withdrawalPointer(chain, codeHash)) & "\n")
+      result.add key
+
+proc assertTraceRecordsSupersedable*(store: ObjectStore, chain: string,
+                                     differing: seq[string], opts: PublishOptions,
+                                     servedPointer: tuple[read, found: bool, data: string]) =
+  ## Raise `PublishError` unless every trace record and facts object in `differing` (stored, with bytes
+  ## other than this tree's) is one whose transaction no served generation lists. Called before the cycle's
+  ## first write, under the chain's lease, so one refusal leaves every byte of THIS CHAIN as
+  ## it was. In a run of several chains, a chain whose cycle finished before has its own
+  ## pointer and lease, and what it published is a complete, valid state of its own.
+  ##
+  ## ONE VERSION, ONE CONTENT. A record a reader read may be held by any cache as
+  ## immutable, so under its version it never changes: a delta ingest that finds a record
+  ## in its base changed writes the new one under a version of its own, which its content
+  ## names (`contract/trace_record`). The base mirror keeps every record a moved pointer ever
+  ## served, so that covers a transaction an earlier generation served, a reorganisation
+  ## removed and a later block brings back. What it cannot cover is a record a publish
+  ## stopped before its pointer: the base never saw it. So a differing record may be
+  ## superseded only when ALL of these hold, and the run is refused by name otherwise:
+  ##   * the chain serves nothing (no pointer: no reader), or
+  ##   * the tree was built on the generation the store serves (`--pointer-cas` with that
+  ##     `--base-generation`; the pointer read here is the one the switch compares), and
+  ##   * a record is of the version that generation reads (facts have none; another version was read by
+  ##     another generation; a version of its own is named by its content and cannot differ), and
+  ##   * that generation lists no state for the transaction, in ANY of its txstate shards
+  ##     (a transaction's state is in the epoch it is in now, which its facts may not say).
+  ## A tree that is not a delta over the served base, such as a full ingest, which always
+  ## writes the first version, is refused rather than mixed into what is served. A pointer,
+  ## root or shard that cannot be read or decoded refuses too: it never means "not served".
+  ##
+  ## WHAT IT TRUSTS: the base mirror. `--base-generation` is the tree's declaration that it
+  ## was built on the served generation; the guard checks the store serves that generation,
+  ## not that the tree's base mirror really held it. A delta built on a stale or wrong base
+  ## would not have given a version of its own to a record an earlier generation served.
+  if differing.len == 0: return
+  proc refuse(why: string) =
+    raise newException(PublishError, "trace-record-supersede refused: " & differing[0] &
+      (if differing.len > 1: " and " & $(differing.len - 1) & " more" else: "") &
+      " hold other bytes in the store, and " & why & "; nothing is published")
+  let ck = "d" / chain / "current.json"
+  var pointer = servedPointer
+  if not pointer.read:
+    let (d, o) = store.fetch(ck)
+    case o
+    of foUnreadable: refuse("the store's " & ck & " cannot be read")
+    of foAbsent: pointer = (true, false, "")
+    of foFound: pointer = (true, true, d)
+  if not pointer.found: return
+  var gen = ""
+  try: gen = parseJson(pointer.data){"generation"}.getStr
+  except CatchableError: discard
+  if gen.len == 0: refuse("the store's " & ck & " names no generation that can be decoded")
+  if not opts.pointerCas or opts.baseGeneration != gen:
+    refuse("this tree is not declared built on the served generation '" & gen &
+      "' (--pointer-cas --base-generation " & gen & ")")
+  let rk = "d" / chain / "g" / gen / "root.json"
+  var root: JsonNode
+  let (rd, ro) = store.fetch(rk)
+  if ro != foFound: refuse("the served generation's " & rk & " cannot be read")
+  try: root = parseJson(rd)
+  except CatchableError: refuse("the served generation's " & rk & " cannot be decoded")
+  # Read the way the client reads it (`blocktracer_client/decode.nim`, `decodeGenerationRoot`;
+  # `entities.nim`, the transaction's state): the version is required, the txstate listing
+  # is `maps.txstate`. With epoch shards listed, a transaction is served when ANY of them
+  # has its key. With none, the client reads the per-transaction object at this
+  # generation's own path, listed or not, so that object is what is looked for.
+  let version = (if root.kind == JObject: root{"traceSelectionVersion"}.getStr else: "")
+  let maps = (if root.kind == JObject: root{"maps"} else: nil)
+  if version.len == 0 or maps == nil or maps.kind != JObject:
+    refuse("the served generation's " & rk & " states no trace version or maps")
+  let paths = maps{"txstate"}
+  if paths != nil and paths.kind != JArray:
+    refuse("the served generation's " & rk & " lists its txstate as something other than a list")
+  var listed = initHashSet[string]()      # state keys of every epoch shard
+  var shards = 0
+  if paths != nil:
+    for pn in paths:
+      if pn.kind != JString: refuse("the served generation's " & rk & " lists a txstate path that is not a string")
+      let sp = pn.getStr
+      if txStateShardEpoch(sp) < 0: continue
+      inc shards
+      let (sd, so) = store.fetch(sp)
+      if so != foFound: refuse("the served txstate shard " & sp & " cannot be read")
+      var states: JsonNode
+      try: states = parseJson(sd){"states"}
+      except CatchableError: refuse("the served txstate shard " & sp & " cannot be decoded")
+      if states == nil or states.kind != JObject:
+        refuse("the served txstate shard " & sp & " has no states")
+      for k in states.keys: listed.incl k
+  for key in differing:
+    let p = key.split('/')
+    if p[1] != chain: refuse(key & " is not a record of chain '" & chain & "'")
+    let (shard, id) = (p[^2], p[^1][0 ..< ^".json".len])
+    let v = (if isFactsKey(key): version else: p[3])
+    if v != version:
+      refuse(key & " is of version '" & v & "', and the served generation '" & gen &
+        "' reads version '" & version & "': a version another generation read is never rewritten")
+    var served = id in listed
+    if shards == 0:
+      # The same shard and name segments as the record's (`shards.nim`, `txStatePath`).
+      let tk = "d/" & chain & "/g/" & gen & "/txstate/" & shard & "/" & id & ".json"
+      let (_, to) = store.fetch(tk)
+      if to == foUnreadable: refuse("the served state object " & tk & " cannot be read")
+      served = to == foFound
+    if served:
+      refuse("the served generation '" & gen & "' lists the transaction of " & key)
+
+
+proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
+                       opts: PublishOptions, done: var HashSet[string],
+                       prefetched: StoredBytes): PublishResult =
+  ## One chain's cycle, after the run's container scan has passed (`assertRunScanned`).
   ## `done`: site-level keys an earlier chain's cycle IN THIS RUN already
   ## uploaded, skipped, refreshed or compared. See `publishTree`.
   result.chain = chain
+  # AN ORIGIN THAT CANNOT SWITCH CONDITIONALLY IS REFUSED BEFORE ANYTHING IS WRITTEN
+  # (Static-Site-Architecture.md §2.1a). The switch below is a compare-and-swap and
+  # never falls back to an unconditional write.
+  if not store.supportsConditionalSwitch:
+    raise newException(PublishError, "this origin (" & store.originKind &
+      ") cannot switch d/" & chain & "/current.json conditionally; refusing to " &
+      "publish rather than switch it unconditionally")
   result.resumedFrom = readSyncState(store, chain)
+  # WHAT THE ORIGIN SHOWS AT SOURCE LEVEL BEFORE THIS PUBLISH WRITES ANYTHING, for
+  # the drop check before the switch: this cycle uploads its own pointers ahead of
+  # the switch, so "before" has to be read now.
+  let judgedChain = chainJudgedBySourceDisplay(treeDir, chain)
+  let shownBefore = (if judgedChain: servedShownClasses(store, chain)
+                     else: initOrderedTable[string, string]())
 
   # ── THE POINTER IS A COMPARE-AND-SET (Publishing-And-Caching §2.5) ────────
   #
@@ -686,6 +1930,9 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   # ETag. A concurrent flip therefore fails this run instead of being overwritten
   # by it — which is how an older render would otherwise roll a chain back.
   var casEtag = ""
+  # The pointer as the CAS read it: `assertTraceRecordsSupersedable` judges against this
+  # same read, so what it calls served is what the switch's ETag compare holds to.
+  var casPointer: tuple[read, found: bool, data: string]
   if opts.pointerCas:
     let ck = "d" / chain / "current.json"
     let (cdata, coutcome, ctag) = store.fetchTagged(ck)
@@ -697,6 +1944,7 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
       if opts.baseGeneration.len > 0:
         raise newException(PublishError, "pointer-cas: " & ck & " is absent but " &
           "this tree was built on generation '" & opts.baseGeneration & "'")
+      casPointer = (true, false, "")
     of foFound:
       var g = ""
       try: g = parseJson(cdata){"generation"}.getStr
@@ -707,6 +1955,7 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
           opts.baseGeneration & "'. Another writer moved the chain; rebuild on " &
           "what is there.")
       casEtag = ctag
+      casPointer = (true, true, cdata)
 
   # Order the additions by rank; `current.json` is separated out so it is written
   # strictly last, and only after everything it could reference is in place.
@@ -735,17 +1984,7 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   # is published once (content is skip-if-present, pointers are idempotent) and
   # a new root file or directory is carried by default instead of vanishing.
   let treeChains = discoverChains(treeDir)
-  proc belongs(k: string): bool =
-    if k.startsWith("d/"): return k.startsWith("d/" & chain & "/")
-    # Source bundles are filed per chain under /src/{chain}/ (Source-Resolution
-    # §5). Without this, a manifest's `sourceBundles` recommendation is published
-    # while the bundle it names never is, and the debugger steps through code it
-    # cannot display.
-    if k.startsWith("src/"): return k.startsWith("src/" & chain & "/")
-    let seg = k.split('/')[0]
-    if seg in treeChains: return seg == chain          # some chain's entry pages
-    return true                                        # site-level: every chain carries it
-  keys = keys.filterIt(belongs(it))
+  keys = keys.filterIt(keyBelongs(it, chain, treeChains))
   # ── A SITE-LEVEL KEY IS PUBLISHED ONCE PER RUN, NOT ONCE PER CHAIN ─────────
   #
   # Every chain carries the site-level keys (above), which is right for a
@@ -757,6 +1996,14 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   proc siteLevel(k: string): bool =
     not (k.startsWith("d/") or k.startsWith("src/") or k.split('/')[0] in treeChains)
   keys = keys.filterIt(not (siteLevel(it) and it in done))
+  # S1: the tree's own sitemap.xml names only this tree's parts, so it is never uploaded;
+  # the index is merged from the store below. Every part is within the protocol's cap
+  # before anything is written.
+  keys = keys.filterIt(it != "sitemap.xml")
+  let sitemapParts = keys.filterIt(isSitemapPart(it))
+  for k in sitemapParts:
+    let bad = sitemapPartProblem(k, readFile(treeDir / k))
+    if bad.len > 0: raise newException(PublishError, bad)
 
   keys.sort(proc(a, b: string): int =
     let ra = rankOf(classOf(a))
@@ -780,6 +2027,17 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   result.listedPrefixes = listingPrefixes(probe)
   let stored = listScoped(store, result.listedPrefixes)
   let regRel = if opts.mergeRegistry: treeRegistryRel(treeDir) else: ""
+
+  # ── R6: THE TRACE SCHEMA A TRACE IS ADDRESSED UNDER IS THE STORED ROW'S ────
+  #
+  # A trace's address (`/t/**`) is derived from the chain's `traceSchema`, and a
+  # page or client derives it from the STORED registry row, not from the tree that
+  # uploaded the trace. A tree whose traces were addressed under another schema
+  # publishes every container where nothing looks for it — the published Aztec
+  # generations did exactly that (`ctfs/v4` containers, a `ctfs/v6` row) and every
+  # trace link answered 404. Refused whether or not this publish merges: a merge
+  # would move the row and strand every trace already published under the old one.
+  assertTraceSchemaAgreesWithStore(store, treeDir, chain, keys)
 
   # ── IS THIS STORE'S ETag AN MD5 OF THE OBJECT? ────────────────────────────
   #
@@ -819,7 +2077,16 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
     if batch.len == 0: return
     if opts.progress:
       stderr.writeLine "  ", chain, ": uploading ", batch.len, " object(s) of rank ", batchRank
-    store.putMany(batch)             # raises on a partial or failed transfer
+    # raises on a partial or failed transfer, and on a create-only trace object that
+    # appeared in the store after the run read it back (`ObjectAppearedError`): that
+    # object is not overwritten, and the run is refused before anything references it.
+    try:
+      store.putMany(batch)
+    except ObjectAppearedError as e:
+      raise newException(PublishError, "the origin now holds " & e.keys.join(", ") &
+        ", which it did not hold when this run read it back; a trace object is never " &
+        "overwritten, and the run's scan did not judge the stored bytes, so the run is " &
+        "refused before its pointer moves")
     for it in batch: confirmed.add it.key
     batch.setLen 0
 
@@ -853,7 +2120,13 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
     m{"container"}{"encoding"}.getStr("")
 
   proc item(key, srcPath: string): BulkItem =
-    BulkItem(key: key, srcPath: srcPath, contentEncoding: encodingOf(key))
+    let bad = immutableCacheProblem(key, cacheControlFor(key))
+    if bad.len > 0: raise newException(PublishError, bad)
+    # A `/t/**` container or manifest is written CREATE-ONLY (SEC-962): it is never
+    # overwritten, so one another writer put there after this run's read-back is
+    # refused instead of replaced.
+    BulkItem(key: key, srcPath: srcPath, contentEncoding: encodingOf(key),
+             createOnly: strategyOf(classOf(key)) == stContentHash)
 
   let overwrite = toHashSet(opts.overwritePages)
 
@@ -873,14 +2146,38 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
     case strategyOf(cls)
     of stContentHash: needBytes.add key
     of stKeyExistence:
-      if opts.refreshContent and not (etagsAreMd5 and stored[key].md5Known):
+      if (opts.refreshContent or supersedes(key, opts)) and not (etagsAreMd5 and stored[key].md5Known):
         needBytes.add key
     of stUnconditional: discard
-  let storedBytes = store.getMany(needBytes)
+  # Trace objects the run's scan already read back (`storedTraceConflicts`) are not
+  # read again.
+  var storedBytes = store.getMany(needBytes.filterIt(it notin prefetched))
+  for k in needBytes:
+    if k in prefetched: storedBytes[k] = prefetched[k]
   if opts.progress:
     stderr.writeLine "  ", chain, ": ", keys.len, " tree keys, ", stored.len,
       " stored under ", result.listedPrefixes.len, " prefixes, ", needBytes.len,
       " read back for a byte compare"
+
+  # EVERY TRACE RECORD AND FACTS OBJECT THIS RUN WOULD SUPERSEDE IS JUDGED HERE, BEFORE THE FIRST WRITE,
+  # with the same compare the loop below makes. One that a reader may have read refuses
+  # the run, so a refusal writes nothing of this chain, `haltBeforePointer` or not. Only
+  # under `--pointer-cas` (`supersedes`); `--refresh` is the operator's own overwrite and
+  # is left as it was.
+  if opts.pointerCas and not opts.refreshContent:
+    var differing: seq[string]
+    for key in keys:
+      if not isTransactionKey(key) or not stored.hasKey(key): continue
+      if key in overwrite or not fileExists(treeDir / key): continue
+      let data = readFile(treeDir / key)
+      let m = stored[key]
+      let same =
+        if etagsAreMd5 and m.md5Known: m.etag == getMD5(data)
+        else:
+          let (sd, sok) = storedBytes[key]
+          sok and sd == data
+      if not same: differing.add key
+    assertTraceRecordsSupersedable(store, chain, differing, opts, casPointer)
 
   var deferredPages: seq[string]
   for key in keys:
@@ -895,9 +2192,14 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
     if not fileExists(srcPath): continue
     if key == regRel:
       # R4: the registry is not written from the tree; it is merged into the
-      # store's under its own lease, at its rank.
+      # store's by compare-and-set, at its rank.
       flush()
-      mergeRegistryUnderLease(store, treeDir, regRel, @[chain], opts, result)
+      mergeRegistryUnderCas(store, treeDir, regRel, @[chain], opts, result)
+      continue
+    if key == hashIndexDescriptor and opts.mergeRegistry and not keys.anyIt(isHashIndexBasePart(it)):
+      # After the parts it names (a lower rank, flushed here), before the pointer.
+      flush()
+      mergeHashIndexUnderCas(store, treeDir, chain, result)
       continue
 
     let rank = rankOf(cls)
@@ -911,7 +2213,7 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
     case strategyOf(cls)
     of stKeyExistence:
       if stored.hasKey(key):
-        if opts.refreshContent:
+        if opts.refreshContent or supersedes(key, opts):
           let data = readFile(srcPath)
           let m = stored[key]
           let same =
@@ -931,8 +2233,18 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
             batch.add item(key, srcPath)
             inc contentPuts
             result.contentRefreshed.add key
+            if isTransactionKey(key): result.traceRecordsSuperseded.add key
         else:
           result.contentSkipped.add key
+          # A TRACE RECORD KEPT WITHOUT `--pointer-cas` IS NAMED, NOT HIDDEN: its stored bytes
+          # are served in place of the tree's. Compared only where the listing's MD5 ETag
+          # makes it free; elsewhere it would cost one read per record, so it is counted.
+          if isTraceRecordKey(key) and not opts.pointerCas:
+            let m = stored[key]
+            if etagsAreMd5 and m.md5Known:
+              if m.etag != getMD5(readFile(srcPath)): result.traceRecordsKept.add key
+            else:
+              inc result.traceRecordsUncompared
       else:
         if opts.maxContentUploads > 0 and contentPuts >= opts.maxContentUploads:
           halted = true; break
@@ -1023,19 +2335,115 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
     result.publishedGeneration = result.resumedFrom.generation
     return
 
+  # ── A CLASS THIS GENERATION DOES NOT JUDGE, WHOSE SERVED BUNDLE THE CURRENT LIST
+  # NO LONGER ADMITS, IS WITHDRAWN ONLY BEHIND `withdrawUnadmittedUnjudged`
+  # (Static-Site-Architecture.md §2.1a) ────────────────────────────────────────
+  #
+  # The generation wrote its own pointer for every class it judges; every other
+  # class keeps the pointer already served. When that pointer admits a bundle the
+  # source-display list has since dropped, it would go on showing source no rule
+  # allows. With the option, the publish writes a withdrawal for it here: after this
+  # cycle's objects, before the flip and before any deploy-time check reads the
+  # served pointers; a pointer that still admits is not rewritten. Without it (the
+  # default, pending a decision), the pointer is left in place and the deploy-time
+  # check below fails on it, so the chain is not switched: fail-closed.
+  if opts.withdrawUnadmittedUnjudged:
+    result.pointersWithdrawn = withdrawDroppedClasses(store, treeDir, chain)
+
   # Step 12: the visibility flip. Everything it can reference is already present.
+  #
+  # ── THE SERVED POINTERS ARE CHECKED LAST, AND THE SWITCH IS CONDITIONAL ON WHAT
+  # THE CHECK READ (Static-Site-Architecture.md §2.1a, "The served pointers are
+  # checked at deploy time") ────────────────────────────────────────────────
+  #
+  # `checkServedPointers` is the last thing before the switch: it reads the chain's
+  # `current.json` with its ETag, then every `/src/{chain}/*/current.json` the origin
+  # serves, and fails the publish on any it may not serve. The switch is then a
+  # compare-and-swap against the ETag the check read (`putIfMatch`, or
+  # `putIfAbsent` when the check read nothing), so a publish that ran concurrently
+  # on this origin makes this one fail instead of being overwritten or overwriting
+  # it. There is no unconditional write here, on any origin: one that cannot
+  # switch conditionally was refused before anything was written
+  # (`supportsConditionalSwitch`).
   if currentKey.len > 0:
     let bytes = readFile(treeDir / currentKey)
-    if opts.pointerCas:
-      let won =
-        if casEtag.len == 0: store.putIfAbsent(currentKey, bytes)
-        else: store.putIfMatch(currentKey, bytes, casEtag)
-      if not won:
-        raise newException(PublishError, "pointer-cas: " & currentKey & " changed " &
-          "after this run read it; another writer flipped the chain. Its content " &
-          "is in place and unreferenced; nothing was overwritten.")
-    else:
-      store.put(currentKey, bytes)
+    # THE SERVED-TREE GATES, before the served-pointer check reads the ETag the
+    # switch compares against: the generation gate and the drop check (see
+    # `generationGateFindings`), over the store as this cycle has left it.
+    if judgedChain:
+      var gate = generationGateFindings(store, treeDir, chain)
+      var dropsDoc: JsonNode = nil
+      let dropsText = (if opts.dropsAllowList.len == 0: committedDropsJson
+                       else: (try: readFile(opts.dropsAllowList) except CatchableError: ""))
+      try: dropsDoc = parseJson(dropsText)
+      except CatchableError: dropsDoc = nil
+      let shape = dropsFindings(dropsDoc)
+      for w in shape: gate.add "the drops allow-list: " & w
+      let allowed = (if shape.len == 0: allowedDrops(dropsDoc) else: initHashSet[string]())
+      for d in droppedClassFindings(chain, shownBefore,
+                                    treeGenerationIsSynthetic(treeDir, chain),
+                                    storeReader(store), allowed):
+        gate.add d.where & ": " & d.what
+      if gate.len > 0:
+        raise newException(PublishError, "the served tree of chain '" & chain &
+          "' fails the deploy-time gate, so the chain is not switched: " &
+          gate.join("; "))
+    # THE CONTAINER SCAN RAN BEFORE THIS RUN WROTE ANYTHING (`assertRunScanned`, from
+    # `publishTree` and the one-chain `publishChain`), over every key the run serves.
+    let checked = checkServedPointers(store, treeDir, chain)
+    if opts.pointerCas and checked.etag != casEtag:
+      raise newException(PublishError, "pointer-cas: " & currentKey & " changed " &
+        "after this run read it; another writer flipped the chain. Its content " &
+        "is in place and unreferenced; nothing was overwritten.")
+    let won =
+      if not checked.present: store.putIfAbsent(currentKey, bytes)
+      else: store.putIfMatch(currentKey, bytes, checked.etag)
+    if not won:
+      raise newException(PublishError, "conditional switch lost: " & currentKey &
+        " changed after the served-pointer check read it; another publish switched " &
+        "the chain. Its content is in place and unreferenced; nothing was overwritten.")
+    # ── AND THE SOURCE POINTERS ARE RE-READ AFTER THE SWITCH ──────────────────
+    #
+    # A class's `/src/{chain}/{codeHash}/current.json` is one mutable object per
+    # class (the served path the spec fixes), so a concurrent publish can overwrite
+    # a pointer or withdrawal this one wrote, after this one's check and before or
+    # after its switch, and the conditional switch of `current.json` cannot see that.
+    # So every source pointer this publish wrote, and every withdrawal it wrote for
+    # an unjudged class, is read back once the switch has succeeded, and the publish
+    # fails, naming each, when the origin now serves something else.
+    var raced: seq[string]
+    var mine: seq[(string, JsonNode)]
+    for k in result.pointersWritten:
+      if k.startsWith("src/" & chain & "/") and k.endsWith("/current.json"):
+        mine.add (k, parseJson(readFile(treeDir / k)))
+    for k in result.pointersWithdrawn:
+      mine.add (k, withdrawalPointer(chain, k.split('/')[2]))
+    proc servedNow(k: string): JsonNode =
+      let (data, outcome) = store.fetch(k)
+      if outcome == foFound:
+        try: return parseJson(data)
+        except CatchableError: discard
+      nil
+    for (k, wrote) in mine:
+      let found = servedNow(k)
+      if found != nil and found == wrote: continue
+      let cls = k.split('/')[2]
+      var line = "class " & cls & " (" & k & "): this publish wrote " & $wrote &
+                 ", the origin serves " & (if found == nil: "nothing readable" else: $found)
+      # A CLASS THIS PUBLISH WITHDREW IS NEVER LEFT ADMITTED. Its withdrawal is
+      # written again and read back before the publish fails; an admitting pointer
+      # someone else wrote over it would otherwise stay served until the re-run.
+      if wrote{WithheldMember} != nil:
+        store.put(k, pretty(wrote) & "\n")
+        let again = servedNow(k)
+        line.add (if again != nil and again == wrote: "; the withdrawal was written again"
+                  else: "; the withdrawal could NOT be written again")
+      raced.add line
+    if raced.len > 0:
+      raise newException(PublishRaceError, "a concurrent publish changed source " &
+        "pointer(s) this publish wrote for chain '" & chain & "' after it switched " &
+        currentKey & "; re-run the publish, which rewrites this generation's " &
+        "pointers: " & raced.join("; "))
     result.pointersWritten.add currentKey
     result.pointerFlipped = true
 
@@ -1057,15 +2465,59 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
     result.pagesRewritten.add key
   if batchPages.len > 0: store.putMany(batchPages)
 
+  # S2-S9: the sitemap index, merged AFTER the flip from every part in the store; a refusal is
+  # deferred to the next tick, never a failed chain publish.
+  if sitemapParts.len > 0:
+    mergeSitemapIndexAfterFlip(store, treeDir, sitemapParts, opts.writer, result)
+
+  if result.hashIndexRetry:
+    mergeHashIndexUnderCas(store, treeDir, chain, result)
+    if result.hashIndexRetry:
+      raise newException(PublishRaceError, "chain '" & chain & "' is switched and its pages are " &
+        "written, but " & hashIndexDescriptor & " is not (" & result.hashIndexNotWritten &
+        "); re-run the publish of this tree, which writes it")
+
   result.publishedGeneration = readSyncState(store, chain).generation
   for k in result.contentUploaded & result.contentSkipped & result.contentRefreshed &
            result.pointersWritten & result.determinismIncidents:
     if siteLevel(k): done.incl k
 
+proc snapshotTree*(treeDir: string): string =
+  ## A PRIVATE COPY OF THE TREE, TAKEN ONCE BEFORE THE SCAN, that the whole run then
+  ## reads: the scan, the gates and every upload (SEC-962). The scan judges bytes it
+  ## reads from files, and the upload transfers files, so a tree file rewritten between
+  ## the two (by another process, or a build still writing) would be uploaded without
+  ## ever being judged. Judged and uploaded from this copy, the bytes judged are the
+  ## bytes put. Every container and JSON object, the objects the scan reads, is COPIED
+  ## byte for byte into a fresh 0700 directory; any other file (a page, an asset, which
+  ## no scan reads) is hard-linked, or copied where a link cannot be made. The caller
+  ## removes the directory.
+  result = createTempDir("bt-publish-snapshot-", "")
+  setFilePermissions(result, {fpUserRead, fpUserWrite, fpUserExec})
+  for p in walkDirRec(treeDir, yieldFilter = {pcFile, pcDir}, relative = true):
+    let src = treeDir / p
+    let dst = result / p
+    if dirExists(src) and not fileExists(src):
+      createDir dst
+      continue
+    createDir parentDir(dst)
+    if p.endsWith(".ct") or p.endsWith(".json"):
+      writeFile(dst, readFile(src))
+    else:
+      try: createHardlink(src, dst)
+      except CatchableError: writeFile(dst, readFile(src))
+
 proc publishChain*(store: ObjectStore, treeDir, chain: string,
                    opts: PublishOptions): PublishResult =
+  ## Publish one chain: the container scan over every key the cycle serves, BEFORE
+  ## anything is written (`assertRunScanned`), then the cycle, both over one private
+  ## snapshot of the tree (`snapshotTree`).
+  let treeDir = snapshotTree(treeDir)
+  defer: removeDir treeDir
+  let prefetched = assertRunScanned(store, treeDir, @[chain], opts)
+  if opts.afterScan != nil: opts.afterScan()
   var done = initHashSet[string]()
-  publishChain(store, treeDir, chain, opts, done)
+  publishChainCycle(store, treeDir, chain, opts, done, prefetched)
 
 # ---------------------------------------------------------------------------
 # The global-pointer guard (§2.2a), and the bug it exists for.
@@ -1121,9 +2573,11 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
 const knownGlobalPointers = [
   "registry/",      # merged by ingest.nim within a tree; guarded semantically below
   "src/",           # src/{chain}/{contentHash}/current.json — chain- AND content-scoped
-  "idx/",           # global hash index, built over every chain by buildGlobalHashIndex
+  "idx/",           # global hash index: a release builds it over every chain, a one-chain
+                    # publish merges its layers into the stored descriptor (compare-and-set)
   "assets/", "_a/", # fonts and immutable client assets
   "index.html", "sitemap.xml", "robots.txt", "404.html",
+  "sitemap/",       # sitemap parts; the index over them is merged under the lease (S1)
 ]
 
 func isChainScoped(key: string): bool =
@@ -1230,11 +2684,28 @@ proc assertEveryObjectIsClaimed(treeDir: string) =
       ". Either the owning chain is missing from d/, or the key is misfiled. Do not add " &
       "them to an allowlist by name: that is what dropped `404.html` and `replay-engine/**`.")
 
+proc publishReport*(results: openArray[PublishResult]): JsonNode =
+  ## The machine-readable report of a run (`blocktracer-publish --report`): per chain, the
+  ## generation it published and EVERY trace record it superseded, kept or left uncompared.
+  ## The superseded list is complete on purpose: `/ts/**` is immutable at the edge, so an
+  ## edge may still hold an old copy of each, and the deployment purges exactly these keys.
+  var chains = newJArray()
+  for r in results:
+    chains.add %*{"chain": r.chain, "publishedGeneration": r.publishedGeneration,
+                  "pointerFlipped": r.pointerFlipped, "haltedBeforePointer": r.haltedBeforePointer,
+                  "traceRecordsSuperseded": r.traceRecordsSuperseded,
+                  "traceRecordsKept": r.traceRecordsKept,
+                  "traceRecordsUncompared": r.traceRecordsUncompared}
+  %*{"report": "blocktracer-publish", "version": 1, "chains": chains}
+
 proc publishTree*(store: ObjectStore, treeDir: string,
                   opts = defaultOptions()): seq[PublishResult] =
   ## Publish every chain found in `treeDir` (or just `opts.chain`). Each chain is a
   ## strictly-ordered cycle under its own single-writer lease; different chains are
-  ## independent (§2.3).
+  ## independent (§2.3). The run reads one private snapshot of the tree, taken before
+  ## anything else (`snapshotTree`), so the bytes its scan judges are the bytes it puts.
+  let treeDir = snapshotTree(treeDir)
+  defer: removeDir treeDir
   var chains =
     if opts.chain.len > 0: @[opts.chain] else: discoverChains(treeDir)
   if chains.len == 0:
@@ -1244,7 +2715,7 @@ proc publishTree*(store: ObjectStore, treeDir: string,
   assertNoUnknownGlobalPointer(treeDir)
   if opts.mergeRegistry:
     # The same merge the write will do, against the registry as it is now, so an
-    # R2/R3 refusal costs nothing. The write re-reads under the registry lease.
+    # R2/R3 refusal costs nothing. The write reads it again (R4).
     assertMergedPublishIsScoped(treeDir, chains, opts.declaredGlobals)
     let rel = treeRegistryRel(treeDir)
     if rel.len > 0:
@@ -1261,6 +2732,13 @@ proc publishTree*(store: ObjectStore, treeDir: string,
   else:
     assertRegistryKeepsKnownChains(store, treeDir)
   assertEveryObjectIsClaimed(treeDir)
+  # THE CONTAINER SCAN, ONCE, OVER EVERY KEY THIS RUN SERVES, BEFORE ANY WRITE: no
+  # lease, upload, pointer, registry merge or withdrawal precedes it (SEC-962). It used
+  # to run inside each chain's cycle just before its switch, so a chain whose tree has
+  # no `current.json`, a `haltBeforePointer` run and every site-level object an earlier
+  # cycle settled went up unscanned.
+  let prefetched = assertRunScanned(store, treeDir, chains, opts)
+  if opts.afterScan != nil: opts.afterScan()
   var done = initHashSet[string]()
   for chain in chains:
     if opts.takeLease and not acquireLease(store, chain, opts.writer):
@@ -1269,7 +2747,7 @@ proc publishTree*(store: ObjectStore, treeDir: string,
     try:
       let t0 = epochTime()
       if opts.progress: stderr.writeLine "chain ", chain, ": publishing"
-      result.add publishChain(store, treeDir, chain, opts, done)
+      result.add publishChainCycle(store, treeDir, chain, opts, done, prefetched)
       if opts.progress:
         stderr.writeLine "chain ", chain, ": done in ", formatFloat(epochTime() - t0,
           ffDecimal, 1), " s — ", result[^1].contentUploaded.len, " uploaded, ",

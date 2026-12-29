@@ -80,7 +80,20 @@
 //
 //   node tools/chain/follow-chain.mjs --runtime <aztec-avm-runtime> --node <node>=24 \
 //     [--url <rpc>] [--chain <slug>] [--snapshot <dir>] [--interval 60] \
-//     [--deadline-min 480] [--until 1] [--log <file>] [--dry-run]
+//     [--deadline-min 480] [--until 1] [--log <file>] [--dry-run] \
+//     --trusted-node <rpc> --node-trust operator-run|trusted|trusted-public \
+//     [--cross-check-url <rpc>]
+//
+//   --trusted-node / --node-trust   REQUIRED to replay (Chain-Data-Ingestion §4.9): the node a
+//                    replay reads state from, declared by configuration, and why it is
+//                    acceptable. `--url` must BE that node, or the follower refuses (exit 65)
+//                    before polling. `--dry-run` replays nothing and needs neither.
+//                    `trusted-public` needs a current entry in trusted-public-nodes.json.
+//
+//   --cross-check-url  the INTERIM cross-check (Chain-Data-Ingestion §4.9), off by default: a
+//                    second, independent node every historic state read is also asked of.
+//                    On any difference, or if it cannot be asked, replaying stops for this
+//                    run (no row is written for the transaction in flight).
 //
 //   --until N        stop after N NEW replays land (default 1; 0 = never stop early)
 //   --until-complete-blocks N
@@ -89,30 +102,76 @@
 //                    is the capture-once target; `--until` counts transactions, which is
 //                    a different and weaker thing. Counted over the whole snapshot, so
 //                    blocks captured by earlier sessions count toward it.
-//   --deadline-min   stop after this many minutes regardless (default 480 = 8h)
+//   --deadline-min   stop after this many minutes regardless (default 480 = 8h). Checked
+//                    between candidates as well as between ticks, so a long tick honours it.
+//   --tick-max-candidates N  end a tick after N candidates (default 6; 0 = no count bound)
+//   --tick-max-min M         end a tick after M minutes (default 20; 0 = no time bound)
+//                    Whichever comes first ends the tick at the next BLOCK BOUNDARY, and the
+//                    follower polls again. A candidate the tick did not reach gets no outcome
+//                    and is offered again while it is still in the window. See
+//                    `lib/follower-tick.mjs` for the defaults' reasoning.
+//   --block-budget-s B   the time one block's replays may take together (default 3600)
+//   --replay-budget-s S  the time one replay may take (default 1200); past S + 120 s its
+//                    process group is stopped and the row is `runtime-budget-exceeded`
 //   --dry-run        watch and log, never replay and never write the snapshot
+//   --initialise-record-start N   set the record's recorded start ONCE (lib/record-start.mjs): N
+//                    must be the lowest block a record holds; a cold start records from N. Without
+//                    it, a record that states no recorded start (wiped, or the field deleted) stops
+//                    the follower instead of being set again. SINGLE USE: remove it from the unit
+//                    once the record states its start (the log's `record-start-initialised`;
+//                    for a cold start that is after block N is recorded, which may take more
+//                    than one run). A run that still carries it then stops with exit 78
+//                    (name 78 in the unit's RestartPreventExitStatus so it does not loop).
+//   --lower-record-start N --record-start-reason TEXT   LOWER the record's recorded start to N,
+//                    explicitly and logged (lib/record-start.mjs); refused unless the record holds
+//                    every block from N up to the current start. A no-op once it has taken effect.
+//   --mark-history-complete --genesis-archive-root 0x… --history DIR=SHA256 [--history DIR=SHA256]...
+//                    mark the history below the recorded start complete, refused unless each
+//                    history's seal is the reviewed SHA256, no two disagree about a block, together
+//                    they hold every block from genesis up to the start, and block 1 links to the
+//                    genesis archive root; from then on continuity is from genesis.
 //   --log <file>     append one JSON object per poll. Written even when nothing is caught,
 //                    because "caught nothing" is only an honest claim if the looking is on
 //                    the record — an empty result set makes every universal statement
 //                    about it vacuously true, so the LOG is the evidence, not the snapshot.
 
-import { mkdir, writeFile, readFile, rename } from 'node:fs/promises';
+import { mkdir, writeFile, readFile, rename, rm, open } from 'node:fs/promises';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
+import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
+import { crossCheckUrlFromArgv } from './lib/cross-check-url.mjs';
 import { existsSync } from 'node:fs';
+import { runtimeCommitAt } from './lib/runtime-commit.mjs';
 import { appendFileSync } from 'node:fs';
-import { join, resolve } from 'node:path';
+import { join, resolve, basename } from 'node:path';
 
-import { replayTransaction, run, preflightToolchain, completeBlockCount, completeBlockNumbers }
+import { replayTransaction, run, preflightToolchain, completeBlockCount, completeBlockNumbers,
+         parseReplayBudgetS, parseBlockBudgetS, BlockBudgets, blockBudgetSpent,
+         metaDatV7Problem, ContainerConversionFailed, CONVERTIBLE_COMPACT_THRESHOLD }
   from './lib/replay.mjs';
-import { assertRefusalsAreClosed, refuseNotFirstInBlock,
-         refuseBodyNotSoughtFromStore,
-         chainPublishedNoPublicExecution } from './lib/refusal.mjs';
+import { assertRefusalsAreClosed, chainPublishedNoPublicExecution } from './lib/refusal.mjs';
 import { startBodyProxy, nodeBodyPublicCalls } from './lib/body-proxy.mjs';
 import { storeBasePath } from './backfill-bodies.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
-import { SNAPSHOT_FORMAT, assertReadableSnapshotFormat } from './lib/snapshot-format.mjs';
+import { SNAPSHOT_FORMAT, assertReadableSnapshotFormat, assertStatedFacts,
+         assertNoRetiredValues, formatForGrownSnapshot, retiredRows,
+         settleHeldFormat, assertNotNeedlesslyHeld }
+  from './lib/snapshot-format.mjs';
 // §5.3's six facts, stated by the producer that knows them rather than by the reader.
 import { RECORDER, PRESTATE_STRATEGY, costVectorForRow, executionsForRow }
   from './lib/producer-facts.mjs';
+import { reconcileFinalized, windowBlockCandidates, DeferredCandidates, recordBlocks,
+         recordedReplacement, PendingReplacements, trackHeldReplacement, trackOpenReplacement, replayBlockMoved,
+         unfitUnrecordedAnswer, heldPauseStep, listedInAnswer }
+  from './lib/finality.mjs';
+import { heldBase, promoteHeld, discardHeld, discardHeldBlocks, recoverHeld } from './lib/held-containers.mjs';
+import { parseTickBound, runBoundedTick } from './lib/follower-tick.mjs';
+import { initialiseRecordStart, requireRecordStart, assertRecordStartKept, keptRecordStart, lowerRecordStart,
+  markHistoryComplete, assertInitialiseFlagSpent } from './lib/record-start.mjs';
+import { readSealedHistory } from './site-publish.mjs';
+import { declaredReplayNode, nodeDeclarationFromArgv, publishableProvenance }
+  from './lib/node-trust.mjs';
+import { PINNED_NETWORK_CONFIG, readNetworkConfig, storeBases, allowStoreHostsFromArgv }
+  from './lib/aztec-network-config.mjs';
 
 const argv = process.argv.slice(2);
 const arg = (name, fallback) => {
@@ -127,6 +186,12 @@ const label = arg('label', chain === 'aztec-testnet' ? 'Real Aztec testnet data'
   : 'Real Aztec mainnet data');
 const snapDir = resolve(arg('snapshot', `client/fixtures/chain/${chain}`));
 const runtime = arg('runtime');
+// The interim cross-check (Chain-Data-Ingestion §4.9): a second, independent node every
+// historic state read is also asked of. Off when empty.
+// Parsed strictly (lib/cross-check-url.mjs): any doubt refuses, exit 2, before anything runs.
+let crossCheckUrl = '';
+try { crossCheckUrl = crossCheckUrlFromArgv(argv, url); }
+catch (e) { console.error(`follow-chain: ${e.message}`); process.exit(e.exitCode ?? 2); }
 
 // ── WHERE A BODY COMES FROM WHEN THE NODE NO LONGER HAS ONE ────────────────────────
 //
@@ -171,15 +236,23 @@ const runtime = arg('runtime');
 // `body-gone` event. When the runtime pin can parse these bodies, recovery begins with
 // no further change here.
 //
-// DERIVED, NEVER PASTED. The base URL comes from `txCollectionFileStoreUrls` in
-// `AztecProtocol/networks`' `network_config.json`; the path segment beneath it is
+// DERIVED, NEVER PASTED. The base URL comes from `txCollectionFileStoreUrls` in the PINNED
+// copy of `AztecProtocol/networks`' `network_config.json` (lib/aztec-network-config.mjs:
+// a vendored file at a recorded commit, hosts allow-listed); the path segment beneath it is
 // computed from THIS node's own `node_getNodeInfo`, so the store location cannot drift
 // onto a deployment the hashes did not come from.
 const network = arg('network', chain === 'aztec-testnet' ? 'testnet' : 'mainnet');
-const configRef = arg('config',
-  'https://raw.githubusercontent.com/AztecProtocol/networks/main/network_config.json');
+const configRef = arg('config', PINNED_NETWORK_CONFIG);
+const allowStoreHosts = allowStoreHostsFromArgv(argv);
 const bodyStore = arg('body-store', '');
 const noBodyStore = flag('no-body-store');
+// A cross-check with no body store has no proxy to run in: refuse at once, before any request.
+if (crossCheckUrl && noBodyStore && !flag('dry-run')) {
+  console.error('follow-chain: refusing to replay: --cross-check-url was given with --no-body-store, so the body '
+    + 'proxy that performs the cross-check is not running and replays would be unchecked '
+    + '(Chain-Data-Ingestion §4.9)');
+  process.exit(2);
+}
 const replayRps = Math.max(1, Number(arg('replay-rps', 6)));
 const avm = arg('avm', process.env.AVM_WASM_PATH);
 const ctWriter = arg('ct-writer', process.env.CT_WRITER_WASM_PATH);
@@ -188,15 +261,16 @@ const ctWriter = arg('ct-writer', process.env.CT_WRITER_WASM_PATH);
 //
 // `ctfs-container.md` §1e's threshold is a CEILING IN RAW BYTES. A container at
 // or below it is written at container version 6 with profile byte 1; one above
-// it is written full, at version 5. ZERO therefore means "never compact", and
-// is the default, so a run that does not pass this writes exactly the
-// containers it wrote before the option existed.
+// it is written full, at version 5. ZERO means "never compact". It is NOT the
+// default: every traced row's container is converted to meta.dat 7, and
+// meta-dat-v7 refuses a version-5 container. The default is the deployed
+// follower's 1 GiB (lib/replay.mjs CONVERTIBLE_COMPACT_THRESHOLD).
 //
 // It is read here and forwarded unconditionally rather than only when set —
 // see `lib/replay.mjs` for why an option exercised only on request is an option
 // whose absence is found by the one run that needs it.
 const compactThreshold = (() => {
-  const raw = arg('compact-threshold', process.env.CT_COMPACT_THRESHOLD ?? '0');
+  const raw = arg('compact-threshold', process.env.CT_COMPACT_THRESHOLD ?? String(CONVERTIBLE_COMPACT_THRESHOLD));
   if (!/^[0-9]+$/.test(String(raw))) {
     die(`--compact-threshold must be a non-negative integer of raw bytes, got [${raw}]. ` +
         'It is a CEILING: 0 means never compact, and a value below a container\'s own ' +
@@ -205,26 +279,92 @@ const compactThreshold = (() => {
   return String(raw);
 })();
 
+// ── `--replay-budget-s`, THE TIME A REPLAY MAY TAKE ───────────────────────────
+//
+// Forwarded to every replay as the runtime's `--budget-s`, and `run` stops the
+// driver's process group at budget + `REPLAY_KILL_GRACE_S`. Over it the row is
+// `runtime-budget-exceeded` (repairable), never a trace. Default 1200 s: see
+// `DEFAULT_REPLAY_BUDGET_S` in lib/replay.mjs for the 902 s measurement behind it.
+// Replays run one after another here, so without it one slow transaction holds
+// every transaction behind it.
+const replayBudgetS = (() => {
+  try {
+    return parseReplayBudgetS(arg('replay-budget-s', ''));
+  } catch (e) {
+    die(e.message);
+  }
+})();
+
+// ── `--meta-dat-v7`, THE CONVERTER EVERY TRACED ROW'S BYTES COME FROM ─────────
+// The container is converted before its digest is stated (lib/replay.mjs convertToMetaDat7), so
+// the archive's copy, which the uploader converts again and leaves as it is, is the row's. Asked
+// with the other required paths, after every flag's own value: see `missing` below.
+const metaDatV7 = arg('meta-dat-v7', process.env.CT_META_DAT_V7 ?? '');
+
+// ── `--block-budget-s`, THE TIME ONE BLOCK'S REPLAYS MAY TAKE TOGETHER ─────────
+//
+// Each replay's budget is its own or what is left of its block's, whichever is less, and a
+// transaction whose block's budget is spent before it starts is filed
+// `runtime-budget-exceeded` without a replay. Default 3600 s: `DEFAULT_BLOCK_BUDGET_S`.
+const blockBudgetS = (() => {
+  try {
+    return parseBlockBudgetS(arg('block-budget-s', ''));
+  } catch (e) {
+    die(e.message);
+  }
+})();
+const blockBudgets = new BlockBudgets(blockBudgetS);
+
 const nodeBin = arg('node', process.execPath);
 const intervalS = Number(arg('interval', 60));
 const deadlineMin = Number(arg('deadline-min', 480));
+// ── `--tick-max-candidates` / `--tick-max-min`, HOW LONG ONE TICK MAY RUN ─────────────────
+//
+// A tick replays the window's candidates serially, and nothing bounded it: a burst of 202
+// candidates at ~3.5 min each ran ten hours without a poll. Each bound ends the tick at the
+// next block boundary; `lib/follower-tick.mjs` holds the rule and the defaults' reasoning.
+const tickBound = (() => {
+  try {
+    return parseTickBound({ maxCandidates: arg('tick-max-candidates', undefined),
+                            maxMin: arg('tick-max-min', undefined) });
+  } catch (e) {
+    die(e.message);
+  }
+})();
 const until = Number(arg('until', 1));
 // THE DEMO'S ACTUAL BAR: whole blocks that step, not transactions that step. See
 // `completeBlockCount` in lib/replay.mjs for why the two are different targets.
 const untilComplete = Number(arg('until-complete-blocks', 0));
 const logPath = arg('log', '');
 const dryRun = flag('dry-run');
-const backfillCap = Number(arg('backfill-cap', 400));
 
-const die = (m) => { console.error(`follow-chain: ${m}`); process.exit(2); };
+// A FUNCTION DECLARATION, SO IT IS HOISTED. It was `const die = (m) => ...` here, below the
+// argument parsing that calls it, so a bad `--compact-threshold` died with "ReferenceError: Cannot
+// access 'die' before initialization" instead of the sentence it was meant to print.
+function die(m) { console.error(`follow-chain: ${m}`); process.exit(2); }
 
+// EVERY REQUIRED PATH THAT IS MISSING IS NAMED AT ONCE, one line each, so a person who starts
+// the follower bare reads the whole list and not one item per attempt.
+const missing = [];
 if (!dryRun) {
-  if (!runtime) die('--runtime <path-to-aztec-avm-runtime> is required. This repository carries no AVM.');
-  if (!avm) die('--avm <avm.wasm> (or $AVM_WASM_PATH) is required. It must be the --import-memory build.');
-  if (!ctWriter) die('--ct-writer <aztec_ct_writer.wasm> (or $CT_WRITER_WASM_PATH) is required.');
-  for (const [what, p] of [['runtime', runtime], ['avm', avm], ['ct-writer', ctWriter]]) {
-    if (!existsSync(p)) die(`${what} path does not exist: ${p}`);
+  for (const [what, p, need] of [
+    ['runtime', runtime, '--runtime <path-to-aztec-avm-runtime> is required. This repository carries no AVM.'],
+    ['avm', avm, '--avm <avm.wasm> (or $AVM_WASM_PATH) is required. It must be the --import-memory build.'],
+    ['ct-writer', ctWriter, '--ct-writer <aztec_ct_writer.wasm> (or $CT_WRITER_WASM_PATH) is required.']]) {
+    if (!p) missing.push(need);
+    else if (!existsSync(p)) missing.push(`${what} path does not exist: ${p}`);
   }
+}
+{ const why = metaDatV7Problem(metaDatV7); if (why) missing.push(why); }
+if (missing.length > 0) die(missing.join('\nfollow-chain: '));
+
+let REPLAY_NODE = null; // the declared node (§4.9); null for a dry run, which replays nothing
+if (!dryRun) {
+  // Every replay reads state from `url` and checks it against nothing else (§4.9): refuse,
+  // before any request, unless that node is the declared one.
+  try { REPLAY_NODE = declaredReplayNode({ url, chain, crossCheckUrl, ...nodeDeclarationFromArgv(argv) }); }
+  catch (e) { console.error(`follow-chain: ${e.message}`); process.exit(e.exitCode ?? 65); }
+  await resolveNodeRefs(); // the declared node's addresses, replaced literally in every detail (B3)
 }
 
 let rpcId = 0;
@@ -264,6 +404,10 @@ const log = (obj) => {
 const heartbeat = (phase, extra = {}) => log({ event: 'heartbeat', phase, ...extra });
 
 // ── the snapshot, loaded or started ──────────────────────────────────────────────────
+// Rows the loaded file already carried with a value `current` prohibits. Only these may carry
+// one when the snapshot is saved; see `loadSnapshot` and `saveSnapshot`.
+const legacyRetired = new Set();
+
 async function loadSnapshot() {
   const p = join(snapDir, 'snapshot.json');
   if (existsSync(p)) {
@@ -283,7 +427,22 @@ async function loadSnapshot() {
     // EXISTING rows do not carry the member is the migration's job, not this tool's — and
     // `assertRefusalsAreClosed` refuses the save, naming the rows, rather than stamping a
     // token over rows that do not meet it.
-    existing.format = SNAPSHOT_FORMAT;
+    //
+    // `@4` (L6) IS STAMPED ONLY OVER A FILE WHOSE ROWS IT ALLOWS. `@4` prohibits
+    // `not-first-in-block`, and a follower snapshot grown since before L6 holds such rows.
+    // They are not rewritten: Chain-Data-Ingestion §6.2 ⑥ replaces them through a re-decided
+    // set and never edits the live snapshot. So that file keeps the newest token that allows
+    // them (`@3`), whose requirements this follower still meets, and every row this follower
+    // ADDS is held to `@4`'s prohibition in `saveSnapshot` all the same.
+    existing.format = formatForGrownSnapshot(existing);
+    if (existing.format !== SNAPSHOT_FORMAT) {
+      const kept = retiredRows(existing, SNAPSHOT_FORMAT);
+      log({ event: 'snapshot-format', format: existing.format, current: SNAPSHOT_FORMAT,
+            retiredRows: kept.length,
+            why: `${kept.length} row(s) written before L6 carry a value ${SNAPSHOT_FORMAT} `
+              + `prohibits; they await re-decision (§6.2 ⑥) and are not rewritten here` });
+    }
+    for (const h of retiredRows(existing, SNAPSHOT_FORMAT)) legacyRetired.add(h.txHash);
     return existing;
   }
   // `@2` for a snapshot this tool STARTS: every untraced row it writes carries a
@@ -294,7 +453,11 @@ async function loadSnapshot() {
     // §5.3: who recorded this and in what schema, and how the prestate was obtained.
     // These were `const`s in the READER until they moved here, which is where they were
     // always facts — every published trace address is derived from the first two.
-    provenance: { kind: 'live-capture', chain, label, endpoint: url,
+    // NO `endpoint`: the node URL is never published (it rode into snapshot.json, the chain
+    // summary and the R2 observation record). The replay node is published as its kind, label and decision.
+    provenance: { kind: 'live-capture', chain, label,
+                  // §4.9: the node replays read state from, and why it is acceptable.
+                  ...(dryRun ? {} : { replayNode: REPLAY_NODE.provenance }),
                   recorder: { ...RECORDER }, prestateStrategy: PRESTATE_STRATEGY },
     captures: [],
     window: null,
@@ -307,7 +470,16 @@ async function loadSnapshot() {
 /** Write the snapshot atomically. A follower is killed by whoever is running it, and a
  *  half-written committed fixture would be a corrupt data plane rather than a missed
  *  capture. */
+// THE RECORDED START AS LAST SET OR EXPLICITLY CHANGED (lib/record-start.mjs). Every save checks
+// the record still states it: nothing changes the start silently.
+let keptStart = 'null';
+// A COLD START's first block, from --initialise-record-start N; null otherwise.
+let coldStartFrom = null;
+
 async function saveSnapshot(s) {
+  assertPublishableProvenance(s, 'tools/chain/follow-chain.mjs'); // §4.9, the write-time gate
+  // The recorded start as kept (lib/record-start.mjs), checked before anything is written too.
+  assertRecordStartKept(s, keptStart);
   // ING-3's GATE, and it is here rather than in `recount` on purpose: this is the moment
   // the claim becomes a committed file. `assertRefusalsAreClosed` throws
   // `UnexplainedAbsence` naming every transaction that is untraced with no reason from the
@@ -315,10 +487,37 @@ async function saveSnapshot(s) {
   // dies instead — an unexplained absence is a defect, not an outcome, and the one thing
   // that must never happen is that it is published and nobody notices.
   assertRefusalsAreClosed(s.transactions);
+  // CPC-7's gate, beside ING-3's and for its reason: `loadSnapshot` stamps the current
+  // token over a snapshot it grows, and from `@3` on that token promises §5.3's facts. A
+  // grown file that lacks one — an older capture this follower did not write — is refused
+  // here, naming each, rather than written under a token whose promise it breaks.
+  assertStatedFacts(s, join(snapDir, 'snapshot.json'));
+  // L6's gate (Data-Contract.md §5.2a, S5-NOT-FIRST-IN-BLOCK-RETIRED). Under the file's own
+  // token, and then for every row this follower ADDED under `current`: a grown file that
+  // kept `@3` for its pre-L6 rows does not let a new `not-first-in-block` row through.
+  //
+  // AND THE `@3` HOLD IS RE-DECIDED AT EVERY SAVE, not only at load: a reorg can drop the
+  // last legacy row (lib/finality.mjs), and from then on the file is written at `@4`.
+  settleHeldFormat(s);
+  assertNoRetiredValues(s, join(snapDir, 'snapshot.json'));
+  assertNotNeedlesslyHeld(s, join(snapDir, 'snapshot.json'));
+  assertNoRetiredValues({ format: SNAPSHOT_FORMAT,
+                          transactions: s.transactions.filter((t) => !legacyRetired.has(t.txHash)) },
+                        `${join(snapDir, 'snapshot.json')} (rows this follower wrote)`);
   const p = join(snapDir, 'snapshot.json');
   const tmp = `${p}.tmp`;
   await writeFile(tmp, JSON.stringify(s, null, 1) + '\n');
+  // ON DISK BEFORE ANYTHING MOVES (lib/held-containers.mjs moves a replaced block's files in
+  // after this returns): the file is synced before its rename and the folder after it, so a power
+  // loss cannot leave an old record beside the new block's files.
+  await syncPath(tmp, 'r+');
   await rename(tmp, p);
+  await syncPath(snapDir, 'r');
+}
+
+async function syncPath(path, flags) {
+  const fh = await open(path, flags);
+  try { await fh.sync(); } finally { await fh.close(); }
 }
 
 // THE TALLY IS `lib/recount.mjs`'s. This file carried its own copy, `ingest-range.mjs`
@@ -335,6 +534,65 @@ async function main() {
   await mkdir(join(snapDir, 'ct'), { recursive: true });
   await mkdir(join(snapDir, 'sources'), { recursive: true });
   const snap = await loadSnapshot();
+
+  // ── THE RECORDED START (lib/record-start.mjs) ──────────────────────────────────────────────
+  // Set ONCE, by the explicit, logged --initialise-record-start N: for a record that holds blocks,
+  // N must be its lowest block; for a cold start, the follower records from N. A record that
+  // states none, because it lost the field or was wiped, is never set again: the follower stops
+  // and says so. Changed afterwards only by --lower-record-start N --record-start-reason TEXT and
+  // by --mark-history-complete with the sealed --history directories. --initialise-record-start
+  // is SINGLE USE: once the record states a start, a run that still carries it stops and says
+  // to remove it, so it cannot restart a wiped record by itself. --lower-record-start and
+  // --mark-history-complete left in place are no-ops once they have taken effect.
+  {
+    const initArg = arg('initialise-record-start', undefined);
+    let changed = false;
+    if (snap.recordStart === undefined && dryRun) {
+      log({ event: 'record-start-absent', consequence: '--dry-run writes no record, so none is set' });
+    } else if (snap.recordStart === undefined) {
+      if (initArg === undefined) {
+        die('the record states no recorded start (a wiped record, or a deleted field). It is never set again by '
+          + 'itself; the operator sets it once with --initialise-record-start N');
+      }
+      if (snap.blocks.length) {
+        const set = initialiseRecordStart(snap, Number(initArg), { setFrom: 'existing-record' });
+        log({ event: 'record-start-initialised', block: set.block, setFrom: set.setFrom, history: set.history });
+        changed = true;
+      } else {
+        coldStartFrom = Number(initArg);
+        if (!Number.isSafeInteger(coldStartFrom) || coldStartFrom < 1) die(`--initialise-record-start ${initArg} is not a block number`);
+        log({ event: 'record-start-pending', block: coldStartFrom, setFrom: 'cold-start' });
+      }
+    } else {
+      requireRecordStart(snap);
+      // SINGLE USE: the start is set, so the flag must be gone from the unit (lib/record-start.mjs).
+      // Exit 78 (EX_CONFIG), its own code, so a unit can name it in RestartPreventExitStatus and
+      // stop restarting until the operator has removed the flag, instead of looping on it.
+      try { assertInitialiseFlagSpent(snap, initArg); } catch (e) { console.error(`follow-chain: ${e.message}`); process.exit(78); }
+    }
+    const lowerTo = arg('lower-record-start', undefined);
+    if (lowerTo !== undefined && snap.recordStart && Number(lowerTo) !== snap.recordStart.block) {
+      const e = lowerRecordStart(snap, Number(lowerTo), { reason: arg('record-start-reason', '') });
+      log({ event: 'record-start-lowered', ...e });
+      changed = true;
+    }
+    if (flag('mark-history-complete') && snap.recordStart && snap.recordStart.history !== 'complete') {
+      // Each as DIR=SHA256: the seal the operator reviewed, which the history's own seal must equal.
+      const specs = argv.flatMap((a, i) => (a === '--history' && i + 1 < argv.length ? [argv[i + 1]] : []));
+      const histories = specs.map((spec) => {
+        const at = spec.lastIndexOf('=');
+        const dir = at > 0 ? spec.slice(0, at) : spec;
+        const { snap: hs, seal } = readSealedHistory(dir);
+        return { name: basename(dir), snap: hs, sealSha256: seal?.sha256, expectedSha256: at > 0 ? spec.slice(at + 1) : null };
+      });
+      const rs = markHistoryComplete(snap, histories, { genesisArchiveRoot: arg('genesis-archive-root', null) });
+      log({ event: 'record-start-history-complete', block: rs.block, historySets: rs.historySets,
+            historySeals: rs.historySeals, genesisArchiveRoot: rs.genesisArchiveRoot });
+      changed = true;
+    }
+    keptStart = keptRecordStart(snap);
+    if (changed && !dryRun) await saveSnapshot(snap);
+  }
 
   const nodeInfo = await rpc('node_getNodeInfo');
   if (nodeInfo?.__err) die(`the node refused getNodeInfo: ${nodeInfo.__err}`);
@@ -360,18 +618,12 @@ async function main() {
   // process will use for every replay it makes, and re-reading it mid-watch would let a
   // snapshot claim two recorder versions for one session.
   //
-  // AND IT FALLS BACK TO A FILE, because a PACKAGED runtime has no `.git`. `run` does not
-  // throw on a non-zero exit, so before this the nix-built follower would have recorded an
-  // EMPTY runtimeCommit and every capture it made would have claimed no recorder version —
-  // silently, and indistinguishably from a capture made by a runtime that has one. The
-  // packaged runtime writes its pinned revision to `.runtime-commit`; a git checkout has no
-  // such file and is unaffected. Read only when git has nothing to say, so a real checkout
-  // always wins over a stamp that could be stale.
-  const runtimeCommit = dryRun ? ''
-    : (await run('git', ['rev-parse', 'HEAD'], runtime)).out.trim()
-      || (existsSync(join(runtime, '.runtime-commit'))
-          ? (await readFile(join(runtime, '.runtime-commit'), 'utf8')).trim()
-          : '');
+  // AND IT FALLS BACK TO A FILE, because a PACKAGED runtime has no `.git`: it writes its
+  // pinned revision to `.runtime-commit`. A real checkout always wins over a stamp that could
+  // be stale. And git is trusted only for a runtime that IS its own repository: a runtime
+  // directory that merely sits inside another repository would otherwise report THAT
+  // repository's HEAD, with exit 0 (`lib/runtime-commit.mjs`). '' when neither source holds.
+  const runtimeCommit = dryRun ? '' : runtimeCommitAt(runtime);
 
   const stopReached = () =>
     (until > 0 && caught >= until)
@@ -396,12 +648,11 @@ async function main() {
     let why = '';
     if (!base) {
       try {
-        const res = await fetch(configRef);
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        base = (await res.json())?.[network]?.txCollectionFileStoreUrls?.[0] ?? '';
+        // A refused host throws here and leaves the follower node-only: fail closed.
+        base = storeBases(await readNetworkConfig(configRef), network, { allowHosts: allowStoreHosts })[0] ?? '';
         if (!base) why = `${configRef} declares no txCollectionFileStoreUrls for ${network}`;
       } catch (e) {
-        why = `could not read ${configRef}: ${e.message}`;
+        why = `could not use ${configRef}: ${e.message}`;
       }
     }
     let basePath = '';
@@ -413,7 +664,7 @@ async function main() {
       try {
         proxy = await startBodyProxy({
           upstreamUrl: url, runtime, storeBase: base, storeBasePath: basePath,
-          bodyDir: join(snapDir, 'bodies'), rps: replayRps,
+          bodyDir: join(snapDir, 'bodies'), rps: replayRps, crossCheckUrl,
           log: (m) => log({ event: 'body-proxy', message: m }),
         });
         replayUrl = proxy.url;
@@ -436,10 +687,40 @@ async function main() {
           reason: 'no --runtime, so nothing is replayed and no body is needed' });
   }
 
+  // THE CROSS-CHECK FAILS CLOSED. It lives in the body proxy; a run that asked for it and has
+  // no proxy (it would not start, or --no-body-store) would replay unchecked, so it refuses.
+  if (crossCheckUrl && !dryRun && !proxy) {
+    console.error('follow-chain: refusing to replay: --cross-check-url was given but the body proxy that '
+      + 'performs the cross-check is not running (it did not start, or --no-body-store), so replays would be '
+      + 'unchecked (Chain-Data-Ingestion §4.9)');
+    process.exit(2);
+  }
+
   const startedAt = Date.now();
   const deadline = startedAt + deadlineMin * 60_000;
+  // What a stop left between a save and a move of a replaced block's replays is finished first.
+  if (!dryRun) await recoverHeld(snapDir, snap, log);
   const seen = new Set(snap.transactions.map((t) => t.txHash));
   const knownBlocks = new Map(snap.blocks.map((b) => [b.number, b]));
+  let heldReplacement = null;   // lib/finality.mjs trackHeldReplacement
+  const installedHeld = [];     // lib/held-containers.mjs promoteHeld: rows whose files wait for a move
+  // A HELD GROUP THAT A CANDIDATE COULD NOT COMPLETE: `{ tx, block, hash, sincePoll }`. Later polls
+  // ask that candidate's body first; while it is still not to be had, the group gets no turn and
+  // the rest of the window does (PendingReplacements `pause`), and it is shown on the poll event.
+  let heldBlocker = null;
+  // A replacement open but not complete, across polls (lib/finality.mjs `trackOpenReplacement`).
+  let openReplacement = null;
+  // Whether a replay of `txHash` could be had now: the node keeps the body, or the store holds it
+  // verified and is not throttled; and no cross-check stop is in force. Asks, writes nothing.
+  const bodyObtainable = async (txHash) => {
+    if (proxy && (proxy.crossCheckMismatched || proxy.crossCheckUnreachable)) return { obtainable: false, outcome: 'cross-check-stop' };
+    const byHash = await rpc('node_getTxByHash', [txHash]);
+    if (byHash && !byHash.__err) return { obtainable: true, outcome: 'node' };
+    if (!proxy) return { obtainable: false, outcome: 'no-store' };
+    if (proxy.storeThrottled) return { obtainable: false, outcome: 'store-throttled' };
+    const ans = await proxy.inspect(txHash);
+    return { obtainable: ans.outcome === 'verified', outcome: `store-${ans.outcome}` };
+  };
   let caught = 0;
   let polls = 0;
   let bodiesFromStore = 0;
@@ -471,6 +752,7 @@ async function main() {
   log({ event: 'start', chain, url, nodeVersion: nodeInfo.nodeVersion,
         knownTransactions: seen.size, knownBlocks: knownBlocks.size,
         intervalS, deadlineMin, until, untilComplete, dryRun,
+        tickMaxCandidates: tickBound.maxCandidates, tickMaxMin: tickBound.maxMin,
         completeBlocks: completeBlockCount(snap),
         completeBlockNumbers: completeBlockNumbers(snap) });
 
@@ -507,8 +789,20 @@ async function main() {
   let consecutivePollFailures = 0;
   let unreachable = null;
 
+  // THE CANDIDATES A BOUNDED TICK LEFT (lib/finality.mjs `DeferredCandidates`). The block
+  // record stops below the oldest of them, so the backfill writes no row for one and claims no
+  // progress past it; the next poll offers it again while it is in the window. In memory only:
+  // a deferred block is not in the record, so a restart simply lists it again.
+  const deferred = new DeferredCandidates();
+
+  // THE DECLARATION CAN END WHILE THIS RUN GOES ON (§4.9: an entry is removed, or its last day passes). Asked
+  // before each poll and before each replay; what was replayed until then is saved.
+  let nodeRefused = null;
   while (Date.now() < deadline) {
+    nodeRefused = REPLAY_NODE?.refusedNow() ?? null;
+    if (nodeRefused) break;
     polls++;
+    const tickStartedAt = Date.now();
     const tip = await rpc('node_getBlockNumber');
     const finalized = await rpc('node_getBlockNumber', ['finalized']);
     if (tip?.__err || finalized?.__err) {
@@ -532,36 +826,102 @@ async function main() {
     // if two are waiting, the one with the least time left is NOT the one to take, since
     // it may prune mid-replay. The newest has the full window ahead of it.
     const candidates = [];
+    // The lowest unrecorded height whose answer was unfit this poll: the record stays below it.
+    let unfitLow = Infinity;
+    // A RECORDED BLOCK THE NODE HAS REPLACED, ABOVE FINALITY (lib/finality.mjs
+    // `PendingReplacements`): found here, swapped in place once its rows are complete.
+    const pending = new PendingReplacements();
     for (let n = tip; n > finalized; n--) {
       const head = await rpc('node_getBlock', [n]);
-      if (!head || head.__err) continue;
+      if (!head || head.__err) { if (!knownBlocks.has(n)) unfitLow = Math.min(unfitLow, n); continue; }
       const mana = String(head.header.totalManaUsed);
-      if (/^0x0*$/.test(mana)) continue;
-      const full = await rpc('node_getBlock', [n, { includeTransactions: true }]);
-      for (const [i, eff] of (full?.body?.txEffects ?? []).entries()) {
-        if (seen.has(eff.txHash)) continue;
-        // Only the first transaction in a block can be re-executed from published data:
-        // replaying transaction k needs the state after k-1 and the node does not serve
-        // intra-block intermediate state. This is the runtime's constraint, not ours.
-        if (i !== 0) {
-          candidates.push({ txHash: eff.txHash, blockNumber: n, txIndexInBlock: i,
-                            revertCode: eff.revertCode, transactionFee: eff.transactionFee,
-                            skip: 'not-first-in-block' });
-          continue;
-        }
-        candidates.push({ txHash: eff.txHash, blockNumber: n, txIndexInBlock: i,
-                          revertCode: eff.revertCode, transactionFee: eff.transactionFee });
+      const empty = /^0x0*$/.test(mana);
+      const full = empty ? null : await rpc('node_getBlock', [n, { includeTransactions: true }]);
+      const rep = recordedReplacement(knownBlocks, n, head, full);
+      if (rep) {
+        pending.open(rep, { snap, seen });
+        log({ event: 'window-reorg-found', block: n, was: rep.was, now: rep.now, txs: rep.row.transactions.length });
       }
+      if (unfitUnrecordedAnswer({ knownBlocks, n, head, full })) unfitLow = Math.min(unfitLow, n);
+      // A REPLAY THE REORG MOVED, AND THE NEW BLOCK DOES NOT LIST: no longer deferred here.
+      for (const tx of deferred.notListed(n, listedInAnswer(n, head, full))) {
+        log({ event: 'deferred-not-listed', tx, block: n,
+              consequence: 'the block at this height no longer lists it; it no longer holds the record below it' });
+      }
+      if (empty) continue;
+      // EVERY TRANSACTION OF THE BLOCK, IN INDEX ORDER (L6, intra-block replay). This
+      // skipped index > 0 as `not-first-in-block`, because the runtime could replay only the
+      // first transaction against the parent state. The runtime now builds the state
+      // transaction k saw from the parent state and the published effects of 0..k-1 (the
+      // intra-block overlay, Chain-Data-Ingestion §3.1) and refuses by name where it cannot,
+      // so every transaction is sent to it. Index order within the block is kept: blocks
+      // stay newest first for the window's reason above, and the candidates of one block
+      // stay together and in the order the body lists them. The selection is
+      // `lib/finality.mjs windowCandidates`, so a selftest can drive it.
+      // Only from answers fit to be believed, and at a recorded height only the recorded block's or
+      // the opened replacement's (lib/finality.mjs `windowBlockCandidates`).
+      candidates.push(...windowBlockCandidates({ knownBlocks, n, head, full, seen, opened: pending.has(n) }));
     }
 
-    const replayable = candidates.filter((c) => !c.skip);
+    // A replaced block that needs no replay (it is empty, or every row is already from it) is
+    // installed now; one that does goes first in the tick, so the swap completes in it.
+    // `unsaved`: a change the per-replay save did not write because a replacement was held.
+    // `installedHeld`: rows of installed swaps whose held files go in place after the next save; a
+    // move that failed stays in it (it lives across polls) and is tried again after the next save.
+    // The candidate that held a group back last time, asked first: its body back, it goes first in
+    // the group; still gone, the group waits this poll. A group that is no longer pending (installed,
+    // finalized, or replaced again) ends the hold.
+    heldBlocker = await heldPauseStep({ blocker: heldBlocker, pending, obtainable: bodyObtainable, polls, log });
+    const early = pending.installComplete(snap, { seen, knownBlocks, log, quietRefusal: Boolean(heldReplacement) });
+    let unsaved = Boolean(early);
+    if (early) installedHeld.push(...early.flatMap((r) => r.rows));
+    // A swap that would not link is held across polls, and shown on every poll until it ends.
+    heldReplacement = trackHeldReplacement(heldReplacement, pending.refused, tip, log);
+    openReplacement = trackOpenReplacement(openReplacement, pending.refused ? null : pending, tip, log);
+    const replayable = pending.orderFirst(candidates);
     log({ event: 'poll', n: polls, tip, finalized, windowBlocks: tip - finalized,
           inWindow: candidates.length, candidates: replayable.length,
+          recordGap: snap.recordGap?.block ?? null,
+          replacementHeld: heldReplacement
+            ? { blocks: heldReplacement.blocks, brokenAt: heldReplacement.brokenAt, forBlocks: heldReplacement.forBlocks } : null,
+          replacementPaused: pending.paused ?? null,
+          replacementOpen: openReplacement ? { blocks: openReplacement.blocks, forBlocks: openReplacement.forBlocks } : null,
           caught, completeBlocks: completeBlockCount(snap),
           elapsedMin: Math.round((Date.now() - startedAt) / 60000) });
 
     // ── 2. take one, and ASK whether its body is still there ────────────────────────
-    for (const c of replayable) {
+    //
+    // BOUNDED (lib/follower-tick.mjs): after `--tick-max-candidates` candidates or
+    // `--tick-max-min` minutes, whichever comes first, the tick ends at the next block
+    // boundary and the follower polls again; the run deadline is checked between candidates.
+    // `offer` is one candidate's turn: `return` goes on to the next, `'stop'` ends the run.
+    // Candidates whose block moved around their replay: deferred after the tick, so the record
+    // stops below them and the backfill writes them no late row while they are in the window.
+    const movedThisTick = [];
+    const unprovableThisTick = [];   // replays with a state answer that could not be proven: deferred, with that reason
+    const offer = async (c) => {
+      // ONE ROW PER TRANSACTION: a candidate listed twice in one poll (a torn view: a replaced block
+      // and a recorded one both listing it) is replayed once; and a candidate a row of the record
+      // already names is never replayed in place, where its files are that row's.
+      if (seen.has(c.txHash)) return 'skip';
+      if (!pending.has(c.blockNumber) && snap.transactions.some((t) => t.txHash === c.txHash)) {
+        log({ event: 'candidate-has-row', tx: c.txHash, block: c.blockNumber,
+              consequence: 'not replayed in place: a row of the record names its files' });
+        return 'skip';
+      }
+      // THE CROSS-CHECK STOPPED REPLAYING FOR THIS RUN. Two nodes disagreed (or the second
+      // could not be asked), so no answer either gives is trusted until a person looks.
+      // Observation continues; a later run replays what this one did not.
+      if (proxy && (proxy.crossCheckMismatched || proxy.crossCheckUnreachable)) {
+        log({ event: 'cross-check-stop', tx: c.txHash,
+              state: proxy.crossCheckMismatched ? 'mismatch' : 'unreachable',
+              first: proxy.stats.crossCheck.firstMismatch,
+              consequence: 'not replayed this run; no row written for it' });
+        return;
+      }
+      // The declaration ended: no further replay. The candidate is deferred, so the record stops
+      // below it, and the run ends after this tick's save.
+      if (REPLAY_NODE?.refusedNow()) { movedThisTick.push(c); return 'stop'; }
       const byHash = await rpc('node_getTxByHash', [c.txHash]);
       const bodyRetained = !!byHash && !byHash.__err;
       let bodySource = 'node';
@@ -575,7 +935,7 @@ async function main() {
         if (!proxy) {
           log({ event: 'body-gone', tx: c.txHash, block: c.blockNumber,
                 askedStore: false, reason: 'no body store resolved for this run' });
-          continue;
+          return;
         }
         // THE STORE'S OWN ANSWER, before a process is spent on it. `inspect` decodes the
         // body once and caches it, so the replay a moment later pays nothing for this.
@@ -592,7 +952,7 @@ async function main() {
           // reason is now the STORE's answer and not an assumption.
           log({ event: 'body-gone', tx: c.txHash, block: c.blockNumber,
                 askedStore: true, storeOutcome: ans.outcome, storeReason: ans.reason });
-          continue;
+          return;
         }
         if (proxy.storeThrottled) {
           // The store has refused past the honoured wait. Every later transaction would
@@ -600,7 +960,7 @@ async function main() {
           // stops asking rather than filing a queue of them.
           log({ event: 'body-store', state: 'throttled', tx: c.txHash,
                 consequence: 'no further bodies are sought from the store this run' });
-          continue;
+          return;
         }
         bodySource = 'store';
         bodiesFromStore += 1;
@@ -610,14 +970,28 @@ async function main() {
       }
       log({ event: 'catch', tx: c.txHash, block: c.blockNumber, tip, finalized,
             blocksOfHeadroom: c.blockNumber - finalized });
-      if (dryRun) { seen.add(c.txHash); continue; }
+      if (dryRun) { seen.add(c.txHash); return; }
 
+      // THE BLOCK AROUND THE REPLAY (lib/finality.mjs `replayBlockMoved`): read directly before, and
+      // again directly after, so the row names the block its replay ran on, not the poll's.
+      const blockBefore = await rpc('node_getBlock', [c.blockNumber]);
       const capturedAt = new Date().toISOString();
+      // A REPLAY FOR A REPLACED BLOCK STILL HELD writes beside the record, not over the container
+      // of the old block's row the record keeps (lib/held-containers.mjs); moved in after the save
+      // that installs it, removed if the swap is dropped.
+      const writeBase = pending.has(c.blockNumber) ? await heldBase(snapDir, c.blockHash, c.txHash) : snapDir;
       const ctRel = `ct/${c.txHash}.ct`;
       // The source bundle sits beside the container in the snapshot and is asked for on
       // every replay. `replayTransaction` names it in the row only when the driver actually
       // wrote bundles into it — see `sourceBundleCount` there.
       const srcRel = `sources/${c.txHash}.json`;
+      // IN PLACE, NOTHING OLD UNDER THESE NAMES: a row dropped earlier (another block's) left its
+      // files, and a replay that writes no sources would have the old file named on its row. No row
+      // of the record names them (this transaction has none), so they go.
+      if (writeBase === snapDir) {
+        await rm(join(snapDir, ctRel), { force: true });
+        await rm(join(snapDir, srcRel), { force: true });
+      }
       // ── A PRIVATE-ONLY TRANSACTION IS DECIDED FROM ITS BODY, BEFORE ANY REPLAY ─────────
       //
       // This producer used to replay first and reclassify the crash: upstream reads
@@ -649,19 +1023,91 @@ async function main() {
                 consequence: 'replayed; its outcome is whatever the driver does' });
         }
       }
+      // THE BLOCK'S BUDGET (`--block-budget-s`): this replay gets its own budget or what is
+      // left of its block's, whichever is less, and none at all once the block's is spent.
+      const txBudgetS = publicCalls === 0 ? 0 : blockBudgets.budgetFor(c.blockNumber, replayBudgetS);
+      const replayStarted = Date.now();
+      // ITS OWN PATH ON THE PROXY, one per replay: its state answers are counted for it alone.
+      const session = proxy ? proxy.replaySession(c.txHash) : null;
       const decided = publicCalls === 0
         ? { replayed: false, publicCalls: 0,
             ...chainPublishedNoPublicExecution({ blockNumber: c.blockNumber }) }
+        : txBudgetS === 0
+        ? blockBudgetSpent(c.blockNumber, blockBudgetS)
         : await replayTransaction({
             // THROUGH THE PROXY when one is up: it answers `getTxByHash` from the file store
             // and forwards everything else, so a body the node has pruned is transparent to
             // the driver — and the proxy is also the one choke point pacing the endpoint,
             // which `aztec-testnet.drpc.org` makes necessary at 12 req/s sustained.
-            nodeBin, runtime, url: replayUrl, txHash: c.txHash,
-            ctPath: join(snapDir, ctRel), ctRelative: ctRel,
-            sourcesPath: join(snapDir, srcRel), sourcesRelative: srcRel,
-            avm, ctWriter, compactThreshold,
+            // the session above: its own path, so its state answers are counted for it alone
+            nodeBin, runtime, url: session ? session.url : replayUrl, txHash: c.txHash, blockNumber: c.blockNumber,
+            // the store's answer for this key, when this run asked it: what decides whether a
+            // runtime SettledTransactionNotFound is body-unavailable or not-attempted
+            storeOutcome: storeOutcome ?? undefined,
+            ctPath: join(writeBase, ctRel), ctRelative: ctRel,
+            sourcesPath: join(writeBase, srcRel), sourcesRelative: srcRel,
+            avm, ctWriter, compactThreshold, budgetS: txBudgetS, metaDatV7,
+          }).catch((e) => {
+            if (!(e instanceof ContainerConversionFailed)) throw e;
+            return { conversionFailed: e.message };
           });
+      // THE BLOCK'S TIME IS SPENT FIRST, before anything below can `continue`: a replay discarded
+      // for a cross-check disagreement still ran, and its time counts against its block's budget.
+      if (publicCalls !== 0 && txBudgetS !== 0) blockBudgets.spend(c.blockNumber, Date.now() - replayStarted);
+      // A disagreement that arrived DURING this replay is not this transaction's outcome:
+      // the proxy refused a call, and the driver's death on it says nothing about the
+      // transaction. Write no row; the loop head above stops further replays this run.
+      if (proxy && (proxy.crossCheckMismatched || proxy.crossCheckUnreachable)) {
+        log({ event: 'cross-check-stop', tx: c.txHash,
+              state: proxy.crossCheckMismatched ? 'mismatch' : 'unreachable',
+              first: proxy.stats.crossCheck.firstMismatch,
+              consequence: 'the replay in flight is discarded; no row written for it' });
+        // its files go too (no row names them; held ones go with their block at the tick's end)
+        if (writeBase === snapDir) {
+          await rm(join(snapDir, ctRel), { force: true });
+          await rm(join(snapDir, srcRel), { force: true });
+        }
+        return;
+      }
+      // A STATE ANSWER THAT COULD NOT BE PROVEN (the second node had pruned the block and the
+      // first node's answer carried no proof: Chain-Data-Ingestion §4.9 limit 4) DECIDES NOTHING:
+      // no row, its files go, and it is DEFERRED like a replay whose block moved, so the follower
+      // goes on with the next one and never stands still at it. (A contradiction stops above.)
+      const account = session ? session.take() : { compared: 0, proven: 0, unprovable: [] };
+      if (account.unprovable.length) {
+        log({ event: 'state-unprovable', tx: c.txHash, block: c.blockNumber, unprovable: account.unprovable,
+              consequence: 'no row written; the replay\'s files are dropped, and it is deferred' });
+        if (writeBase === snapDir) {
+          await rm(join(snapDir, ctRel), { force: true });
+          await rm(join(snapDir, srcRel), { force: true });
+        } else {
+          await discardHeld(snapDir, [{ txHash: c.txHash, blockHash: c.blockHash }], { dropEmptyAfter: false });
+        }
+        unprovableThisTick.push(c);
+        return;
+      }
+      // A CONVERSION THAT FAILED IS NO ROW: the container is dropped and the transaction is
+      // offered again, like any replay that ended without one.
+      if (decided.conversionFailed) {
+        log({ event: 'container-conversion-failed', tx: c.txHash, block: c.blockNumber, why: decided.conversionFailed,
+              consequence: 'no row written; the replay\'s files are dropped, and it is offered again' });
+        await rm(join(writeBase, ctRel), { force: true });
+        await rm(join(writeBase, srcRel), { force: true });
+        return;
+      }
+      const moved = replayBlockMoved(c, blockBefore, await rpc('node_getBlock', [c.blockNumber]), decided);
+      if (moved) {
+        log({ event: 'replay-block-moved', tx: c.txHash, ...moved,
+              consequence: 'no row written; the replay\'s files are dropped, and the window offers it again' });
+        if (writeBase === snapDir) {
+          await rm(join(snapDir, ctRel), { force: true });
+          await rm(join(snapDir, srcRel), { force: true });
+        } else {
+          await discardHeld(snapDir, [{ txHash: c.txHash, blockHash: c.blockHash }], { dropEmptyAfter: false });
+        }
+        movedThisTick.push(c);
+        return;
+      }
 
       const row = {
         txHash: c.txHash,
@@ -682,7 +1128,11 @@ async function main() {
         bodySource,
         ...(storeOutcome ? { storeOutcome } : {}),
         effectVisible: true,
-        firstInBlock: true,
+        // Every index reaches this line since L6, so the field is the transaction's own.
+        firstInBlock: c.txIndexInBlock === 0,
+        // The block this replay ran on (read around it, above); the row is kept only where the
+        // record holds that block.
+        blockHash: c.blockHash,
         capturedAt,
         capturedWindow: { tip, finalized, replayableFrom: finalized + 1, replayableTo: tip },
         // WHICH BUILD RECORDED THIS CONTAINER, stamped on the row that carries it.
@@ -696,12 +1146,19 @@ async function main() {
         // `recorderVersion` from this field first for exactly that reason — grep
         // `recordedBy` there for the full fallback chain.
         recordedBy: runtimeCommit,
+        // PER ROW (§4.9): the node this row was replayed against, never a URL.
+        replayNode: REPLAY_NODE.provenance,
+        // HOW ITS STATE WAS CHECKED, only with a second node and only when it read state.
+        ...(proxy?.stats.crossCheck.url && account.compared + account.proven > 0
+          ? { stateCheck: account.proven === 0 ? 'compared' : account.compared === 0 ? 'proven' : 'mixed' } : {}),
         ...decided,
+        // the candidate's height and index, as numbers, over any the driver reported (checked equal above)
+        blockNumber: c.blockNumber,
+        txIndexInBlock: c.txIndexInBlock,
       };
-      snap.transactions.push(row);
-      seen.add(c.txHash);
-
-      (snap.captures ??= []).push({
+      // A row for a replaced block is held until that block is complete, then installed with it.
+      // Its `captures` entry is held with it: a replay whose row is dropped yielded nothing.
+      const capture = {
         capturedAt,
         by: 'tools/chain/follow-chain.mjs',
         window: { tip, finalized, replayableFrom: finalized + 1, replayableTo: tip,
@@ -709,16 +1166,26 @@ async function main() {
         nodeVersion: nodeInfo.nodeVersion,
         runtimeCommit,
         yielded: [{ txHash: c.txHash, outcome: decided.outcome }],
-      });
+      };
+      if (pending.takesRow(row)) pending.addRow(row, capture);
+      else { snap.transactions.push(row); (snap.captures ??= []).push(capture); }
+      seen.add(c.txHash);
+      const installed = pending.installComplete(snap, { seen, knownBlocks, log, quietRefusal: Boolean(heldReplacement) });
+      if (installed) installedHeld.push(...installed.flatMap((r) => r.rows));
+      unsaved = true;
+
       // `firstCapturedAt` is pinned BEFORE `capturedAt` is overwritten, and falls back to
       // the value being replaced rather than to the new one: the snapshot being grown was
       // captured by the one-shot scan, whose `capturedAt` is the earliest moment this
       // chain was looked at and is the honest lower bound for "captured over".
       const priorCapturedAt = snap.provenance?.capturedAt;
+      // The grown snapshot's provenance is PUBLISHABLE: an `endpoint` an earlier build wrote
+      // is dropped here, and this run's replay node is stated without its URL.
       snap.provenance = {
-        ...snap.provenance,
+        ...publishableProvenance(snap.provenance),
         kind: 'live-capture',
-        chain, label, endpoint: url,
+        chain, label,
+        ...(dryRun ? {} : { replayNode: REPLAY_NODE.provenance }),
         capturedAt,
         firstCapturedAt: snap.provenance?.firstCapturedAt ?? priorCapturedAt ?? capturedAt,
         // §5.3's two, RESTATED ON THE GROW PATH and not only on the start path.
@@ -811,83 +1278,126 @@ async function main() {
 
       if (decided.replayed) caught++;
       recount(snap);
-      await saveSnapshot(snap);
+      // NOTHING HALF DONE IS SAVED: while a replaced block is held, the old one stays recorded.
+      if (pending.size === 0) { await saveSnapshot(snap); unsaved = false; installedHeld.push(...await promoteHeld(snapDir, installedHeld.splice(0), log, { snap })); }
       heartbeat('replayed', { tx: c.txHash });
-      if (stopReached()) break;
+      if (stopReached()) return 'stop';
+    };
+    // ONE CANDIDATE OF A HELD GROUP THAT ENDS WITHOUT A ROW (its body gone, the store throttled, a
+    // cross-check stop, its block moved) means the group cannot complete this tick: no more of it is
+    // replayed, and later polls ask that candidate first (`heldBlocker` above).
+    let groupStalled = false;
+    const offerOne = async (c) => {
+      const held = pending.has(c.blockNumber);
+      if (held && groupStalled) return 'skip';
+      const r = await offer(c);
+      if (held && !seen.has(c.txHash) && !groupStalled) {
+        groupStalled = true;
+        heldBlocker = { tx: c.txHash, block: c.blockNumber, hash: c.blockHash, sincePoll: polls };
+        log({ event: 'held-replay-paused', tx: c.txHash, block: c.blockNumber,
+              consequence: 'no more of this replaced group is replayed this tick; later polls ask this candidate first' });
+      }
+      return r;
+    };
+    const tick = await runBoundedTick(replayable, offerOne, {
+      startedAt: tickStartedAt, deadline,
+      maxCandidates: tickBound.maxCandidates, maxMs: tickBound.maxMs,
+      // The replaced blocks are one unit: the bound never ends a tick between two of them.
+      together: (a, b) => a.blockNumber === b.blockNumber || (pending.has(a.blockNumber) && pending.has(b.blockNumber)),
+    });
+    // A replaced block the tick did not complete: its held rows go, the old block stays recorded.
+    // Every pending block's whole `.held/<hash>/` goes with it, whatever wrote there.
+    const droppedHashes = pending.heldHashes();
+    pending.discardIncomplete({ seen, log });
+    // What the tick changed while a replacement was held (rows of other blocks, an install with no
+    // replay), saved now that nothing is held, BEFORE anything is removed: a removal that fails
+    // must not cost the rows this tick replayed. Then the installed swaps' held files go in place.
+    if (unsaved && !dryRun) {
+      recount(snap);
+      await saveSnapshot(snap);
+    }
+    // The dropped groups' held folders: no row names them. A removal that fails is said and left;
+    // the next replay into that folder clears it first (`heldBase`), and a restart's recovery
+    // (`recoverHeld`) settles what is left.
+    if (!dryRun) {
+      try { await discardHeldBlocks(snapDir, droppedHashes); }
+      catch (e) {
+        log({ event: 'held-discard-failed', blocks: droppedHashes, why: String(e?.message ?? e).split('\n')[0],
+              consequence: 'the rows are saved; the held files stay until the next replay there or a restart clears them' });
+      }
+    }
+    // After the tick's saves: every move still waiting (one that failed earlier included).
+    if (!dryRun && installedHeld.length) installedHeld.push(...await promoteHeld(snapDir, installedHeld.splice(0), log, { snap }));
+    // What the tick reached is no longer deferred, whatever it decided for it.
+    deferred.reached(replayable.slice(0, tick.done));
+    deferred.defer(movedThisTick);
+    deferred.defer(unprovableThisTick, 'state-unprovable');
+    if (tick.left.length) {
+      // NO OUTCOME FOR WHAT THE TICK DID NOT REACH: deferred, so the record stops below it and
+      // the backfill writes no row for it; the next poll offers it again while it is in the
+      // window.
+      deferred.defer(tick.left);
+      if (tick.reason !== 'stop') {
+        log({ event: 'tick-bounded', reason: tick.reason,
+              candidatesDone: tick.done, candidatesLeft: tick.left.length,
+              blocksLeft: new Set(tick.left.map((c) => c.blockNumber)).size,
+              elapsedS: Math.round(tick.elapsedMs / 1000), tip, finalized,
+              tickMaxCandidates: tickBound.maxCandidates, tickMaxMin: tickBound.maxMin });
+      }
     }
 
     // ── 3. backfill the block record so the chain stays contiguous ──────────────────
     // The explorer renders a block list; a snapshot with a hole in it would render one
     // too. Cheap when caught up (a block a minute), one larger catch-up on first run.
     if (!dryRun) {
-      // THE CAP BOUNDS A COLD START ONLY. Applying it to a snapshot that already has
-      // blocks in it puts a HOLE in the block record: the first run of this follower
-      // against the 2026-08-31T07:39Z mainnet snapshot (blocks 66745-67144, tip 67584)
-      // took `max(67145, 67185)` and left 67145-67184 missing — forty blocks the explorer
-      // would have rendered a list around without anything saying they were absent. A
-      // bounded catch-up is a performance choice; a hole is a wrong answer, so the two
-      // must not be spelled by one expression.
+      // FROM THE RECORD'S HEAD + 1, or, on a cold start, from the block the operator named
+      // (--initialise-record-start N). Never from a cap below the tip: a start the follower
+      // picked by itself would be a recorded start nobody set.
       const known = snap.blocks.map((b) => b.number);
-      const highest = known.length ? Math.max(...known) : tip - backfillCap;
-      const from = known.length ? highest + 1 : Math.max(1, tip - backfillCap + 1);
-      let added = 0;
-      for (let n = from; n <= tip; n++) {
-        if (knownBlocks.has(n)) continue;
-        const head = await rpc('node_getBlock', [n]);
-        if (!head || head.__err) continue;
-        const mana = String(head.header.totalManaUsed);
-        const row = {
-          number: n,
-          hash: head.hash,
-          timestamp: Number(head.header.globalVariables.timestamp),
-          totalManaUsed: mana,
-          coinbase: head.header.globalVariables.coinbase,
-          feePerL2Gas: head.header.globalVariables.gasFees.feePerL2Gas,
-          archiveRoot: head.archive.root,
-          parentArchiveRoot: head.header.lastArchive.root,
-          transactions: [],
-        };
-        if (!/^0x0*$/.test(mana)) {
-          const full = await rpc('node_getBlock', [n, { includeTransactions: true }]);
-          for (const [i, eff] of (full?.body?.txEffects ?? []).entries()) {
-            row.transactions.push(eff.txHash);
-            if (!seen.has(eff.txHash)) {
-              // Seen too late to replay: it is below the window or was not first in its
-              // block. Recorded with the reason, never omitted — the explorer has to be
-              // able to say why a visible transaction has no trace.
-              // Both sentences, and the closed-set reason each carries, come from
-              // `lib/refusal.mjs` — three producers used to spell them three ways.
-              const why = i !== 0
-                ? refuseNotFirstInBlock({ blockNumber: n, txIndexInBlock: i,
-                                          where: 'follow-chain.mjs backfill' })
-                // WAS `refuseBodyUnavailable`, WHICH THIS PRODUCER CANNOT HONESTLY REACH.
-                // That member is durability PERMANENT and its condition needs the file
-                // store to have been asked and to have said no; this follower talks to
-                // the node and to nothing else, so it establishes one clause of two. It
-                // wrote 57 of the 912 committed rows that published the whole claim off
-                // that half. `refuseBodyUnavailable` now throws rather than let it.
-                : refuseBodyNotSoughtFromStore({ blockNumber: n,
-                    observedAs: 'it was already below the replayable window when this '
-                      + 'follower first saw it',
-                    where: 'follow-chain.mjs backfill' });
-              snap.transactions.push({
-                txHash: eff.txHash, blockNumber: n, txIndexInBlock: i,
-                revertCode: eff.revertCode, transactionFee: eff.transactionFee,
-                cost: costVectorForRow(eff.transactionFee),
-                executions: executionsForRow(),
-                bodyRetained: false, effectVisible: true, firstInBlock: i === 0,
-                observedAt: new Date().toISOString(), ...why,
-              });
-              seen.add(eff.txHash);
-            }
-          }
-        }
-        snap.blocks.push(row);
-        knownBlocks.set(n, row);
-        added++;
-        if (added % 100 === 0) heartbeat('backfill', { block: n, added });
+      if (!known.length && coldStartFrom === null) {
+        die('the record holds no block and no cold-start block was named (--initialise-record-start N)');
       }
-      if (added) {
+      const highest = known.length ? Math.max(...known) : coldStartFrom - 1;
+      const from = highest + 1;
+      // THE RECORD STOPS BELOW THE OLDEST BLOCK A BOUNDED TICK LEFT IN THE WINDOW
+      // (lib/finality.mjs `DeferredCandidates.ceiling`). The record's head is this follower's
+      // progress, read by everything downstream, and a cut-short tick must not claim a block
+      // it did not complete. The tip when nothing is deferred, as before.
+      const recordTo = Math.min(deferred.ceiling(tip, finalized), unfitLow - 1);
+      const gapBefore = JSON.stringify(snap.recordGap ?? null);
+      const { added, gap } = await recordBlocks(snap, {
+        from, to: recordTo,
+        getBlock: (n, full) => rpc('node_getBlock', full ? [n, { includeTransactions: true }] : [n]),
+        seen, knownBlocks, deferred, heartbeat, log, finalized,
+      });
+      // THE RECORD HOLDS EVERY BLOCK BELOW ITS HEAD. A block the node would not answer for stops
+      // the backfill there, by name (lib/finality.mjs `recordBlocks`); the next tick resumes at it.
+      if (gap) {
+        log({ event: 'record-gap', block: gap.block, reason: gap.reason, attempts: gap.attempts,
+              firstAt: gap.firstAt, error: gap.error,
+              consequence: 'the record stops below this block; the next tick resumes at it' });
+      }
+      const gapChanged = JSON.stringify(snap.recordGap ?? null) !== gapBefore;
+      // A COLD START sets the recorded start once its first block (N) is recorded.
+      if (snap.recordStart === undefined && coldStartFrom !== null && snap.blocks.length) {
+        const set = initialiseRecordStart(snap, coldStartFrom, { setFrom: 'cold-start' });
+        keptStart = keptRecordStart(snap);
+        log({ event: 'record-start-initialised', block: set.block, setFrom: set.setFrom, history: set.history });
+      }
+      // ── 3b. RE-CHECK WHAT HAS FINALIZED SINCE THE LAST TICK (lib/finality.mjs) ──────
+      // The record above reaches the proposed tip (or the block below the oldest one a
+      // bounded tick left), and a reorg or a pruned epoch can replace
+      // a block there. Each newly finalized height is compared with the node; a replaced
+      // block is swapped for the canonical one and its rows re-decided.
+      const rec = await reconcileFinalized(snap, {
+        finalized,
+        getBlock: (n, full) => rpc('node_getBlock', full ? [n, { includeTransactions: true }] : [n]),
+        seen, log,
+      });
+      for (const r of rec.replaced) {
+        knownBlocks.set(r.number, snap.blocks.find((b) => b.number === r.number));
+      }
+      if (added || rec.replaced.length) {
         snap.blocks.sort((a, b) => b.number - a.number);
         // EXTENDING THE BLOCK RECORD IS ALSO A CAPTURE, so the moment and the window move
         // with it. Updating these only on a catch left the snapshot claiming it was read
@@ -908,7 +1418,13 @@ async function main() {
                         blocks: tip - finalized };
         recount(snap);
         await saveSnapshot(snap);
-        log({ event: 'backfill', added, highest: tip });
+        // `highest` is the RECORD's head, which a bounded tick holds below a block it left;
+        // the polled tip is on the `poll` event.
+        log({ event: 'backfill', added, highest: snap.blocks[0]?.number ?? null,
+              ...(recordTo < tip ? { heldBelowTip: tip - recordTo } : {}) });
+      } else if (gapChanged) {
+        // The gap is on the record even when no block was added: it is what the head waits on.
+        await saveSnapshot(snap);
       }
     }
 
@@ -921,6 +1437,18 @@ async function main() {
       return 0;
     }
     await sleep(intervalS * 1000);
+  }
+
+  // The code a start with the same declaration exits with, so a supervisor sees one reason.
+  if (nodeRefused) {
+    console.error(`follow-chain: ${nodeRefused}`);
+    log({ event: 'done', reason: 'replay-node-refused', caught, polls,
+          bodiesFromStore, completeBlocks: completeBlockCount(snap),
+          completeBlockNumbers: completeBlockNumbers(snap),
+          ...bodyStoreStats(),
+          elapsedMin: Math.round((Date.now() - startedAt) / 60000) });
+    await proxy?.close();
+    return 65;
   }
 
   // THE BREAKER GETS ITS OWN REASON AND ITS OWN EXIT CODE, which is the whole point:

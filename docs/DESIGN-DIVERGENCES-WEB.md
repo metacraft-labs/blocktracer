@@ -1,6 +1,6 @@
 # BlockTracer — Web-Lineage Design Divergences
 
-> **Status:** live — maintained per [Design-System.md](../../codetracer-specs/BlockTracer/Design-System.md) §4.
+> **Status:** live — maintained per the design-system specification, §4.
 > **Last updated:** 2026-08-28 (VD.2 Foundations Pass)
 > **Enforced by:** `node tools/design/check-tokens.mjs` (checks B1–B4), which
 > is a step of the `visual-design` CI job.

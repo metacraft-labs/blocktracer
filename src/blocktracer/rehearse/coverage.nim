@@ -142,8 +142,8 @@ proc contractLedger*(): CoverageLedger =
     "Two `idx/**` shards. One shard cannot show that a shard is addressed by " &
     "its own path rather than by being the only one.")
   result.add(dimCardinality, "address-ranges",
-    "Two `d/{chain}/seg/**` ranges. Ranges never change once written, so a " &
-    "single range cannot show that a second one is added rather than " &
+    "Two `d/{chain}/seg/**` ranges. A segment is never written again under its " &
+    "name, so a single one cannot show that a second is added rather than " &
     "replacing it.")
 
   # ── branch: both sides of every conditional on the publish path

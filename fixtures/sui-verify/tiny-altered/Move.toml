@@ -1,0 +1,9 @@
+# The same package as ../tiny with ONE constant changed in `answer` (42 -> 43); `arith`
+# is identical. It is the mismatching bundle in §11's real-compile arms.
+[package]
+name = "tiny"
+edition = "2024"
+implicit-dependencies = false
+
+[addresses]
+tiny = "0x0"

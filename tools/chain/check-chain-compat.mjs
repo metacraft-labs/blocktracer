@@ -69,6 +69,8 @@ import { readFileSync } from 'node:fs';
 // the one implementation that owns them. Restating any of the three here is how two
 // readers of one source come to disagree.
 import { storeBasePath, bodyUrl, classify } from './backfill-bodies.mjs';
+import { PINNED_NETWORK_CONFIG, readNetworkConfig, storeBases, allowStoreHostsFromArgv }
+  from './lib/aztec-network-config.mjs';
 
 export const OUTCOMES = [
   'compatible',              // identity matches and one transaction decoded
@@ -85,8 +87,8 @@ export function parseArgs(argv) {
               runtime: '', identityOnly: false, scan: 160, json: false,
               // `node`, `store`, or `auto` — the node's live window first and the store
               // when it is empty, which is the mode that can answer at any hour.
-              source: 'auto', network: '', bodyStore: '',
-              config: 'https://raw.githubusercontent.com/AztecProtocol/networks/main/network_config.json' };
+              source: 'auto', network: '', bodyStore: '', allowStoreHosts: [],
+              config: PINNED_NETWORK_CONFIG };
   for (let i = 0; i < argv.length; i++) {
     const a = argv[i];
     if (a === '--url') o.url = argv[++i];
@@ -99,6 +101,7 @@ export function parseArgs(argv) {
     else if (a === '--network') o.network = argv[++i];
     else if (a === '--config') o.config = argv[++i];
     else if (a === '--body-store') o.bodyStore = argv[++i];
+    else if (a === '--allow-store-host') o.allowStoreHosts.push(...allowStoreHostsFromArgv([a, argv[++i]]));
     else if (a === '--json') o.json = true;
     else return { error: `unknown argument: ${a}` };
   }
@@ -309,14 +312,13 @@ export async function run(o) {
     let base = o.bodyStore;
     try {
       if (!base) {
-        const res = await fetch(o.config, { signal: AbortSignal.timeout(RPC_TIMEOUT_MS) });
-        if (!res.ok) throw new Error(`HTTP ${res.status}`);
-        base = (await res.json())?.[o.network]?.txCollectionFileStoreUrls?.[0] ?? '';
+        base = storeBases(await readNetworkConfig(o.config, { signal: AbortSignal.timeout(RPC_TIMEOUT_MS) }),
+          o.network, { allowHosts: o.allowStoreHosts })[0] ?? '';
       }
     } catch (e) {
       return finish('decode-not-attempted', {
         why: `the live window ${liveFloor + 1}..${tip} held no transaction and ${o.config} could not be `
-           + `read (${e.message}), so neither source could supply one.` });
+           + `used (${e.message}), so neither source could supply one.` });
     }
     if (!base) {
       return finish('decode-not-attempted', {
@@ -334,7 +336,7 @@ export async function run(o) {
     const url = bodyUrl(base, basePath, below.hash);
     let bytes = null, status = 0;
     try {
-      const r = await fetch(url, { signal: AbortSignal.timeout(RPC_TIMEOUT_MS) });
+      const r = await fetch(url, { signal: AbortSignal.timeout(RPC_TIMEOUT_MS), redirect: 'error' });
       status = r.status;
       if (status === 200) bytes = Buffer.from(await r.arrayBuffer());
     } catch (e) {

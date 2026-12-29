@@ -68,8 +68,12 @@ export const PRESTATE_STRATEGY = 'replay-preceding';
  * reports, and CLOSED: an id not listed here is refused, as every id but 1 was before
  * Sepolia was declared (Recorder-EVM CXP-EVM-1, operator ruling 2026-11-25). Each entry
  * names the snapshot's chain slug and the instance's entry in `yield-method.json`'s
- * `pinned`. Adding an instance is adding a row here and a pinned entry there, both
- * committed before the instance is measured.
+ * `pinned`. Adding an instance is adding a row here and a pinned entry there, the row
+ * first and the pinned entry before the instance's first yield reading:
+ * `eth-yield-reading.mjs` refuses an instance whose pinned entry is absent, so a reading
+ * cannot be taken over windows chosen after the fact. (This said "both committed before
+ * the instance is measured" while it held two rows, both pinned. Arbitrum Sepolia is the
+ * first row declared before its CXP-EVM-5 windows and expectation are chosen.)
  *
  * `identity` is what the chain IS, declared as `provenance.identity` and carried onto the
  * registry row (Configuration.md §2.1; Data-Contract.md §5.3, S5-IDENTITY-DECLARED), as the
@@ -77,30 +81,93 @@ export const PRESTATE_STRATEGY = 'replay-preceding';
  * it, and until 2026-11-26 neither EVM row carried any of it.
  *
  *   caip2          `eip155:<chain id>`, CAIP-2's own example namespace for EVM chains.
- *   nativeCurrency ETH, 18 decimals (1 ETH = 10^18 wei), on both: Sepolia's ether has no
- *                  value, but its unit and denomination are mainnet's.
- *   blockTimeMs    12,000: the beacon chain's SECONDS_PER_SLOT on both networks. That is
- *                  a protocol constant, not a measurement. A missed slot makes the observed
- *                  gap between blocks longer, never shorter.
- *   finality       `checkpoint` (tools/chain/finality-rules.json): Casper FFG finalises a
- *                  block at a later justified checkpoint.
+ *   nativeCurrency ETH, 18 decimals (1 ETH = 10^18 wei), on all three: Sepolia's and
+ *                  Arbitrum Sepolia's ether have no value, but their unit and
+ *                  denomination are mainnet's. Arbitrum's gas is paid in ETH.
+ *   blockTimeMs    PER INSTANCE, and stated by each row rather than by the helper, because
+ *                  the two kinds of instance in this table get it two different ways:
+ *                  - Ethereum Mainnet and Sepolia: 12,000, the beacon chain's
+ *                    SECONDS_PER_SLOT. That is a protocol constant, not a measurement, and
+ *                    it is the right figure there because a slot is a fixed clock: a
+ *                    missed slot makes the observed gap between blocks longer, never
+ *                    shorter.
+ *                  - Arbitrum Sepolia: MEASURED, see `ARB_SEPOLIA_BLOCK_TIME_MS` below.
+ *                    Nitro has no slot clock: the sequencer emits a block when it has
+ *                    transactions, at most one per 250 ms, so the spacing is a property
+ *                    of load and only a measurement can state it.
+ *   finality       PER INSTANCE, from tools/chain/finality-rules.json's closed set:
+ *                  - `checkpoint` on the two L1s: Casper FFG finalises a block at a later
+ *                    justified checkpoint.
+ *                  - `settlement` on Arbitrum Sepolia: an L2 block is final when the batch
+ *                    carrying it is final on the L1 it posts to, and a
+ *                    sequencer-confirmed block is not (Chain-Support-Matrix.md §3.1, "What
+ *                    a rollup instance must state"). Measured, not inferred: the 2026-12-18
+ *                    probe (tools/chain/measurements/arbitrum-endpoint-capability.json)
+ *                    found the `safe` and `finalized` tags answered by four free endpoints,
+ *                    each carrying the L1 block it was read against (`l1BlockNumber`),
+ *                    with `finalized` behind `safe` behind `latest`.
+ *                  The rule names HOW a block becomes final; it does not name WHICH chain
+ *                  an L2 settles on. The identity has no member for that yet, so Arbitrum
+ *                  Sepolia's L1 (Ethereum Sepolia, `eip155:11155111`) is stated here in
+ *                  prose and nowhere in data.
  */
-const ethIdentity = (chainId, name) => Object.freeze({
+const evmIdentity = (chainId, name, { blockTimeMs, finality }) => Object.freeze({
   caip2: `eip155:${chainId}`,
   name,
   family: 'evm',
   nativeCurrency: Object.freeze({ symbol: 'ETH', decimals: 18 }),
-  blockTimeMs: 12000,
-  finality: Object.freeze({ rule: 'checkpoint' }),
+  blockTimeMs,
+  finality: Object.freeze({ rule: finality }),
 });
+
+/** The beacon chain's SECONDS_PER_SLOT, in ms: a protocol constant on both L1 instances. */
+const BEACON_SLOT_MS = 12000;
+
+/**
+ * Arbitrum Sepolia's block time, MEASURED, in ms — the mean spacing of its blocks over a
+ * window of 20,000 blocks back from the tip.
+ *
+ * Method: keyless `eth_getBlockByNumber(<n>, false)` against the official endpoint
+ * `https://sepolia-rollup.arbitrum.io/rpc` (which answered `eth_chainId` 0x66eee = 421614),
+ * reading `timestamp` at the tip and at tip − N, and dividing the difference by N. Taken
+ * 2026-12-19T02:54Z, tip 338,913,309 (timestamp 1,797,648,838):
+ *
+ *     N =     5,000  (338,908,309 .. 338,913,309)  260.4 ms/block
+ *     N =    10,000  (338,903,309 .. 338,913,309)  260.9 ms/block
+ *     N =    20,000  (338,893,309 .. 338,913,309)  260.15 ms/block   <- stated, rounded
+ *     N = 1,000,000  (337,913,309 .. 338,913,309)  305.4 ms/block   (about 85 hours)
+ *
+ * Block timestamps are whole seconds, so over N blocks the figure carries an error of up to
+ * 1000 / N ms: 0.05 ms at N = 20,000. The three windows of several thousand blocks agree to
+ * within a millisecond; the 85-hour window is 17% slower because Nitro emits no block when
+ * it has no transactions, and quiet hours stretch the mean. That is the same fact the
+ * figure exists to state — this chain has no fixed clock — and it is why the number is a
+ * reading with a date rather than a constant. The floor is the sequencer's 250 ms.
+ */
+const ARB_SEPOLIA_BLOCK_TIME_MS = 260;
 
 export const EVM_INSTANCES = Object.freeze({
   1: Object.freeze({ name: 'Ethereum mainnet', slug: 'ethereum-mainnet', pinned: 'eth',
                      label: 'Real Ethereum mainnet data',
-                     identity: ethIdentity(1, 'Ethereum Mainnet') }),
+                     identity: evmIdentity(1, 'Ethereum Mainnet',
+                                           { blockTimeMs: BEACON_SLOT_MS,
+                                             finality: 'checkpoint' }) }),
   11155111: Object.freeze({ name: 'Sepolia', slug: 'ethereum-sepolia', pinned: 'eth-sepolia',
                             label: 'Real Ethereum Sepolia data',
-                            identity: ethIdentity(11155111, 'Ethereum Sepolia') }),
+                            identity: evmIdentity(11155111, 'Ethereum Sepolia',
+                                                  { blockTimeMs: BEACON_SLOT_MS,
+                                                    finality: 'checkpoint' }) }),
+  // Declared 2026-12-18 (Recorder-EVM CXP-EVM-1; Chain-Support-Matrix.md §3.1 and §4). The
+  // slug follows the `<family>-<network>` shape the two rows above and every directory under
+  // fixtures/chain-inputs/ use, and is the name the Arbitrum probe files its network under;
+  // §4's table slug `arb-sep` is the `pinned` key, as §4's `eth` is mainnet's. DECLARED AND
+  // NOT YET PINNED: `yield-method.json` has no `arb-sep` entry, because pinning windows and
+  // an expectation is CXP-EVM-5's decision for this instance and has not been taken.
+  421614: Object.freeze({ name: 'Arbitrum Sepolia', slug: 'arbitrum-sepolia', pinned: 'arb-sep',
+                          label: 'Real Arbitrum Sepolia data',
+                          identity: evmIdentity(421614, 'Arbitrum Sepolia',
+                                                { blockTimeMs: ARB_SEPOLIA_BLOCK_TIME_MS,
+                                                  finality: 'settlement' }) }),
 });
 
 /** The instance for a chain id, or null when the id is not a declared instance. */

@@ -210,7 +210,7 @@ isonimtui="$(find_src ISONIM_TUI_SRC isonim-tui src/isonim_tui)"
 unpinned_reasons=""
 describe_and_check() {
 	local label="$1" path="$2" pin="$3" envvar="$4"
-	local how rev dirty
+	local how rev dirty real top
 	if [ -z "${path}" ]; then
 		printf '  %-15s %s\n' "${label}:" "<not found>"
 		return
@@ -239,7 +239,24 @@ describe_and_check() {
 		fi
 		;;
 	*)
-		rev="$(git -C "${path}" rev-parse HEAD 2>/dev/null)"
+		# ONLY WHEN THE PATH IS ITS OWN REPOSITORY'S TOP LEVEL. Every path here is a
+		# dependency's root (`find_src` checks `<path>/src/...`, and the compile reads
+		# `<path>/src`), so a checkout of it is a repository rooted exactly there. In a
+		# directory that is not a repository, `git rev-parse HEAD` walks up and answers
+		# with the HEAD of whatever repository encloses it, exit 0, which would label
+		# these bytes with an unrelated commit. Compared as physical paths (`pwd -P`),
+		# because `find_src` returns `$ENVVAR` verbatim and git prints a resolved one.
+		rev=""
+		real="$(cd "${path}" 2>/dev/null && pwd -P)" || real=""
+		top="$(GIT_TERMINAL_PROMPT=0 git -C "${path}" rev-parse --show-toplevel 2>/dev/null)" || top=""
+		if [ -n "${real}" ] && [ -n "${top}" ] && [ "$(cd "${top}" 2>/dev/null && pwd -P)" = "${real}" ]; then
+			rev="$(GIT_TERMINAL_PROMPT=0 git -C "${path}" rev-parse --verify --quiet 'HEAD^{commit}' 2>/dev/null)" ||
+				rev=""
+		elif [ -n "${top}" ]; then
+			how="${how}, but not a git checkout of its own: it sits inside the repository at ${top}"
+		else
+			how="${how}, but not a git checkout"
+		fi
 		[ -n "${rev}" ] && dirty="$(git -C "${path}" status --porcelain -- src 2>/dev/null | wc -l | tr -d ' ')"
 		;;
 	esac

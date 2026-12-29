@@ -294,8 +294,9 @@ export function validateDecoder({ bundles }) {
                   "one of the two scans has stopped running");
   if (addsInfo && textAlive) ran.push("bundles");
 
-  // Tier 3 — the measured pair, where it was measured.
-  const hydrate = bundles.find((b) => b.path.endsWith("hydrate.js"));
+  // Tier 3 — the measured pair, where it was measured: the hydration bundle, which
+  // the export publishes under the hash of its bytes.
+  const hydrate = bundles.find((b) => /[\\/]_a[\\/][0-9a-f]{16}\.js$/.test(b.path));
   if (!hydrate) return { problems, ran, skipped: ["hydrate.js"] };
   if (!(hydrate.decoded.has("copyable") && !hydrate.raw.has("copyable")))
     problems.push("hydrate.js no longer carries `copyable` as character codes and only as " +

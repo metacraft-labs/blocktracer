@@ -163,6 +163,7 @@
 // not pass them behaves exactly as before.
 
 import { execFile, spawn } from 'node:child_process';
+import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, renameSync,
          writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
@@ -788,7 +789,8 @@ async function main() {
   // The node the DATA came from, and the instant it came from there — see the header.
   // Defaulting to the live-run values keeps a run that passes neither byte-for-byte
   // identical to one taken before these existed.
-  const endpointLabel = flag('endpoint-label', url);
+  // `--endpoint-label` is no longer read: no node URL, host or endpoint label is published
+  // (Chain-Data-Ingestion §4.9).
   const capturedAtFlag = flag('captured-at');
   if (capturedAtFlag && Number.isNaN(Date.parse(capturedAtFlag))) {
     throw refuse(CONFIG_REFUSAL,
@@ -1565,7 +1567,7 @@ async function main() {
       kind: 'live-capture',
       chain,
       label,
-      endpoint: endpointLabel,
+      // NO `endpoint`: no node URL or host is ever published (Chain-Data-Ingestion §4.9).
       recorder: recorderProvenance(RECORDER, recorderBinary),
       prestateStrategy: PRESTATE_STRATEGY,
       capturedAt,
@@ -1877,7 +1879,7 @@ async function main() {
       measuredAt: capturedAt,
       measuredBy: { tool: HERE, resolver: 'Sourcify v2 + solc, through the recorder',
                     runtimeCommit: recorderCommit },
-      endpoint: endpointLabel,
+      // NO `endpoint`: no node URL or host is ever published (Chain-Data-Ingestion §4.9).
       counts: {
         transactionsConsidered: recordings.length,
         transactionsWithSourceBundle: recordings.length,
@@ -1896,6 +1898,7 @@ async function main() {
     });
   }
 
+  assertPublishableProvenance(snapshot, 'tools/chain/produce-eth-snapshot.mjs'); // §4.9, the write-time gate
   writeJson('snapshot.json', snapshot);
 
   // ── what was written, and the one skew it carries ────────────────────────

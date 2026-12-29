@@ -106,9 +106,27 @@ function describeFailure(result) {
   return `exit ${result.status}\n${result.stderr}\n${result.stdout}`;
 }
 
+/** The only variables a producer inherits: what a program needs to run, nothing a shell holds. */
+export const RECORDER_ENV_NAMES = Object.freeze(['PATH', 'HOME', 'TMPDIR']);
+
+/**
+ * The environment every producer runs in: `env -i` plus PATH, HOME and TMPDIR from `parent`, and
+ * the two thread caps. A recording made here cannot carry a token, key or agent socket from the
+ * shell that ran this script, because none is passed down. Every tool is named by absolute path
+ * on its command line, so nothing else is needed.
+ */
+export function recorderEnv(parent = process.env) {
+  const env = { RAYON_NUM_THREADS: '2', HARDWARE_CONCURRENCY: '2' };
+  for (const name of RECORDER_ENV_NAMES) if (typeof parent[name] === 'string') env[name] = parent[name];
+  return env;
+}
+
+/** Runs one producer exactly as preparation does (recorderEnv, captured output). For the selftests. */
+export function runProducer(command, args, cwd, allowed = [0]) { return run(command, args, cwd, allowed); }
+
 function run(command, args, cwd, allowed = [0]) {
   const result = spawnSync(command, args, { cwd, encoding: 'utf8', maxBuffer: 32 * 1024 * 1024,
-    env: { ...process.env, RAYON_NUM_THREADS: '2', HARDWARE_CONCURRENCY: '2' } });
+    env: recorderEnv() });
   if (result.error || !allowed.includes(result.status)) {
     throw new Error(`${command} ${args.join(' ')} failed: ${describeFailure(result)}`);
   }

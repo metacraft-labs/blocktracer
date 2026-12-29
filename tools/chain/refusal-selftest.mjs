@@ -24,11 +24,11 @@
 // that is checked to REDDEN (§4a: a negative assertion with no positive twin running through
 // the same code path has nothing to fail).
 
-import { mkdtemp, writeFile, rm } from 'node:fs/promises';
+import { mkdtemp, mkdir, writeFile, rm, symlink } from 'node:fs/promises';
 import { spawnSync } from 'node:child_process';
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
-import { join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 import {
   REFUSAL_REASONS, REFUSAL_REASON_IDS, REFUSAL_REASONS_PATH,
@@ -38,15 +38,20 @@ import {
   refuseNotFirstInBlock, refuseBodyUnavailable, refuseBodySourceUnreachable,
   refuseBodyNotSoughtFromStore, storeWasAskedAndSaidNoBody,
   STORE_ANSWERS_MEANING_NO_BODY, BodyUnavailableWithoutStoreEvidence,
-  memberForLegacyUntracedRow,
+  memberForLegacyUntracedRow, reasonForRuntimeClassWithEvidence, refuseSettledNotFoundStoreNotAsked,
   chainPublishedNoPublicExecution, looksLikePrivateOnlyCrash, withholdNoTerms,
   OUTCOMES, TRACED_OUTCOMES, UNTRACED_OUTCOMES, CHAIN_ABSENT_OUTCOMES,
 } from './lib/refusal.mjs';
 import { decideOutcome } from './lib/replay.mjs';
 import { scanVerdict } from './scan-tx-index.mjs';
+import { traceOnItsWay } from './site-publish.mjs';
 import { countsDisagreements, recountSnapshot } from './lib/recount.mjs';
 import { SNAPSHOT_FORMAT, READABLE_SNAPSHOT_FORMATS, requiresRefusalReason,
-         isReadableSnapshotFormat } from './lib/snapshot-format.mjs';
+         isReadableSnapshotFormat, requiresStatedFacts, assertStatedFacts }
+  from './lib/snapshot-format.mjs';
+import { useMetaDatV7Stub } from './lib/meta-dat-v7-stub.mjs';
+// The replaying tools this runs as children refuse to start without a meta.dat 7 converter.
+useMetaDatV7Stub();
 
 let asserted = 0;
 let failed = 0;
@@ -265,6 +270,22 @@ function untracedRowOfEveryReason() {
   rows.push(withholdNoTerms({ txHash: '0x0d', blockNumber: 110, txIndexInBlock: 0,
                               revertCode: 0, transactionFee: '0x1', bodySource: 'store',
                               outcome: 'replayed', refusalReason: undefined }));
+  // 14. runtime-budget-exceeded — THE REPLAY RAN OUT OF TIME. Reached through
+  //     `decideOutcome` with the runtime's own throw (aztec-avm-runtime
+  //     `ReplayBudgetExceeded`), for row 10's reason: a hand-written row would pass while the
+  //     class still published as `runtime-refused`. replay-selftest case 15 drives the other
+  //     path to it, a driver `run` stopped at budget + grace.
+  rows.push({ txHash: '0x0e', blockNumber: 111, txIndexInBlock: 0,
+              ...decideOutcome({ code: 1, out: '',
+                                 err: nodeThrow('ReplayBudgetExceeded',
+                                   '0x0e was not replayed within the time budget: 1201 s '
+                                   + 'elapsed of 1200 s after 21 hydration round(s), noticed '
+                                   + 'before round 22.') },
+                               'ct/m.ct', false, 0) });
+  // 15. trace-pending — THE TRACE IS RECORDED AND ITS FILE HAS NOT ARRIVED. Reached through
+  //     `traceOnItsWay`, the function `site-publish.mjs delta` applies, over a traced row.
+  rows.push(traceOnItsWay({ txHash: '0x0f', blockNumber: 112, txIndexInBlock: 0, revertCode: 0,
+                            outcome: 'replayed', container: 'ct/n.ct', containerBytes: 4 }));
   return rows;
 }
 
@@ -430,8 +451,10 @@ test('test_unknown_refusal_condition_fails_rather_than_defaults');
      threw(() => assertRefusalsAreClosed(untracedRowOfEveryReason())) === null);
 
   // ── the runtime's open set does NOT leak into ours ──
+  // (This arm named `IntraBlockPredecessorsUnavailable` -> `not-first-in-block` until L6
+  // retired that member; the class's L6 mapping is asserted in the L6 test below.)
   ck('a runtime class the registry classifies maps to its named member',
-     reasonForRuntimeClass('IntraBlockPredecessorsUnavailable') === 'not-first-in-block');
+     reasonForRuntimeClass('MissingContractArtifact') === 'artifact-unresolvable');
   ck('a runtime class it does not classify becomes `runtime-refused`, a MEMBER with its own '
      + 'count — not an unknown reason', reasonForRuntimeClass('SomeClassInventedTomorrow') === 'runtime-refused');
   // `RuntimeCrashed` is the one runtime class that is NOT a refusal. aztec-avm-runtime's
@@ -443,6 +466,24 @@ test('test_unknown_refusal_condition_fails_rather_than_defaults');
   // consumed an L1->L2 message the runtime cannot seed. Its own member, not the fallback.
   ck('the runtime\'s `L1ToL2MessageReadUnanswerable` maps to `l1-to-l2-message-unseedable`',
      reasonForRuntimeClass('L1ToL2MessageReadUnanswerable') === 'l1-to-l2-message-unseedable');
+  // `L1ToL2MessageNotConfirmed` (aztec-avm-runtime l1_to_l2_message_seed.ts): the runtime knew
+  // the tested hash and the node did not confirm it at the tested leaf. The SAME member, and
+  // rule 2b gives it its own sentence naming the message, the leaf and the node's answer.
+  ck('the runtime\'s `L1ToL2MessageNotConfirmed` maps to `l1-to-l2-message-unseedable`',
+     reasonForRuntimeClass('L1ToL2MessageNotConfirmed') === 'l1-to-l2-message-unseedable');
+  {
+    const nc = decideOutcome({ code: 1, out: '', err: nodeThrow('L1ToL2MessageNotConfirmed',
+      'transaction 0x0b (block 108) checked L1->L2 message 0x00ab at leaf index 6970, and the '
+      + 'node places that hash at leaf index 6971, not 6970. An unconfirmed read is REFUSED.') },
+    'ct/k2.ct', false, 0);
+    ck('…and a not-confirmed row is refused under that member, carrying the class as evidence',
+       nc.outcome === 'refused' && nc.refusalReason === 'l1-to-l2-message-unseedable'
+       && nc.refusal === 'L1ToL2MessageNotConfirmed');
+    ck('…and its sentence names the message, the leaf and what the node said',
+       /0x00ab/.test(nc.reason) && /leaf 6970/.test(nc.reason) && /6971/.test(nc.reason));
+    ck('…and it is not the cannot-hold sentence of `L1ToL2MessageReadUnanswerable`',
+       !/cannot hold that message/.test(nc.reason));
+  }
   ck('…and `runtime-refused` is in the set, so it is counted rather than swallowed',
      isRefusalReason('runtime-refused'));
   ck('…and the class name survives as EVIDENCE beside it, so the specific condition is '
@@ -480,9 +521,12 @@ test('test_absent_and_refused_are_not_the_same_statement');
     reason: 'Aztec does not publish the private half of a transaction\'s execution; there is '
       + 'no call structure on chain to record.' };
 
-  // The non-index-0 public half. WE declined it, and the set says why.
-  const publicHalf = { txHash: '0x11', blockNumber: 300, txIndexInBlock: 1,
-    ...refuseNotFirstInBlock({ blockNumber: 300, txIndexInBlock: 1, where: 'selftest' }) };
+  // A public half WE declined, and the set says why. It was a `not-first-in-block` row until
+  // L6 retired that member as permanent; `body-unavailable` is the permanent member a
+  // producer still writes, with the store's own answer that its second clause needs.
+  const publicHalf = { txHash: '0x11', blockNumber: 300, txIndexInBlock: 1, storeOutcome: 'absent',
+    ...refuseBodyUnavailable({ blockNumber: 300, observedAs: 'it was below the window',
+                               storeOutcome: 'absent', where: 'selftest' }) };
 
   ck('the refusal carries a member of the closed set', isRefusalReason(publicHalf.refusalReason));
   ck('the private half carries none — nothing was declined',
@@ -495,7 +539,7 @@ test('test_absent_and_refused_are_not_the_same_statement');
      refusalCounts([privateHalf]).total === 0);
   ck('their sentences are different sentences', privateHalf.reason !== publicHalf.reason);
   ck('the refusal\'s sentence locates the limitation in OUR pipeline',
-     /node does not serve intra-block/.test(publicHalf.reason));
+     /no longer serves/.test(publicHalf.reason));
   ck('the absent sentence locates it in the CHAIN',
      /Aztec does not publish/.test(privateHalf.reason));
   ck('the refusal claims permanence, and the registry — not the prose — decides that',
@@ -992,9 +1036,15 @@ test('the committed captures are inside the closed set');
   // EIGHT BECAME TEN on 2026-12-03: `runtime-threw-unnamed` and `withheld-no-terms`. The
   // first was being filed as `runtime-refused` with `refusal: "Error"` by every committed
   // capture's producer; the second exists only on the site path, which postdates them all.
-  ck('ten members are not yet reached by any committed capture, and that is stated '
+  //
+  // TEN BECAME ELEVEN on 2026-12-20 with `runtime-budget-exceeded`: the replay's time budget
+  // (aztec-avm-runtime `ReplayBudgetExceeded`, and `run`'s hard stop) postdates every
+  // committed capture, whose replays ran without one.
+  //
+  // ELEVEN BECAME TWELVE on 2026-12-27 with `trace-pending`, which only a site publish writes.
+  ck('twelve members are not yet reached by any committed capture, and that is stated '
      + `rather than silent: ${REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).join(', ')}`,
-     REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).length === 10);
+     REFUSAL_REASON_IDS.filter((i) => !seen.has(i)).length === 12);
 }
 
 // ── the version policy, and the four store outcomes that are not one fact ───────────────
@@ -1005,14 +1055,20 @@ test('the committed captures are inside the closed set');
 test('the format token says something checkable, and `@1` is read whole');
 {
   ck(`the token this tree writes is ${SNAPSHOT_FORMAT}`,
-     SNAPSHOT_FORMAT === 'blocktracer/chain-snapshot@2');
+     SNAPSHOT_FORMAT === 'blocktracer/chain-snapshot@4');
   // §3: a version the reader does not SUPPORT is refused by name. `@1` is supported, so it
   // is read — and read WHOLE, which is the other half of §5.2's rule. The bump is not a
   // drop of the old format; it is the end of one token meaning two shapes.
   ck('…and `@1` is still readable, so an existing tree is not orphaned',
      isReadableSnapshotFormat('blocktracer/chain-snapshot@1'));
+  // `@3` IS NOW READ (CPC-7), so the planted unknown token is `@4`: a token the reader
+  // came to accept would make the arm below a measurement of nothing.
+  ck('…and `@3` is readable, which is the token this tree writes',
+     isReadableSnapshotFormat('blocktracer/chain-snapshot@3'));
+  // `@4` IS READ TOO (L6), so the planted unknown token is `@5`.
   ck('…and an unknown token is NOT readable, so it is refused by name rather than guessed',
-     !isReadableSnapshotFormat('blocktracer/chain-snapshot@3')
+     isReadableSnapshotFormat('blocktracer/chain-snapshot@4')
+       && !isReadableSnapshotFormat('blocktracer/chain-snapshot@5')
        && !isReadableSnapshotFormat('')
        && !isReadableSnapshotFormat('blocktracer/chain-snapshot'));
   // THE DIFFERENCE BETWEEN THE TWO TOKENS, asserted. A version whose only difference a
@@ -1023,6 +1079,31 @@ test('the format token says something checkable, and `@1` is read whole');
      + 'whole content of the bump',
      requiresRefusalReason('blocktracer/chain-snapshot@2')
        && !requiresRefusalReason('blocktracer/chain-snapshot@1'));
+  // AND `@3`'s, which is §5.3's four facts on top of `@2`'s member (CPC-7).
+  ck('`@3` promises §5.3\'s stated facts and keeps `@2`\'s member; `@2` and `@1` promise '
+     + 'no fact',
+     requiresStatedFacts('blocktracer/chain-snapshot@3')
+       && requiresRefusalReason('blocktracer/chain-snapshot@3')
+       && !requiresStatedFacts('blocktracer/chain-snapshot@2')
+       && !requiresStatedFacts('blocktracer/chain-snapshot@1'));
+  // THE PRODUCER HALF OF THE PROMISE, driven: a writer refuses to put `@3` on a snapshot
+  // short of a fact, naming it — and is silent on `@2`, whose token promises none (the
+  // READER still refuses that one; that half is `tests/tchainsnapshot.nim`'s).
+  {
+    const stated = {
+      provenance: { recorder: { id: 'r', traceSchema: 's/1' }, prestateStrategy: 'p' },
+      transactions: [{ txHash: '0xaa', cost: [{ name: 'fee', used: '1' }] }],
+    };
+    let said = '';
+    try { assertStatedFacts({ ...stated, format: 'blocktracer/chain-snapshot@3' }, 'probe'); }
+    catch (e) { said = e.message; }
+    let quietOnV2 = true;
+    try { assertStatedFacts({ ...stated, format: 'blocktracer/chain-snapshot@2' }, 'probe'); }
+    catch { quietOnV2 = false; }
+    ck('a writer refuses `@3` over a row stating no `executions`, naming the member and the '
+       + 'row, and does not on `@2`',
+       said.includes('transactions[].executions on 0xaa') && quietOnV2);
+  }
   // The Nim reader reads the SAME file, with `staticRead`. Asserted over the source because
   // the two halves of the seam are in different languages and a token closed in one and open
   // in the other is not closed — the reasoning `refusal-reasons.json` already carries.
@@ -1043,11 +1124,22 @@ test('the format token says something checkable, and `@1` is read whole');
   // the token, and it stamps only what it has just proved.
   const migrateSrc = readFileSync(
     new URL('./migrate-refusal-reasons.mjs', import.meta.url), 'utf8');
+  // It stamps `@2` BY NAME since CPC-7 moved `current` to `@3`: this tool earns
+  // `refusalReason` and nothing about §5.3's facts, so stamping `current` would claim a
+  // requirement it never checked.
   ck('the `@1` -> `@2` migration is one command, and it stamps the token only after the '
-     + 'audit is clean',
-     /audit\.problems\.length === 0 && noReason\.length === 0\s*\n?\s*&& snap\.format !== SNAPSHOT_FORMAT/
+     + 'audit is clean — `@2` by name, never `current`',
+     /audit\.problems\.length === 0 && noReason\.length === 0 && needsPromotion/
        .test(migrateSrc)
-       && /snap\.format = SNAPSHOT_FORMAT/.test(migrateSrc));
+       && /snap\.format = REFUSAL_REASON_FORMAT/.test(migrateSrc)
+       && !/snap\.format = SNAPSHOT_FORMAT/.test(migrateSrc));
+  // …and `@2` -> `@3` is the facts migration's, earned the same way: from `@2` only, and
+  // only when nothing is missing — which is what keeps a held-out `@1` subject at `@1`.
+  const factsSrc = readFileSync(new URL('./migrate-chain-facts.mjs', import.meta.url), 'utf8');
+  ck('the `@2` -> `@3` migration stamps only from `@2`, and only when every fact is stated',
+     // `@3` BY NAME since L6 moved `current` to `@4`, for the reason the `@2` stamp is named.
+     /if \(snap\.format === REFUSAL_REASON_FORMAT\) \{\s*const missing = statedFactsMissing\(snap\);\s*if \(missing\.length === 0 && problems === problemsAtStart\) \{[\s\S]{0,300}?snap\.format = STATED_FACTS_FORMAT;/
+       .test(factsSrc) && !/snap\.format = SNAPSHOT_FORMAT/.test(factsSrc));
 }
 
 test('a store that could not be asked is not a body that does not exist');
@@ -1557,37 +1649,36 @@ test('a `captures` that cannot be counted publishes `null`, and the key SURVIVES
      + `${KIT_TEMPLATE_SNAPSHOTS.length} carry it`, templatesCarrying.length === 0);
 }
 
-test('the recipe\'s declared assertion total is the one the suites declare');
+/** How many suites the `chain-selftest` registry below holds, set by the arm that owns it.
+ *
+ *  This file's OWN expected count depends on it: the registry arm spends exactly one
+ *  assertion per suite (the one that reads that suite's declared count), so `expectCount`
+ *  at the end of the file is `BASE_ARMS + registeredSuites`. Registering a suite therefore
+ *  never edits this file's `BASE_ARMS`, its CI step's comment, or any shared total. `NaN`
+ *  until the arm runs, so an arm that never reached its registry fails the count. */
+let registeredSuites = NaN;
+
+test('every chain selftest is registered, and each one\'s declared count is its CI step\'s');
 {
-  // ── WHY A CHECK FOR AN ARITHMETIC SENTENCE IN A JUSTFILE ────────────────────────────
+  // ── WHAT THIS ARM USED TO CHECK, AND WHY IT NO LONGER DOES ─────────────────────────────
   //
-  // Because it has been wrong three times, in the same way each time, and nothing ever
-  // compared it to anything. `chain-selftest`'s header states
-  // `A + B + C + D + E + F = T`, every term is a COPY of a number the suite itself
-  // declares, and the copy goes stale silently:
+  // `chain-selftest`'s Justfile header used to state every suite's count and their sum as
+  // one hand-summed line, and this arm checked it term by term: the suite word against the
+  // term count, the terms against the suites' own declarations in recipe order, and the
+  // arithmetic. That closed the drift — the line had been wrong three times, always a copy
+  // that nobody re-read — but it left ONE line every branch adding an assertion to ANY
+  // suite had to edit, so any two such branches conflicted on it. The line is gone. What
+  // it was checked against, each suite's own declared count, is still checked below
+  // against that suite's own `ci.yml` step, which only that suite's branch edits. The sum
+  // is PRINTED rather than stored, and a stored total coming back is a red.
+  // `git log -p -S'counted assertions' -- Justfile` is the line's history.
   //
-  //   * "three suites, 124" while the recipe ran four — the fold suite was wired in and
-  //     the sentence was not moved;
-  //   * 31 for the body verifier while that suite printed 57, its own CI step having said
-  //     57 for as long as the enumeration split;
-  //   * `87 + 19 + 24 + 24 + 57 + 102 = 313` at the pre-landing review, against a real
-  //     334 — `replay-selftest` had reached 93 and `refusal-selftest` 117.
-  //
-  // Correcting it a third time without closing the loop would guarantee a fourth. So the
-  // sentence is now CHECKED: each term is read out of the suite that owns it, and the
-  // arithmetic is checked as arithmetic.
-  //
-  // THE THIRTEEN DECLARATIONS ARE IN FIVE DIFFERENT PATTERNS, which is why each has its own
-  // rather than one generic sweep. A generic regex over the phrasings is the false-green
-  // this file exists to refuse: it would silently match most of them and score the rest as
-  // absent. If a suite rephrases its declaration this arm goes RED, which is correct — the
-  // declaration moved, and a checker that guessed where it went would be back to reading
-  // prose.
-  //
-  // (This sentence said "THE SIX DECLARATIONS … IN FIVE DIFFERENT SHAPES" while the array
-  // below had seven rows in four patterns, which is the same copy-goes-stale failure the
-  // header check was written to stop, one level in. Now it counts the rows and the
-  // patterns, both of which are visible in the array immediately below it.)
+  // THE DECLARATIONS ARE IN SEVERAL DIFFERENT PATTERNS, which is why each row has its own
+  // regex rather than one generic sweep. A generic regex over the phrasings is the
+  // false-green this file exists to refuse: it would silently match most of them and score
+  // the rest as absent. If a suite rephrases its declaration this arm goes RED, which is
+  // correct — the declaration moved, and a checker that guessed where it went would be
+  // back to reading prose.
   const declared = [
     ['replay-selftest.mjs', /^\s*expectCount\((\d+)\);/m],
     ['check-chain-compat-selftest.mjs', /asserted !== (\d+)\) \{/],
@@ -1595,7 +1686,12 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     ['watch-chain-selftest.sh', /"\$asserted" -ne (\d+) \]/],
     ['calltrace-fold-selftest.mjs', /asserted !== (\d+)\) \{/],
     ['backfill-bodies-selftest.mjs', /asserted !== (\d+)\) \{/],
-    ['refusal-selftest.mjs', /^expectCount\((\d+)\);/m],
+    // In the recipe since 57bb8232 and missing here until it was found by the arm below:
+    // the recipe ran it, and nothing counted it.
+    ['aztec-network-config-selftest.mjs', /^const DECLARED = (\d+);/m],
+    // THIS FILE. Its term is its `BASE_ARMS`, the part of its count that does not grow with
+    // this registry; it also spends one assertion per row here (see `registeredSuites`).
+    ['refusal-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
     ['coverage-contiguity-selftest.mjs', /asserted !== (\d+)\) \{/],
     ['identifier-encoding-selftest.mjs', /asserted !== (\d+)\) \{/],
     ['object-set-selftest.mjs', /asserted !== (\d+)\) \{/],
@@ -1604,9 +1700,9 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     // `chain-health-selftest` runs a different number of arms in each of two host
     // configurations — the container reader `ct-print` is present or it is not — so it declares
     // a host-independent BASE plus one figure per configuration, and checks the base plus the
-    // configuration it actually ran in. The term below, and the Justfile header's and CI's
-    // copies of it, are the BASE: the only one of the three figures that is the same on every
-    // host, and therefore the only one a static cross-check can state.
+    // configuration it actually ran in. The term below, and CI's copy of it, are the
+    // BASE: the only one of the three figures that is the same on every host, and
+    // therefore the only one a static cross-check can state.
     ['chain-health-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
     ['yield-method-selftest.mjs', /asserted !== (\d+)\) \{/],
     // The census comparator now tests its controlled positive cases without a
@@ -1625,7 +1721,7 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     // is now an EXPRESSION — `20 + 10 * INPUT_SETS.length`, since Sepolia joined its
     // input sets — and this cross-check reads source text rather than evaluating it. It
     // matched nothing and read NaN, which failed three arms here and would otherwise have
-    // quietly excused the Justfile's copy of the figure, which was stale by ten.
+    // quietly excused the copy of the figure the Justfile then held, which was stale by ten.
     ['eth-rpc-transcript-selftest.mjs', /^const DECLARED_ARMS = (\d+);/m],
     // THE FOURTH SUITE IN PATTERN FIVE, for the third suite's reason: no host
     // configurations, so its `BASE_ARMS` is its total.
@@ -1637,8 +1733,9 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     ['flow-awkward-cases-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
     // The era expectation's judge, offline, so its `BASE_ARMS` is its total.
     ['era-analysis-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
-    // The Sui producer's offline suite, in the commonest pattern.
-    ['sui-producer-selftest.mjs', /asserted !== (\d+)\) \{/],
+    // The Sui producer's offline suite. Its literal is what ran plus what a platform skipped
+    // by name (the arms that bind 127.0.0.2, on darwin), so it is read in that spelling.
+    ['sui-producer-selftest.mjs', /asserted \+ skipped !== (\d+)\) \{/],
     // The Starknet producer's offline suite, which states its figure as a constant.
     ['starknet-producer-selftest.mjs', /^const DECLARED = (\d+);/m],
     // The Solana producer's offline suite: no host configurations, so `BASE_ARMS` is its total.
@@ -1656,10 +1753,11 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     // THE INGEST-TO-SITE JOIN'S REFUSALS, offline, so its `BASE_ARMS` is its total.
     // Listed here because it was not listed anywhere: the suite shipped with no entry
     // in this registry, no `ci.yml` step and no line in the recipe body, so it never
-    // ran — and this list is a hard-coded set rather than a directory sweep, which is
-    // exactly why nothing went red. A converter whose refusals are untested publishes a
-    // snapshot with an invented `tip` or a `prestateStrategy` of "unknown", which
-    // ingests, publishes, and is wrong in a way no reader of the site can detect.
+    // ran — and this list was a hard-coded set rather than a directory sweep, which is
+    // exactly why nothing went red. (The registry arm now also sweeps the directory.)
+    // A converter whose refusals are untested publishes a snapshot with an invented
+    // `tip` or a `prestateStrategy` of "unknown", which ingests, publishes, and is wrong
+    // in a way no reader of the site can detect.
     ['snapshot-from-ingest-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
     // THE TIP-FOLLOWER'S REFUSALS, offline, so its `BASE_ARMS` is its total. The two
     // that matter are about one measured hazard: BOTH Aztec networks were restarted
@@ -1672,6 +1770,92 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     // THE SITE PATH'S TERMS GATE AND THE HISTORY BACKFILL, offline (stub HTTP on
     // loopback), so its `BASE_ARMS` is its total. Chain-Data-Ingestion §4.8 and §6.2 ⑤.
     ['site-publish-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    // THE DAILY FULL STORE-BODY RE-VERIFY AND ITS READ-BACK, offline (a stub verifier), so its
+    // `BASE_ARMS` is its total. Chain-Data-Ingestion §6.2 ③b.
+    ['reverify-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    // THE ONE-TIME REMAKE OF A CHAIN'S RE-DECIDED SETS, offline (stand-in converters), so its
+    // EXPECTED is its total. Chain-Data-Ingestion §6.2 ⑥.
+    ['remake-redecided-sets-selftest.mjs', /^const EXPECTED = (\d+);/m],
+    // WHETHER A VISITOR'S SEARCH FINDS WHAT WAS PUBLISHED, against a server on the loopback, so its
+    // EXPECTED is its total. Search-And-Routing §5.
+    ['search-served-selftest.mjs', /^const EXPECTED = (\d+);/m],
+    // THE RE-DECIDE WHEN A CONVERSION IS REFUSED, offline (no node, no runtime), so its EXPECTED
+    // is its total. Chain-Data-Ingestion §6.2 ⑥.
+    ['redecide-conversion-selftest.mjs', /^const EXPECTED = (\d+);/m],
+    // THE FOLLOWER'S FINALITY RE-CHECK, offline (the node is a function). Its EXPECTED is
+    // its total, the source mutant included. Issue 2026-12-16 (orphaned reorged blocks).
+    ['follower-finality-selftest.mjs', /^const EXPECTED = (\d+);/m],
+    // THE EVM INSTANCE SET AND ITS IDENTITIES, offline, so its `BASE_ARMS` is its total.
+    // Recorder-EVM CXP-EVM-1 (Arbitrum Sepolia declared, 2026-12-18).
+    ['eth-producer-facts-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    // THE REPLAY-NODE DECLARATION and THE BODY PROXY'S INTERIM CROSS-CHECK, both offline,
+    // so each `BASE_ARMS` is its total. Both ran only from their own recipes, listed below
+    // as run elsewhere, until their counts were carried in CI.
+    ['node-trust-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    ['body-proxy-crosscheck-selftest.mjs', /^const BASE_ARMS = (\d+);/m],
+    // THE ONE ROW WITH AN INVOCATION OF ITS OWN. `rerecord-snapshot-selftest.mjs` is not a
+    // program but a module `rerecord-snapshot.mjs` imports under `--selftest`, so the row is
+    // keyed by the FILE (that is what the directory sweep finds, and where the count is
+    // declared) and carries a third element: the command the recipe and `ci.yml` run,
+    // which is what their checks below match. Offline, with a stub driver.
+    ['rerecord-snapshot-selftest.mjs', /^const BASE_ARMS = (\d+);/m, 'rerecord-snapshot.mjs --selftest'],
+  ];
+  registeredSuites = declared.length;
+  // What the recipe and `ci.yml` run for a row: `tools/chain/<this>`. The file itself unless
+  // the row names an invocation.
+  const runOf = ([file, , run]) => run ?? file;
+
+  // The `tools/chain/*-selftest.{mjs,sh}` files DELIBERATELY not in `chain-selftest`, each
+  // with the command text that runs it instead. The sweep below requires every selftest
+  // file to be in exactly one of this list and `declared`, so a new suite nobody
+  // registered — or one dropped from both the registry and the recipe — is a red, not a
+  // test that silently never runs. And each entry's invoker must appear on a command line
+  // of the Justfile or `ci.yml`, so this list cannot account for a suite nothing runs.
+  // Adding to this list is a decision; say why.
+  const SELFTESTS_RUN_ELSEWHERE = [
+    // Needs a built chain runtime (`--runtime`): `just body-proxy-selftest <runtime>` and
+    // its own `ci.yml` step, after the runtime is built.
+    ['body-proxy-selftest.mjs', 'tools/chain/body-proxy-selftest.mjs'],
+    // Needs the v6 chain runtime (`--runtime`): its proofs use the runtime's own hashers.
+    // `just pruned-second-node-selftest <runtime>` and its own `ci.yml` step.
+    ['pruned-second-node-selftest.mjs', 'tools/chain/pruned-second-node-selftest.mjs'],
+    // Needs the current and a stale chain runtime: `just body-recheck-selftest` and its
+    // own `ci.yml` step.
+    ['body-recheck-selftest.mjs', 'tools/chain/body-recheck-selftest.mjs'],
+    // Only suites that need something `chain-selftest`'s job lacks belong here. A suite that
+    // is offline and needs only node is registered in `declared` instead, with its count in
+    // its own `ci.yml` step: `node-trust`, `body-proxy-crosscheck` and `rerecord-snapshot`
+    // were listed here, run only by their own recipes, until they were moved there.
+    // The publish-safety suites, run by `just publish-safety-selftest`. check-served-trees needs the dev
+    // shell (it builds its helper against the trace-format library), which this job lacks.
+    // The other three are offline and need only node, so they belong in `declared` with a
+    // count in their own `ci.yml` step; that is a workflow change, which waits for its own
+    // review, so until it lands they are listed here with the recipe that runs them.
+    ['check-served-trees-selftest.mjs', 'tools/chain/check-served-trees-selftest.mjs'],
+    ['follow-to-tip-raced-selftest.mjs', 'tools/chain/follow-to-tip-raced-selftest.mjs'],
+    ['frozen-bundles-selftest.mjs', 'tools/chain/frozen-bundles-selftest.mjs'],
+    ['release-rederive-selftest.mjs', 'tools/chain/release-rederive-selftest.mjs'],
+    // The scratch attestation's guard compiles every production entry point with the
+    // trace-format library on the path, so it needs the dev shell too.
+    ['scratch-attestation-guard-selftest.mjs', 'tools/chain/scratch-attestation-guard-selftest.mjs'],
+    // Offline and node only. ci.yml runs it in its own step, and `just publish-safety-selftest`
+    // runs it too.
+    ['publish-invocations-selftest.mjs', 'tools/chain/publish-invocations-selftest.mjs'],
+    // Builds the production ingest (`nim`, the dev shell) to show it never reads a
+    // sidecar marked synthetic; `just publish-safety-selftest` runs it.
+    ['synthetic-sidecar-production-selftest.mjs', 'tools/chain/synthetic-sidecar-production-selftest.mjs'],
+    // The Linux-only rule for chain data builds both entry points with the decoder.
+    ['chain-data-host-selftest.mjs', 'tools/chain/chain-data-host-selftest.mjs'],
+    // The pinned-release binding tool: its suite re-derives FeeJuice from the release
+    // tarball, which the dev shell exports ($BT_PROTOCOL_CONTRACTS_53_TGZ).
+    ['bind-pinned-records-selftest.mjs', 'tools/chain/bind-pinned-records-selftest.mjs'],
+    // The loopback transcript endpoint: offline and node only, so it belongs in `declared`
+    // with a count in its own `ci.yml` step once that workflow change is reviewed.
+    ['transcript-endpoint-selftest.mjs', 'tools/chain/transcript-endpoint-selftest.mjs'],
+    // The one-deploy excuse's suite: offline and node only, run by `just publish-safety-selftest`.
+    // It belongs in `declared` with a count in its own `ci.yml` step once that workflow
+    // change is reviewed.
+    ['served-trees-excuse-selftest.mjs', 'tools/chain/served-trees-excuse-selftest.mjs'],
   ];
   const terms = [];
   for (const [file, re] of declared) {
@@ -1680,63 +1864,78 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     ck(`${file} declares its own assertion count${m ? ` — ${m[1]}` : ''}`, m !== null);
     terms.push(m ? Number(m[1]) : NaN);
   }
-  // The recipe's sentence, parsed as the arithmetic it is. `Justfile` is two directories
-  // up from this file.
+  // THE SUM, PRINTED AND NOT STORED. Informative only: it is the figure the deleted header
+  // used to carry. This file's own term is its `BASE_ARMS`; it also spends one assertion
+  // per registered suite, which is added here so the printed figure is what actually ran.
+  console.error(`    ${declared.length} suites; their declared counts sum to `
+    + `${terms.reduce((a, b) => a + b, 0) + declared.length} assertions `
+    + `(refusal-selftest's term is its base, plus ${declared.length} — one per suite)`);
   const justfile = readFileSync(new URL('../../Justfile', import.meta.url), 'utf8');
-  // THE SUITE COUNT IS READ FROM THE HEADER RATHER THAN SPELLED IN THIS PATTERN.
+  const ciText = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
+
+  // ── NO STORED TOTAL MAY COME BACK ──────────────────────────────────────────────────────
   //
-  // It used to be the literal `NINETEEN`, which made this regex a second place the number
-  // lived: adding a suite turned the arm into "header unparsed" rather than into "the
-  // header's terms disagree", and the diff pointed at this file instead of at the header.
-  // Changed deliberately 2026-10-22 when DEL-7 added two suites. The word is now captured
-  // and cross-checked against the number of terms below, so it still cannot go stale — a
-  // header reading `NINETEEN suites` with twenty-one terms is a red, which is the property
-  // the literal was there for.
-  const m = /# ([A-Z-]+) suites — ((?:\d+ \+ )+\d+) = (\d+) counted assertions/.exec(justfile);
-  ck('the `chain-selftest` header states the total as arithmetic over per-suite terms',
-     m !== null);
-  if (m) {
-    const WORDS = ['ZERO', 'ONE', 'TWO', 'THREE', 'FOUR', 'FIVE', 'SIX', 'SEVEN', 'EIGHT',
-                   'NINE', 'TEN', 'ELEVEN', 'TWELVE', 'THIRTEEN', 'FOURTEEN', 'FIFTEEN',
-                   'SIXTEEN', 'SEVENTEEN', 'EIGHTEEN', 'NINETEEN', 'TWENTY', 'TWENTY-ONE',
-                   'TWENTY-TWO', 'TWENTY-THREE', 'TWENTY-FOUR', 'TWENTY-FIVE', 'TWENTY-SIX',
-                   'TWENTY-SEVEN', 'TWENTY-EIGHT', 'TWENTY-NINE'];
-    const statedWord = m[1];
-    const stated = m[2].split(' + ').map(Number);
-    const statedTotal = Number(m[3]);
-    // THE WORD IS A COUNT TOO, so it is checked against the terms rather than trusted:
-    // `NINETEEN suites` above twenty-one terms is the staleness this header exists to
-    // refuse, and it would otherwise be the one figure in the sentence nothing read.
-    ck(`the header's suite word matches its term count — \`${statedWord}\` for `
-       + `${stated.length} term(s)`, WORDS[stated.length] === statedWord);
-    // ORDER MATTERS and is asserted, because the recipe runs the suites in that order and
-    // a reader matches term to suite by position. A header whose terms are the right
-    // multiset in the wrong order names the wrong suite in every diff.
-    ck(`the header's ${stated.length} terms are the suites' own declarations, in recipe `
-       + `order — [${stated.join(', ')}] vs [${terms.join(', ')}]`,
-       stated.length === terms.length && stated.every((n, i) => n === terms[i]));
-    ck(`…and the header's arithmetic closes — ${stated.join(' + ')} = ${statedTotal}`,
-       stated.reduce((a, b) => a + b, 0) === statedTotal);
-  } else {
-    ck('(header unparsed, so its suite word cannot be checked)', false);
-    ck('(header unparsed, so its terms cannot be checked)', false);
-    ck('(header unparsed, so its total cannot be checked)', false);
+  // Neither the Justfile nor `ci.yml` may hold a figure stated as `N counted assertions`,
+  // or a sum of three or more terms with its result (`a + b + c = d`). Either is the
+  // shared line this arm was rewritten to remove, and nothing would check it.
+  const storedTotals = [];
+  for (const [name, text] of [['Justfile', justfile], ['ci.yml', ciText]]) {
+    for (const re of [/\b\d+ counted assertions\b/g, /\b(?:\d+ \+ ){2,}\d+ = \d+/g]) {
+      for (const hit of text.match(re) ?? []) storedTotals.push(`${name}: \`${hit}\``);
+    }
   }
+  ck(`no stored assertion total in the Justfile or ci.yml — ${storedTotals.length} found`,
+     storedTotals.length === 0);
+  if (storedTotals.length) console.error(`    ${storedTotals.join('\n    ')}`);
+
+  // ── EVERY SELFTEST FILE IS EITHER REGISTERED OR DELIBERATELY ELSEWHERE ────────────────
+  //
+  // The registry is a hand-written list, and a list cannot notice a file that was never
+  // added to it: `snapshot-from-ingest-selftest` once shipped with no registry entry, no
+  // CI step and no recipe line, and never ran. So the directory is swept, and every
+  // `*-selftest.mjs` / `*-selftest.sh` must be in exactly one of the two lists.
+  const chainDir = dirname(new URL(import.meta.url).pathname);
+  const onDisk = readdirSync(chainDir).filter((f) => /-selftest\.(?:mjs|sh)$/.test(f)).sort();
+  const registered = new Set(declared.map(([f]) => f));
+  const elsewhere = new Set(SELFTESTS_RUN_ELSEWHERE.map(([f]) => f));
+  // ANTI-VACUITY: a sweep that found nothing would pass the next arm over an empty set.
+  ck(`the directory sweep finds the registered suites — ${onDisk.length} selftest file(s) `
+     + `for ${registered.size} registered`, onDisk.length >= registered.size && registered.size > 0);
+  const unregistered = onDisk.filter((f) => !registered.has(f) && !elsewhere.has(f));
+  ck(`every tools/chain selftest is registered or listed as run elsewhere — `
+     + `${unregistered.length} unaccounted for${unregistered.length ? `: ${unregistered.join(', ')}` : ''}`,
+     unregistered.length === 0);
+  const staleElsewhere = SELFTESTS_RUN_ELSEWHERE
+    .filter(([f]) => !onDisk.includes(f) || registered.has(f)).map(([f]) => f);
+  ck(`…and the run-elsewhere list names only files that exist and are not registered — `
+     + `${staleElsewhere.length} stale${staleElsewhere.length ? `: ${staleElsewhere.join(', ')}` : ''}`,
+     staleElsewhere.length === 0);
+  // …AND SOMETHING ACTUALLY RUNS EACH OF THEM. "Run elsewhere" is a claim, so it is
+  // checked: the entry's invoker must appear on a command line — a Justfile recipe line
+  // (indented, not a comment) or a `ci.yml` line that is neither a comment nor a step's
+  // `- name:`, which covers both `run:` lines and the continuation lines of a `run: |`
+  // block. Mentioning a suite in prose does not run it.
+  const commandLines = [
+    ...justfile.split('\n').filter((l) => /^[ \t]+\S/.test(l) && !/^[ \t]*#/.test(l)),
+    ...ciText.split('\n').filter((l) => !/^\s*#/.test(l) && !/^\s*- name:/.test(l)),
+  ];
+  const unrun = SELFTESTS_RUN_ELSEWHERE
+    .filter(([, invoker]) => !commandLines.some((l) => l.includes(invoker))).map(([f]) => f);
+  ck(`…and every run-elsewhere suite is invoked by a Justfile recipe or a ci.yml step — `
+     + `${unrun.length} with no invoker${unrun.length ? `: ${unrun.join(', ')}` : ''}`,
+     unrun.length === 0);
 
   // ── AND THE RECIPE BODY, WHICH IS THE THING THAT ACTUALLY RUNS ────────────────────
   //
-  // Everything above compares the ARRAY to the HEADER. Both are descriptions, and neither
-  // was ever compared to the eight lines the recipe executes — so the two documents could
-  // agree with each other perfectly while agreeing with the recipe about nothing. Add a
-  // ninth invocation to the body, touch neither the header nor the array, and all three
-  // checks above stay green while ten suites run: the tenth's declared count is verified
-  // by nobody, and a ninth that declares no count at all is invisible to this file
-  // entirely. That is the same false green the header check was written to refuse, one
-  // level out — the description was checked against a description.
+  // The registry and the directory sweep above are descriptions; the recipe body is what
+  // executes. When this arm still checked a Justfile header, the header and the registry
+  // were for a while compared only to EACH OTHER, so a ninth invocation added to the body
+  // with both left alone kept them consistent at eight while nine suites ran, and the
+  // ninth's declared count was verified by nobody — the description was checked against a
+  // description.
   //
-  // So the body is parsed and matched against the array's filenames, IN ORDER, for the
-  // same reason order is asserted above: the recipe runs them in that order and a reader
-  // matches term to suite by position.
+  // So the body is parsed and matched against the registry's filenames, IN ORDER: the
+  // recipe runs them in that order and a reader matches a suite's count to it by position.
   const recipe = /^chain-selftest:\n((?:[ \t]+.*\n)+)/m.exec(justfile);
   ck('the `chain-selftest` recipe body is found in the Justfile', recipe !== null);
   const bodyLines = recipe ? recipe[1].split('\n').filter((l) => l.trim() !== '') : [];
@@ -1752,7 +1951,11 @@ test('the recipe\'s declared assertion total is the one the suites declare');
     // the ONE exception, and it is narrow on purpose: a gate that reddens on a
     // harmless edit is a gate someone weakens.
     if (/^[ \t]*#/.test(line)) continue;
-    const inv = /^[ \t]+(?:node|bash) +tools\/chain\/(\S+)$/.exec(line);
+    // A path, then optionally `--flag`s: the one row that names an invocation of its own
+    // (`rerecord-snapshot.mjs --selftest`) is run that way. Anything else after the path
+    // is still unparsed, and a flag on a row that names no invocation fails the order
+    // comparison below, because the comparison is against each row's whole command.
+    const inv = /^[ \t]+(?:node|bash) +tools\/chain\/(\S+(?: --[a-z][a-z-]*)*)$/.exec(line);
     if (inv) invoked.push(inv[1]); else unparsed.push(line.trim());
   }
   ck(`every line of the recipe body is a recognised suite invocation — `
@@ -1766,18 +1969,19 @@ test('the recipe\'s declared assertion total is the one the suites declare');
   ck(`the recipe body parses to at least one invocation — ${invoked.length} found`,
      invoked.length > 0);
   ck(`the recipe RUNS exactly the suites the array names, in order — `
-     + `[${invoked.join(', ')}] vs [${declared.map(([f]) => f).join(', ')}]`,
-     invoked.length === declared.length && invoked.every((f, i) => f === declared[i][0]));
+     + `[${invoked.join(', ')}] vs [${declared.map(runOf).join(', ')}]`,
+     invoked.length === declared.length && invoked.every((f, i) => f === runOf(declared[i])));
 
   // ── AND CI'S COPY, WHICH IS A THIRD ONE OF THE SAME NUMBERS ──────────────────────
   //
   // `ci.yml` runs each of these suites as its own step, and every step's comment
   // states that suite's assertion count — in two phrasings, `N assertions` and `N
-  // arms`. That is a THIRD copy of the ten numbers, it was read by nobody until this
-  // arm, and it went stale the moment two of the suites grew: the copies in the Justfile
-  // header were caught by the arms above and CI's were not caught by anything. The
-  // register this repository already keeps of that failure lists three occasions; this is
-  // the same one in a second file.
+  // arms`. Those copies were read by nobody until this arm, and went stale the moment
+  // two of the suites grew. They are now the ONLY copy of each suite's count outside the
+  // suite, and deliberately so: each is that suite's own line, edited only by a branch that
+  // changes that suite, so two branches growing two different suites never touch the same
+  // line. (The Justfile header's hand-summed copy of every count, which all such branches
+  // had to edit, is gone; see the top of this arm.)
   //
   // THERE WAS A FOURTH COPY, AND IT IS GONE. A summary sentence above the first of these
   // steps stated the suite count and their sum. It was deleted rather than corrected on
@@ -1803,12 +2007,12 @@ test('the recipe\'s declared assertion total is the one the suites declare');
   // A STEP WITH NO NUMBER, OR WITH TWO, IS A FAILURE AND NOT A SKIP. A checker that
   // quietly passed over the steps it could not read would score nine of ten and
   // report nine, which is the shape the `declared` array above exists to refuse.
-  const ci = readFileSync(new URL('../../.github/workflows/ci.yml', import.meta.url), 'utf8');
-  const ciLines = ci.split('\n');
+  const ciLines = ciText.split('\n');
   const ciTerms = [];
   const ciProblems = [];
-  for (const [file] of declared) {
-    const at = ciLines.findIndex((l) => /^\s*run:/.test(l) && l.includes(`tools/chain/${file}`));
+  for (const row of declared) {
+    const [file] = row;
+    const at = ciLines.findIndex((l) => /^\s*run:/.test(l) && l.includes(`tools/chain/${runOf(row)}`));
     if (at < 0) {
       ciProblems.push(`${file}: no ci.yml step runs it`);
       ciTerms.push(NaN);
@@ -1888,6 +2092,751 @@ test('a producer with no arguments prints usage instead of ingesting range 0..0'
     ck(`…and its guard admits height zero`,
        /Number\.isFinite\(from\)/.test(src) && !/!from \|\|/.test(src));
   }
+}
+
+// ═══════════════════════════════════════════════════════════════════════════════════════
+//  L6 — EVERY PUBLIC TRANSACTION REPLAYS, NOT ONLY THE FIRST OF ITS BLOCK
+// ═══════════════════════════════════════════════════════════════════════════════════════
+//
+// The milestone's blocktracer verification, by its spec name. Four claims, each with a
+// control, and each control shown red by a mutation of the shipped source when this suite
+// was written (the record is in the change that added it):
+//
+//   1. A k > 0 row REACHES THE RUNTIME. Driven end to end through `capture-chain.mjs` against
+//      a stub node on loopback and a stub runtime: the stub records which transactions it was
+//      asked to replay, and the k = 1 transaction must be one of them. No mock replaces any
+//      blocktracer code; the two stubs stand in for the two things this repository does not
+//      own and may not run here (a chain node and aztec-avm-runtime with its avm.wasm), and
+//      they are as thin as the protocol allows.
+//   2. The runtime's L6 classes map to NAMED members, each with its own sentence.
+//   3. The re-decide set accepts `not-first-in-block` from the follower and the history and
+//      still refuses every other non-replaceable member, enumerated over the closed set.
+//   4. `@4` retires the member: the producer half refuses to write it and grows an older
+//      file under the newest token that allows its rows; the migration promotes only an `@3`
+//      file that carries none. The READER half (`@4` refused naming the row, `@1`–`@3` read
+//      whole) is `tests/tchainsnapshot.nim`'s.
+
+test('test_intra_block_rows_reach_runtime_and_redecide');
+{
+  const { REDECIDABLE, REDECIDE_SELECTIONS, isRedecidable } =
+    await import('./lib/redecided-set.mjs');
+  const { lateTxRow, windowCandidates } = await import('./lib/finality.mjs');
+  const { retiredValuesFor, retiredRows, assertNoRetiredValues, formatForGrownSnapshot,
+          STATED_FACTS_FORMAT } = await import('./lib/snapshot-format.mjs');
+  const { createServer } = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const { mkdirSync, writeFileSync, rmSync, mkdtempSync } = await import('node:fs');
+
+  // ── 2. the runtime's classes, and their sentences ─────────────────────────────────────
+  for (const cls of ['IntraBlockOverlayInconsistent', 'NoteHashReadUnanswerable',
+                     'IntraBlockPredecessorsUnavailable']) {
+    ck(`L6: the runtime's \`${cls}\` maps to the named member \`runtime-refused\``,
+       reasonForRuntimeClass(cls) === 'runtime-refused');
+  }
+  // EXPLICIT, not the fallback: an unknown class reaches `runtime-refused` too, so the value
+  // alone cannot show the mapping was decided. The table must name each class.
+  const refusalSrc = readFileSync(new URL('./lib/refusal.mjs', import.meta.url), 'utf8');
+  const table = refusalSrc.slice(refusalSrc.indexOf('const REASON_FOR_RUNTIME_CLASS'),
+                                 refusalSrc.indexOf('export function reasonForRuntimeClass'));
+  ck('L6: …and each is an entry of REASON_FOR_RUNTIME_CLASS, not the fallback',
+     /\n  IntraBlockOverlayInconsistent: 'runtime-refused',/.test(table)
+       && /\n  NoteHashReadUnanswerable: 'runtime-refused',/.test(table)
+       && /\n  IntraBlockPredecessorsUnavailable: 'runtime-refused',/.test(table));
+  const throwLine = (cls, msg) => `file:///x/replay.mjs:1\n${cls}: ${msg}\n    at f (x:1:1)\n`;
+  const ov = decideOutcome({ code: 1, out: '', err: throwLine('IntraBlockOverlayInconsistent',
+    'the intra-block overlay of block 108 for the transaction at index 2 failed 2 consistency '
+    + 'check(s) (C2-last-write, C2-nullifier-delta): C2-last-write: slot 0x01 …') },
+  'ct/o.ct', false, 0);
+  ck('L6: an overlay refusal is a refused row under `runtime-refused`, the class as evidence',
+     ov.outcome === 'refused' && ov.refusalReason === 'runtime-refused'
+     && ov.refusal === 'IntraBlockOverlayInconsistent');
+  ck('L6: …and its sentence names the checks that failed, not "refused with <class>"',
+     /2 consistency check\(s\) \(C2-last-write, C2-nullifier-delta\)/.test(ov.reason)
+     && !/refused with IntraBlockOverlayInconsistent/.test(ov.reason));
+  const nh = decideOutcome({ code: 1, out: '', err: throwLine('NoteHashReadUnanswerable',
+    'transaction 0x0b (block 108) read the note-hash tree at leaf index 4096, 4097 '
+    + '(NOTEHASHEXISTS). The tree is append-only … no transaction before this one in its '
+    + 'block placed a note hash there. REFUSING rather than reporting that replay.') },
+  'ct/n.ct', false, 0);
+  const nhp = decideOutcome({ code: 1, out: '', err: throwLine('NoteHashReadUnanswerable',
+    'transaction 0x0b (block 108) read the note-hash tree at leaf index 4096 (NOTEHASHEXISTS). '
+    + 'index 4096 holds a note hash an earlier transaction in this block emitted, but this AVM '
+    + 'host cannot place a note-hash leaf. REFUSING rather than reporting that replay.') },
+  'ct/p.ct', false, 0);
+  ck('L6: a note-hash refusal is a refused row under `runtime-refused`, naming the leaves',
+     nh.outcome === 'refused' && nh.refusalReason === 'runtime-refused'
+     && nh.refusal === 'NoteHashReadUnanswerable' && /leaf 4096, 4097 of the note-hash tree/.test(nh.reason));
+  ck('L6: …and a leaf the block placed but the host cannot seed is said to be that',
+     /this replay host cannot place a note-hash leaf/.test(nhp.reason)
+     && !/this replay host cannot place/.test(nh.reason));
+
+  const ibp = decideOutcome({ code: 1, out: '', err: throwLine('IntraBlockPredecessorsUnavailable',
+    'transaction 0x0c is at index 3 of block 108, and the state it saw is block 107\'s state PLUS '
+    + 'the effects of the 3 transaction(s) before it in the same block. That view is built from '
+    + 'the block body, and the body is not available: no verified block body was supplied to '
+    + 'the replay. REFUSING rather than replaying against block 107 alone: …') },
+  'ct/i.ct', false, 0);
+  ck('L6: a narrowed predecessors refusal is `runtime-refused` with its own sentence: the body '
+     + 'was not available, and the node serves it', ibp.outcome === 'refused'
+     && ibp.refusalReason === 'runtime-refused' && ibp.refusal === 'IntraBlockPredecessorsUnavailable'
+     && /at index 3 of block 108/.test(ibp.reason)
+     && /\(no verified block body was supplied to the replay\)/.test(ibp.reason)
+     && /node serves block bodies/.test(ibp.reason)
+     && !/refused with IntraBlockPredecessorsUnavailable/.test(ibp.reason));
+
+  // ── the retired sentence is gone, and no producer writes the member ───────────────────
+  const reasonsSrc = readFileSync(REFUSAL_REASONS_PATH, 'utf8');
+  const PRODUCERS = ['follow-chain.mjs', 'backfill-history.mjs', 'capture-chain.mjs',
+                     'backfill-blocks.mjs', 'ingest-range.mjs', 'lib/finality.mjs'];
+  const producerSrc = Object.fromEntries(PRODUCERS.map((f) =>
+    [f, readFileSync(new URL(`./${f}`, import.meta.url), 'utf8')]));
+  ck('L6: "Only the first transaction in a block can be re-executed" is said nowhere — not in '
+     + 'the registry, the legacy producer or any producer',
+     ![refusalSrc, reasonsSrc, ...Object.values(producerSrc)]
+       .some((t) => /Only the first transaction in a block can be re-executed/.test(t)));
+  ck('L6: `not-first-in-block` is REPAIRABLE, with Data-Contract §5.2\'s condition',
+     refusalDurability('not-first-in-block') === 'repairable'
+     && REFUSAL_REASONS['not-first-in-block'].condition.startsWith(
+       'Recorded by a producer that did not apply intra-block predecessor effects; retired: '
+       + 'no @4 producer writes it')
+     // The intra-block overlay is cited by section and opaque plan id only.
+     && REFUSAL_REASONS['not-first-in-block'].condition.includes(
+       'the runtime now builds it as the intra-block overlay (Chain-Data-Ingestion.md §3.1, L6).'));
+  const callers = PRODUCERS.filter((f) => /refuseNotFirstInBlock\(/.test(producerSrc[f]));
+  ck(`L6: no producer calls the legacy \`refuseNotFirstInBlock\` (${callers.join(', ') || 'none'})`,
+     callers.length === 0);
+  // PendingReplacements.orderFirst, driven: with one pending block, every candidate comes back once.
+  const orderFirstKeepsAll = await (async () => {
+    const { PendingReplacements } = await import('./lib/finality.mjs');
+    const pr = new PendingReplacements();
+    pr.byBlock.set(106, { n: 106, listed: new Map(), rows: [] });
+    const cs = [107, 106, 106, 105].map((blockNumber, i) => ({ txHash: `t${i}`, blockNumber, txIndexInBlock: i % 2 }));
+    const out = pr.orderFirst(cs);
+    return out.length === cs.length && new Set(out).size === cs.length && cs.every((c) => out.includes(c))
+      && out[0].blockNumber === 106 && out[1].blockNumber === 106;
+  })();
+  ck('L6: …and the follower no longer skips index > 0, nor the capture, the range replay or '
+     + 'the history backfill',
+     !/if \(i !== 0\) \{/.test(producerSrc['follow-chain.mjs'])
+       && !/skip: 'not-first-in-block'/.test(producerSrc['follow-chain.mjs'])
+       // The follower is a long-running script with no importable selection, so its
+       // replayable set is pinned by its one line: every candidate, unfiltered.
+       // A replaced block's candidates go first (the swap in place); the order changes, the set does not
+       // (driven below: every candidate, once).
+       && /\n    const replayable = pending\.orderFirst\(candidates\);\n/.test(producerSrc['follow-chain.mjs'])
+       && orderFirstKeepsAll
+       // Only answers fit to be believed give candidates (lib/finality.mjs windowBlockCandidates),
+       // and from a fit one it is every candidate: that function ends by returning them all.
+       && /\n      candidates\.push\(\.\.\.windowBlockCandidates\(\{ knownBlocks, n, head, full, seen, opened: pending\.has\(n\) \}\)\);\n/
+            .test(producerSrc['follow-chain.mjs'])
+       && /\n  if \(rec && rec\.hash !== head\.hash && !opened\) return \[\];\n  return windowCandidates\(n, full, seen\);\n\}/
+            .test(producerSrc['lib/finality.mjs'])
+       && !/r\.bodyRetained && r\.firstInBlock/.test(producerSrc['capture-chain.mjs'])
+       && !/if \(!t\.firstInBlock\) continue;/.test(producerSrc['ingest-range.mjs'])
+       && !/if \(i !== 0\) \{/.test(producerSrc['backfill-history.mjs']));
+  // The follower's selection itself, driven: a three-transaction block whose index 0 the
+  // follower has seen contributes indexes 1 and 2, in body order, with nothing marked skipped.
+  const wc = windowCandidates(108, { body: { txEffects: [{ txHash: '0x40' }, { txHash: '0x41' },
+    { txHash: '0x42' }] } }, new Set(['0x40']));
+  ck('L6: the follower\'s window candidates are every unseen index of the block, in body order',
+     wc.map((c) => `${c.txHash}@${c.txIndexInBlock}`).join(',') === '0x41@1,0x42@2'
+       && wc.every((c) => c.skip === undefined && c.blockNumber === 108));
+  const late = lateTxRow(108, 1, { txHash: '0x31', revertCode: 0, transactionFee: '0x1' }, 'probe');
+  ck('L6: a late index-1 row is the run not reaching it, as an index-0 one is',
+     late.refusalReason === lateTxRow(108, 0, { txHash: '0x30', revertCode: 0,
+       transactionFee: '0x1' }, 'probe').refusalReason
+     && late.refusalReason !== 'not-first-in-block' && late.firstInBlock === false);
+
+  // ── 3. the re-decide set: what each side may replace, over the WHOLE closed set ────────
+  // `runtime-budget-exceeded` joined the follower side on 2026-12-20: it is a fact about the
+  // run's time budget, not the transaction, so `ingest-range --redecide` must be able to retry it.
+  const want = { follower: ['runtime-refused', 'runtime-budget-exceeded', 'not-first-in-block',
+                            'not-attempted', 'l1-to-l2-message-unseedable'],
+                 history: ['not-attempted', 'withheld-no-terms', 'runtime-budget-exceeded',
+                           'not-first-in-block', 'l1-to-l2-message-unseedable'] };
+  for (const side of ['follower', 'history']) {
+    const accepted = REFUSAL_REASON_IDS.filter((id) =>
+      isRedecidable({ outcome: id === 'not-first-in-block' ? id : 'refused', refusalReason: id }, side));
+    ck(`L6: the ${side} side replaces exactly ${want[side].join(', ')} of the `
+       + `${REFUSAL_REASON_IDS.length} members — every other is still refused`,
+       accepted.length === want[side].length && want[side].every((m) => accepted.includes(m))
+       && REDECIDABLE[side].length === want[side].length);
+  }
+  ck('L6: …and a TRACED row is never replaceable, whatever member it names',
+     !isRedecidable({ outcome: 'replayed', refusalReason: 'not-first-in-block' }, 'follower')
+     && !isRedecidable({ outcome: 'divergent', refusalReason: 'not-first-in-block' }, 'history'));
+  const nfibRow = { txHash: '0x40', blockNumber: 9, txIndexInBlock: 1, firstInBlock: false,
+    outcome: 'not-first-in-block', refusalReason: 'not-first-in-block' };
+  const openK1 = { txHash: '0x41', blockNumber: 9, txIndexInBlock: 1, firstInBlock: false,
+    outcome: 'not-attempted', refusalReason: 'not-attempted' };
+  const S = REDECIDE_SELECTIONS;
+  ck('L6: the selections: `not-first-in-block` (follower) and `history-not-first-in-block` '
+     + 'pick the retired rows, `history-undecided` an index-1 `not-attempted` row, and no '
+     + 'row is picked by two selections of one side',
+     S['not-first-in-block'].side === 'follower' && S['not-first-in-block'].pick(nfibRow)
+     && S['history-not-first-in-block'].side === 'history'
+     && S['history-not-first-in-block'].pick(nfibRow)
+     && S['history-undecided'].pick(openK1) && !S['history-undecided'].pick(nfibRow)
+     && !S['generic-error'].pick({ ...nfibRow, refusal: 'Error' }));
+  // THE ROWS A REPLAY RAN OUT OF TIME ON are selectable on each side, by exactly one selection
+  // of that side, so `--redecide --select budget-exceeded` (or `history-budget-exceeded`) can
+  // retry them with a larger budget. Without these selections no `--select` reached them.
+  const overBudget = { txHash: '0x42', blockNumber: 9, txIndexInBlock: 0, outcome: 'refused',
+    refusalReason: 'runtime-budget-exceeded', refusal: 'ReplayBudgetExceeded' };
+  const pickers = (side) => Object.entries(S).filter(([, v]) => v.side === side && v.pick(overBudget))
+    .map(([k]) => k);
+  ck('a `runtime-budget-exceeded` row is picked by `budget-exceeded` on the follower side and by '
+     + '`history-budget-exceeded` on the history side, and by no other selection',
+     JSON.stringify(pickers('follower')) === '["budget-exceeded"]'
+     && JSON.stringify(pickers('history')) === '["history-budget-exceeded"]'
+     && !S['budget-exceeded'].pick(nfibRow) && !S['budget-exceeded'].pick(openK1));
+
+  // THE FOLLOWER ROWS NOBODY ASKED THE STORE FOR: `store-unasked` picks exactly them — the
+  // node-pruned rows (refuseBodyNotSoughtFromStore) and the runtime SettledTransactionNotFound
+  // rows (refuseSettledNotFoundStoreNotAsked) — and no other follower selection does.
+  {
+    const { pendingRedecision } = await import('./lib/redecided-set.mjs');
+    const unsought = { txHash: '0x43', blockNumber: 9, txIndexInBlock: 0,
+      ...refuseBodyNotSoughtFromStore({ blockNumber: 9, observedAs: 'x', where: 'selftest' }) };
+    const stnf = { txHash: '0x44', blockNumber: 9, txIndexInBlock: 1,
+      ...refuseSettledNotFoundStoreNotAsked({ where: 'selftest' }) };
+    const fpick = (t) => Object.entries(S).filter(([, v]) => v.side === 'follower' && v.pick(t)).map(([k]) => k);
+    ck('`store-unasked` picks a node-pruned row the store was never asked for, and no other follower selection does',
+       JSON.stringify(fpick(unsought)) === '["store-unasked"]');
+    ck('…and a runtime SettledTransactionNotFound row the store was never asked for, likewise',
+       JSON.stringify(fpick(stnf)) === '["store-unasked"]');
+    ck('…but NOT a row that carries the store\'s answer (it was asked), nor a budget or a generic-error row',
+       !S['store-unasked'].pick({ ...unsought, storeOutcome: 'absent' })
+       && !S['store-unasked'].pick({ ...unsought, storeOutcome: 'verified' })
+       && !S['store-unasked'].pick(overBudget) && !S['store-unasked'].pick({ ...overBudget, refusalReason: 'runtime-refused', refusal: 'Error' }));
+    const pend = pendingRedecision(unsought, 'store-unasked', 'selftest');
+    ck('…and its row waits with a sentence that says the store was not asked and a re-run is deciding it',
+       pend.outcome === 'not-attempted' && /store was not asked/.test(pend.reason) && /re-run that asks the store/.test(pend.reason)
+       && pend.redecided.select === 'store-unasked');
+  }
+
+  // L1-TO-L2 ROWS: a re-decide PATH, gated until a reviewed runtime can seed the message.
+  {
+    const { selectionGateProblem } = await import('./lib/redecided-set.mjs');
+    const l1 = { txHash: '0x45', blockNumber: 9, txIndexInBlock: 0, outcome: 'refused',
+      refusalReason: 'l1-to-l2-message-unseedable', refusal: 'L1ToL2MessageReadUnanswerable' };
+    const sidePick = (side) => Object.entries(S).filter(([, v]) => v.side === side && v.pick(l1)).map(([k]) => k);
+    ck('an l1-to-l2-message-unseedable row is picked ONLY by l1-to-l2-pending (follower) and '
+       + 'history-l1-to-l2-pending (history): no generic-error, history-undecided or other overlap',
+       JSON.stringify(sidePick('follower')) === '["l1-to-l2-pending"]'
+       && JSON.stringify(sidePick('history')) === '["history-l1-to-l2-pending"]');
+    const capsUrl = new URL('./runtime-capabilities.json', import.meta.url);
+    const committed = JSON.parse(readFileSync(capsUrl, 'utf8'));
+    // THE REVIEWED SEEDING RUNTIMES: aztec-avm-runtime fee706d7, the first commit that seeds
+    // L1-to-L2 messages, and 44341aef, its descendant this repository pins now (the class
+    // recomputation's release; the seed unchanged), each with the module it needs beside it.
+    const SEEDING = 'fee706d780b464c863e584c02a7787ba4c466ac3';
+    const PINNED = '44341aef94c6822ddf298ab9ab5eb399b05c7210';
+    const PREVIOUS_PIN = '53aa86d8';
+    const entryOk = (e, commit) => e?.commit === commit
+       && JSON.stringify(e.capabilities) === '["l1-to-l2-seeding"]'
+       && typeof e.reviewedIn === 'string' && e.reviewedIn.length > 20
+       && e.module?.sha256 === 'ce867cfb8d6439dae8805dfaf027bdf841a4a3b4921418f255e9013fc307f123';
+    const lockedRev = JSON.parse(readFileSync(new URL('../../flake.lock', import.meta.url), 'utf8'))
+      .nodes['aztec-avm-runtime'].locked.rev;
+    ck('the committed runtime-capabilities.json lists exactly fee706d7 and 44341aef (the flake.lock pin), '
+       + 'each with l1-to-l2-seeding, a review and the module it needs (avm-wasm-ce867cfb)',
+       committed.format === 'blocktracer/runtime-capabilities@1' && committed.runtimes.length === 2
+       && entryOk(committed.runtimes[0], SEEDING) && entryOk(committed.runtimes[1], PINNED)
+       && lockedRev === PINNED);
+    ck('the committed file opens both l1-to-l2 selections for fee706d7 and 44341aef, and for the runtime flake.lock pins',
+       selectionGateProblem('l1-to-l2-pending', SEEDING) === ''
+       && selectionGateProblem('history-l1-to-l2-pending', SEEDING) === ''
+       && selectionGateProblem('l1-to-l2-pending', PINNED) === ''
+       && selectionGateProblem('history-l1-to-l2-pending', PINNED) === ''
+       && selectionGateProblem('l1-to-l2-pending', lockedRev) === '');
+    ck('…and keeps them closed for the previous pin (53aa86d8, no seeding) and for an abbreviated commit',
+       /stay pending/.test(selectionGateProblem('l1-to-l2-pending', PREVIOUS_PIN))
+       && /stay pending/.test(selectionGateProblem('history-l1-to-l2-pending', PREVIOUS_PIN))
+       && /stay pending/.test(selectionGateProblem('l1-to-l2-pending', SEEDING.slice(0, 8))));
+    {
+      // MUTATIONS of the committed entries, each in a scratch copy: the gate must close for the
+      // commit whose entry was doctored, fee706d7 and the pinned 44341aef alike.
+      const mdir = await mkdtemp(join(tmpdir(), 'l1caps-'));
+      const doctored = async (i, edit) => {
+        const d = JSON.parse(JSON.stringify(committed)); edit(d.runtimes[i]);
+        const p = join(mdir, `caps-${Math.random()}.json`); await writeFile(p, JSON.stringify(d)); return p;
+      };
+      const commitMoved = await doctored(0, (e) => { e.commit = `${SEEDING.slice(0, -1)}0`; });
+      const capDropped = await doctored(0, (e) => { e.capabilities = []; });
+      // The last digit changed to one it is not (44341aef ends in 0, so `0` would change nothing).
+      const pinMoved = await doctored(1, (e) => { e.commit = `${PINNED.slice(0, -1)}${PINNED.endsWith('1') ? '2' : '1'}`; });
+      const pinCapDropped = await doctored(1, (e) => { e.capabilities = []; });
+      bite('mutation: an entry with its commit changed by one digit, or with the capability dropped, '
+         + 'closes the gate for that commit (fee706d7, and the pinned 44341aef)',
+         /stay pending/.test(selectionGateProblem('l1-to-l2-pending', SEEDING, commitMoved))
+         && /stay pending/.test(selectionGateProblem('l1-to-l2-pending', SEEDING, capDropped))
+         && /stay pending/.test(selectionGateProblem('l1-to-l2-pending', PINNED, pinMoved))
+         && /stay pending/.test(selectionGateProblem('l1-to-l2-pending', PINNED, pinCapDropped)));
+      await rm(mdir, { recursive: true, force: true });
+    }
+    ck('the gate keeps the rows pending on an unlisted runtime, for both l1-to-l2 selections, and '
+       + 'leaves ungated selections alone',
+       /stay pending/.test(selectionGateProblem('l1-to-l2-pending', 'cafe1234'))
+       && /stay pending/.test(selectionGateProblem('history-l1-to-l2-pending', 'cafe1234'))
+       && selectionGateProblem('generic-error', 'cafe1234') === '');
+    const dir = await mkdtemp(join(tmpdir(), 'l1gate-'));
+    const caps = join(dir, 'caps.json');
+    await writeFile(caps, JSON.stringify({ format: 'blocktracer/runtime-capabilities@1',
+      runtimes: [{ commit: 'cafe1234', capabilities: ['l1-to-l2-seeding'], reviewedIn: 'selftest' }] }));
+    ck('…CONTROL: a runtime listed with l1-to-l2-seeding opens the gate, and only that commit',
+       selectionGateProblem('l1-to-l2-pending', 'cafe1234', caps) === ''
+       && selectionGateProblem('l1-to-l2-pending', 'beef5678', caps) !== '');
+    // END TO END: ingest-range with the gated selection replays nothing, writes nothing, asks no node.
+    // A full commit id: a truncated stamp is refused as a revision (`lib/runtime-commit.mjs`).
+    await writeFile(join(dir, '.runtime-commit'), `${'cafe1234'.repeat(5)}\n`);
+    const r = spawnSync(process.execPath, [join(dirname(new URL(import.meta.url).pathname), 'ingest-range.mjs'),
+      '--redecide', '--select', 'l1-to-l2-pending', '--input', join(dir, 'in'), '--out', join(dir, 'out'),
+      '--runtime', dir], { encoding: 'utf8', timeout: 60000 });
+    ck(`ingest-range --redecide --select l1-to-l2-pending on an unlisted runtime exits 0, LEFT PENDING, writes no set (rc ${r.status})`,
+       r.status === 0 && /LEFT PENDING/.test(r.stderr) && !existsSync(join(dir, 'out')));
+    await rm(dir, { recursive: true, force: true });
+  }
+
+  // A RUNTIME'S REVISION IS READ FROM THE RUNTIME ITSELF. It keys the capability gate above,
+  // `recordedBy` and every `/t/**` address. `git rev-parse HEAD` in a directory that is not a
+  // repository walks up and answers, exit 0, with the HEAD of whatever repository encloses
+  // it; `runtimeCommitAt` trusts git only for a directory that is its own top level, and
+  // otherwise reads the `.runtime-commit` stamp or refuses.
+  {
+    const { readRuntimeCommit } = await import('./lib/runtime-commit.mjs');
+    const { runtimeCommitAt } = await import('./lib/redecided-set.mjs');
+    const env = Object.fromEntries(Object.entries(process.env).filter(([k]) => !k.startsWith('GIT_')));
+    Object.assign(env, { GIT_CONFIG_GLOBAL: '/dev/null', GIT_CONFIG_NOSYSTEM: '1', GIT_TERMINAL_PROMPT: '0' });
+    const git = (d, ...a) => spawnSync('git', ['-C', d, ...a], { encoding: 'utf8', env });
+    const repo = (d, msg) => {
+      git(d, 'init', '-q');
+      git(d, '-c', 'user.name=selftest', '-c', 'user.email=selftest@invalid',
+          'commit', '-q', '--allow-empty', '--no-verify', '-m', msg);
+      return git(d, 'rev-parse', 'HEAD').stdout.trim();
+    };
+    const STAMP = '5eed0000c0ffee00000000000000000000000002';
+    const scratch = await mkdtemp(join(tmpdir(), 'rtcommit-'));
+    const outer = join(scratch, 'outer');
+    await mkdir(outer);
+    const outerHead = repo(outer, 'outer');
+    const nested = join(outer, 'runtime');
+    await mkdir(nested);
+    ck('…CONTROL: plain `git rev-parse HEAD` in a runtime nested inside a repository DOES '
+       + 'answer, exit 0, with the enclosing HEAD (the hazard is real here)',
+       /^[0-9a-f]{40}$/.test(outerHead) && git(nested, 'rev-parse', 'HEAD').stdout.trim() === outerHead);
+    const noStamp = readRuntimeCommit(nested);
+    ck('a nested runtime with NO stamp is refused, naming the enclosing repository, and does '
+       + 'not report its HEAD',
+       noStamp.commit === '' && runtimeCommitAt(nested) === ''
+       && /sits inside the repository/.test(noStamp.problem) && !noStamp.problem.includes(outerHead));
+    await writeFile(join(nested, '.runtime-commit'), `${STAMP}\n`);
+    const stamped = readRuntimeCommit(nested);
+    ck('a nested runtime WITH a stamp reports its stamp, not the enclosing HEAD',
+       stamped.commit === STAMP && stamped.source === 'stamp' && runtimeCommitAt(nested) === STAMP);
+    await writeFile(join(nested, '.runtime-commit'), '\n');
+    const empty = readRuntimeCommit(nested).problem;
+    await writeFile(join(nested, '.runtime-commit'), 'cafe1234\n');
+    const short = readRuntimeCommit(nested).problem;
+    ck('an empty or truncated stamp is refused, not reported',
+       runtimeCommitAt(nested) === '' && /is empty/.test(empty) && /not a full commit id/.test(short));
+    const own = join(outer, 'own');
+    await mkdir(own);
+    const ownHead = repo(own, 'own');
+    ck('a runtime that IS its own repository (even inside another) reports its own HEAD',
+       ownHead !== outerHead && runtimeCommitAt(own) === ownHead
+       && readRuntimeCommit(own).source === 'git');
+    await writeFile(join(own, '.runtime-commit'), `${STAMP}\n`);
+    ck('…and its HEAD wins over a stamp that could be stale', runtimeCommitAt(own) === ownHead);
+    const link = join(scratch, 'own-link');
+    await symlink(own, link);
+    ck('…and a symlinked path to it is the same repository (compared after realpath)',
+       runtimeCommitAt(link) === ownHead);
+    await rm(scratch, { recursive: true, force: true });
+  }
+
+  // THE ROWS AN OLDER HYDRATION BOUND STOPPED: picked by `hydration-unconverged` alone.
+  {
+    const hdnc = { txHash: '0x46', blockNumber: 89250, txIndexInBlock: 0, outcome: 'refused',
+      refusalReason: 'runtime-refused', refusal: 'HydrationDidNotConverge' };
+    const fp = Object.entries(S).filter(([, v]) => v.side === 'follower' && v.pick(hdnc)).map(([k]) => k);
+    ck('a runtime-refused HydrationDidNotConverge row is picked by hydration-unconverged and no other follower selection',
+       JSON.stringify(fp) === '["hydration-unconverged"]');
+    ck('…and hydration-unconverged picks no other runtime class, nor a traced row',
+       !S['hydration-unconverged'].pick({ ...hdnc, refusal: 'Error' })
+       && !S['hydration-unconverged'].pick({ ...hdnc, refusal: 'ModuleRefusedReplay' })
+       && !S['hydration-unconverged'].pick({ ...hdnc, outcome: 'replayed' }));
+  }
+
+  // ── 4. `@4`, the producer half ────────────────────────────────────────────────────────
+  const r4 = retiredValuesFor(SNAPSHOT_FORMAT);
+  ck('L6: `@4` retires `not-first-in-block` in `outcome` and in `refusalReason`, citing '
+     + 'S5-NOT-FIRST-IN-BLOCK-RETIRED, and `@1`–`@3` retire nothing',
+     r4.length === 2 && r4.every((r) => r.value === 'not-first-in-block'
+       && r.rule === 'S5-NOT-FIRST-IN-BLOCK-RETIRED')
+     && r4.some((r) => r.member === 'transactions[].outcome')
+     && r4.some((r) => r.member === 'transactions[].refusalReason')
+     && READABLE_SNAPSHOT_FORMATS.filter((t) => t !== SNAPSHOT_FORMAT)
+       .every((t) => retiredValuesFor(t).length === 0));
+  let said4 = '';
+  try { assertNoRetiredValues({ format: SNAPSHOT_FORMAT, transactions: [nfibRow] }, 'probe'); }
+  catch (e) { said4 = e.message; }
+  let quiet3 = true;
+  try { assertNoRetiredValues({ format: STATED_FACTS_FORMAT, transactions: [nfibRow] }, 'probe'); }
+  catch { quiet3 = false; }
+  ck('L6: a writer refuses `@4` over a `not-first-in-block` row, naming the row and the rule, '
+     + 'and does not on `@3`',
+     /0x40 \(block 9, index 1\)/.test(said4) && /S5-NOT-FIRST-IN-BLOCK-RETIRED/.test(said4)
+     && quiet3);
+  ck('L6: a grower keeps `@3` for a file whose older rows carry the member, and stamps `@4` '
+     + 'over one that has none',
+     formatForGrownSnapshot({ transactions: [openK1, nfibRow] }) === STATED_FACTS_FORMAT
+     && formatForGrownSnapshot({ transactions: [openK1] }) === SNAPSHOT_FORMAT
+     && retiredRows({ format: SNAPSHOT_FORMAT, transactions: [openK1] }).length === 0);
+
+  // THE `@3` HOLD IS TRANSITIONAL (blocktracer manager decision, 2026-12-19): a writer that
+  // keeps `@3` with no legacy row left is refused, and every writer settles before it saves.
+  const { settleHeldFormat, assertNotNeedlesslyHeld } = await import('./lib/snapshot-format.mjs');
+  const refusesHold = (snap) => {
+    try { assertNotNeedlesslyHeld(snap, 'probe'); return null; } catch (e) { return e.message; }
+  };
+  const heldEmpty = refusesHold({ format: STATED_FACTS_FORMAT, transactions: [openK1] });
+  ck('L6 hold: a writer refuses `@3` over a snapshot with ZERO legacy rows, saying `@4` is owed',
+     heldEmpty !== null && heldEmpty.includes('carries no row')
+     && heldEmpty.includes(SNAPSHOT_FORMAT));
+  ck('L6 hold: …and does not refuse `@3` with a legacy row, `@4`, or `@2`/`@1` (other steps\' tokens)',
+     refusesHold({ format: STATED_FACTS_FORMAT, transactions: [openK1, nfibRow] }) === null
+     && refusesHold({ format: SNAPSHOT_FORMAT, transactions: [openK1] }) === null
+     && refusesHold({ format: 'blocktracer/chain-snapshot@2', transactions: [openK1] }) === null
+     && refusesHold({ format: 'blocktracer/chain-snapshot@1', transactions: [openK1] }) === null);
+  const settledEmpty = { format: STATED_FACTS_FORMAT, transactions: [openK1] };
+  const settledHeld = { format: STATED_FACTS_FORMAT, transactions: [openK1, nfibRow] };
+  const settledV2 = { format: 'blocktracer/chain-snapshot@2', transactions: [openK1] };
+  settleHeldFormat(settledEmpty); settleHeldFormat(settledHeld); settleHeldFormat(settledV2);
+  ck('L6 hold: settling at save moves a `@3` with no legacy row to `@4` — the exit — and leaves '
+     + 'a held one and an `@2` where they are',
+     settledEmpty.format === SNAPSHOT_FORMAT && settledHeld.format === STATED_FACTS_FORMAT
+     && settledV2.format === 'blocktracer/chain-snapshot@2');
+  // EVERY WRITER OF A SNAPSHOT, by source: each calls the hold gate before it writes, and each
+  // that writes over a file it did not start settles first. (`capture-chain.mjs` starts every
+  // file at `current`, so it gates without settling.)
+  const WRITERS = { 'follow-chain.mjs': true, 'site-publish.mjs': true, 'backfill-history.mjs': true,
+    'backfill-blocks.mjs': true, 'ingest-range.mjs': true, 'migrate-chain-facts.mjs': true,
+    'migrate-refusal-reasons.mjs': true, 'capture-chain.mjs': false,
+    'migrate-retired-values.mjs': false };
+  const gateless = Object.entries(WRITERS).filter(([f, settles]) => {
+    const src = readFileSync(new URL(`./${f}`, import.meta.url), 'utf8');
+    const gated = /assertNotNeedlesslyHeld\(|assertWritableSnapshot\(/.test(src);
+    return !gated || (settles && !/settleHeldFormat\(/.test(src));
+  }).map(([f]) => f);
+  ck(`L6 hold: every snapshot writer gates the hold, and every grower settles it first `
+     + `(${gateless.join(', ') || 'all ' + Object.keys(WRITERS).length})`, gateless.length === 0);
+
+  // THE MIGRATION, run for real over temporary copies. `@3` with no retired row becomes `@4`
+  // with only the `format` line changed; `@3` carrying one is held, byte for byte.
+  const mdir = mkdtempSync(join(tmpdir(), 'l6-migrate-'));
+  const v3 = (txs) => JSON.stringify({ format: STATED_FACTS_FORMAT, transactions: txs }, null, 1);
+  const clean = v3([openK1]);
+  const held = v3([openK1, nfibRow]);
+  for (const [name, text] of [['clean', clean], ['held', held]]) {
+    mkdirSync(join(mdir, name), { recursive: true });
+    writeFileSync(join(mdir, name, 'snapshot.json'), text);
+  }
+  const mig = spawnSync(process.execPath, [new URL('./migrate-retired-values.mjs', import.meta.url)
+    .pathname, '--write', join(mdir, 'clean'), join(mdir, 'held')], { encoding: 'utf8' });
+  const after = (name) => readFileSync(join(mdir, name, 'snapshot.json'), 'utf8');
+  ck('L6: the `@3` -> `@4` migration promotes the clean file by its format line alone and '
+     + 'holds the one carrying the member, untouched',
+     mig.status === 0
+     && after('clean') === clean.replace(`"format": "${STATED_FACTS_FORMAT}"`,
+                                         `"format": "${SNAPSHOT_FORMAT}"`)
+     && after('held') === held && /HELD AT .* BY ITS CONTENT/.test(mig.stderr));
+  rmSync(mdir, { recursive: true, force: true });
+
+  // ── 1. a k > 0 row REACHES THE RUNTIME, through capture-chain.mjs ─────────────────────
+  //
+  // MOCK JUSTIFICATION. Two stubs, and only two. The node is an HTTP server on loopback that
+  // answers the six JSON-RPC methods `capture-chain.mjs` calls, for one block of two
+  // transactions; the runtime is a directory holding the two files the producer checks for
+  // and a driver script that records the `--tx` it was given and declines index 1 with the
+  // runtime's own `IntraBlockOverlayInconsistent` sentence. A real node and the real runtime
+  // need network access and avm.wasm, neither of which this offline suite may use; every line
+  // of blocktracer between them is the shipped producer, unmodified.
+  const T0 = `0x${'a0'.repeat(32)}`, T1 = `0x${'a1'.repeat(32)}`;
+  const sdir = mkdtempSync(join(tmpdir(), 'l6-capture-'));
+  const rt = join(sdir, 'runtime');
+  mkdirSync(join(rt, 'replay', 'src'), { recursive: true });
+  mkdirSync(join(rt, 'replay', 'tools'), { recursive: true });
+  writeFileSync(join(rt, 'replay', 'src', 'artifact_resolution.ts'), '// stub\n');
+  const asked = join(sdir, 'asked.txt');
+  writeFileSync(join(rt, 'replay', 'tools', 'replay_settled_transaction.mjs'),
+    `import { appendFileSync } from 'node:fs';\n`
+    + `const tx = process.argv[process.argv.indexOf('--tx') + 1];\n`
+    + `appendFileSync(${JSON.stringify(asked)}, tx + '\\n');\n`
+    + `console.error('IntraBlockOverlayInconsistent: the intra-block overlay of block 5 for the '`
+    + ` + 'transaction at index ' + (tx === ${JSON.stringify(T1)} ? 1 : 0) + ' failed 1 consistency '`
+    + ` + 'check(s) (C2-last-write): stub');\nprocess.exit(1);\n`);
+  for (const f of ['avm.wasm', 'ct_writer.wasm']) writeFileSync(join(sdir, f), 'stub');
+  const block5 = { hash: `0x${'b5'.repeat(32)}`, archive: { root: `0x${'c5'.repeat(32)}` },
+    header: { totalManaUsed: '0x5', lastArchive: { root: `0x${'c4'.repeat(32)}` },
+      globalVariables: { blockNumber: 5, timestamp: '1700000005', coinbase: '0x0',
+                         gasFees: { feePerL2Gas: '0x1' } } } };
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const { id, method, params = [] } = JSON.parse(body);
+      let result = null;
+      if (method === 'node_getNodeInfo') result = { nodeVersion: 'stub', l1ChainId: 1, rollupVersion: 1 };
+      else if (method === 'node_getBlockNumber') result = params[0] === undefined ? 5 : 4;
+      else if (method === 'node_getBlock' && params[0] === 5) {
+        result = { ...block5, ...(params[1]?.includeTransactions ? { body: { txEffects: [
+          { txHash: T0, revertCode: 0, transactionFee: '0x2' },
+          { txHash: T1, revertCode: 0, transactionFee: '0x2' }] } } : {}) };
+      } else if (method === 'node_getTxByHash' || method === 'node_getTxEffect') {
+        result = { txHash: params[0] };
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  // The driver is spawned as `<node> --experimental-wasm-exnref <driver> …`; `--node` is this
+  // Node, which accepts the flag.
+  const out = join(sdir, 'out');
+  const cap = await new Promise((resolve) => {
+    const p = spawn(process.execPath, [new URL('./capture-chain.mjs', import.meta.url).pathname,
+      '--runtime', rt, '--url', `http://127.0.0.1:${server.address().port}`, '--chain',
+      'aztec-testnet', '--out', out, '--avm', join(sdir, 'avm.wasm'), '--ct-writer',
+      join(sdir, 'ct_writer.wasm'), '--depth', '1', '--max', '6',
+      // The local node is this run's declared replay node (Chain-Data-Ingestion §4.9).
+      '--trusted-node', `http://127.0.0.1:${server.address().port}`, '--node-trust', 'operator-run'],
+      { stdio: ['ignore', 'pipe', 'pipe'] });
+    let se = '';
+    p.stderr.on('data', (c) => { se += c; });
+    p.on('close', (code) => resolve({ code, se }));
+  });
+  server.close();
+  const askedTxs = existsSync(asked) ? readFileSync(asked, 'utf8').trim().split('\n') : [];
+  let snap = null;
+  try { snap = JSON.parse(readFileSync(join(out, 'snapshot.json'), 'utf8')); } catch { /* below */ }
+  const row1 = snap?.transactions?.find((t) => t.txHash === T1);
+  ck(`L6: the k = 1 transaction REACHES THE RUNTIME, after k = 0 (asked ${askedTxs.length}, `
+     + `exit ${cap.code})`,
+     cap.code === 0 && askedTxs.length === 2 && askedTxs[0] === T0 && askedTxs[1] === T1);
+  ck('L6: …and its row is the runtime\'s named refusal, in a `@4` snapshot with no retired '
+     + 'value anywhere',
+     row1?.outcome === 'refused' && row1.refusalReason === 'runtime-refused'
+     && row1.refusal === 'IntraBlockOverlayInconsistent' && row1.txIndexInBlock === 1
+     && snap.format === SNAPSHOT_FORMAT && retiredRows(snap, SNAPSHOT_FORMAT).length === 0);
+  if (cap.code !== 0) console.error(cap.se.split('\n').slice(-8).join('\n'));
+  rmSync(sdir, { recursive: true, force: true });
+}
+
+// ── capture-chain: A BLOCK THAT USED GAS IS NEVER RECORDED FROM AN EMPTY TRANSACTION LIST ──────
+// The node answers block 5's header (gas used) and then an EMPTY transaction list. The capture
+// must record no block 5 and no row, ask the runtime nothing, and say why (lib/block-answer.mjs).
+// The mutation runs a copy of the producer with the check removed: block 5 is then recorded empty.
+{
+  const { createServer } = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const { mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync, existsSync } = await import('node:fs');
+  const sdir = mkdtempSync(join(tmpdir(), 'capture-empty-'));
+  const rt = join(sdir, 'runtime');
+  mkdirSync(join(rt, 'replay', 'src'), { recursive: true });
+  mkdirSync(join(rt, 'replay', 'tools'), { recursive: true });
+  writeFileSync(join(rt, 'replay', 'src', 'artifact_resolution.ts'), '// stub\n');
+  const asked = join(sdir, 'asked.txt');
+  writeFileSync(join(rt, 'replay', 'tools', 'replay_settled_transaction.mjs'),
+    `import { appendFileSync } from 'node:fs';\nappendFileSync(${JSON.stringify(asked)}, 'asked\\n');\nprocess.exit(1);\n`);
+  for (const f of ['avm.wasm', 'ct_writer.wasm']) writeFileSync(join(sdir, f), 'stub');
+  const block5 = { hash: `0x${'e5'.repeat(32)}`, archive: { root: `0x${'f5'.repeat(32)}` },
+    header: { totalManaUsed: '0x5', lastArchive: { root: `0x${'f4'.repeat(32)}` },
+      globalVariables: { blockNumber: 5, timestamp: '1700000005', coinbase: '0x0', gasFees: { feePerL2Gas: '0x1' } } } };
+  // For the partial-window arms: a tip 6 that did no work (answered, empty), above that block 5.
+  const block6 = { hash: `0x${'e6'.repeat(32)}`, archive: { root: `0x${'f6'.repeat(32)}` },
+    header: { totalManaUsed: '0x0', lastArchive: { root: `0x${'f5'.repeat(32)}` },
+      globalVariables: { blockNumber: 6, timestamp: '1700000006', coinbase: '0x0', gasFees: { feePerL2Gas: '0x1' } } } };
+  let tipNow = 5;
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const { id, method, params = [] } = JSON.parse(body);
+      let result = null;
+      if (method === 'node_getNodeInfo') result = { nodeVersion: 'stub', l1ChainId: 1, rollupVersion: 1 };
+      else if (method === 'node_getBlockNumber') result = params[0] === undefined ? tipNow : 4;
+      else if (method === 'node_getBlock' && params[0] === 5) {
+        result = { ...block5, ...(params[1]?.includeTransactions ? { body: { txEffects: [] } } : {}) };
+      } else if (method === 'node_getBlock' && params[0] === 6 && tipNow === 6) result = block6;
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const url = `http://127.0.0.1:${server.address().port}`;
+  const capture = (producer, out, depth = 1) => new Promise((resolve) => {
+    const p = spawn(process.execPath, [producer, '--runtime', rt, '--url', url, '--chain', 'aztec-testnet',
+      '--out', out, '--avm', join(sdir, 'avm.wasm'), '--ct-writer', join(sdir, 'ct_writer.wasm'), '--depth', String(depth),
+      '--max', '6', '--trusted-node', url, '--node-trust', 'operator-run'], { stdio: ['ignore', 'pipe', 'pipe'] });
+    let se = '';
+    p.stderr.on('data', (c) => { se += c; });
+    p.on('close', (code) => {
+      let snap = null;
+      try { snap = JSON.parse(readFileSync(join(out, 'snapshot.json'), 'utf8')); } catch { /* none written */ }
+      resolve({ code, se, written: snap !== null, window: snap?.window ?? null,
+                numbers: (snap?.blocks ?? []).map((b) => b.number), block5: snap?.blocks?.find((b) => b.number === 5) ?? null });
+    });
+  });
+  const producer = new URL('./capture-chain.mjs', import.meta.url).pathname;
+  const fixed = await capture(producer, join(sdir, 'out'));
+  ck('capture-chain: block 5 (which used gas) answered with an empty transaction list is NOT recorded, the runtime is not asked, and the reason is named',
+     fixed.block5 === null && !existsSync(asked) && /block 5: a block that used gas .* answered with no transaction/.test(fixed.se));
+  const src = readFileSync(producer, 'utf8');
+  const guard = "    if (tp) { stopped = { block: n, reason: tp }; console.error(`capture-chain: block ${n}: ${tp}; the window stops above it`); break; }\n";
+  const copy = join(dirname(producer), `.capture-chain-emptylist-${process.pid}.mjs`);
+  try {
+    writeFileSync(copy, src.replace(guard, ''));
+    const broken = await capture(copy, join(sdir, 'out-mut'));
+    bite('mutation: without the transaction-list check capture-chain records the gas-using block 5 EMPTY',
+         src.split(guard).length === 2 && broken.block5 !== null && broken.block5.transactions.length === 0);
+  } finally {
+    rmSync(copy, { force: true });
+  }
+  // A WINDOW THAT STOPS EARLY IS NEVER REPORTED AS COMPLETE. Above: the tip (5) itself could not be
+  // had, so nothing was captured; then a tip 6 that answers, over the same block 5, asked for depth 2.
+  ck('capture-chain: when the TIP itself cannot be had nothing is written and it exits 75, naming the tip',
+     fixed.code === 75 && fixed.written === false && /the tip block 5 itself could not be had/.test(fixed.se));
+  tipNow = 6;
+  const partial = await capture(producer, join(sdir, 'out-partial'), 2);
+  ck('capture-chain: a window stopped by block 5 below the tip 6 is written with 6 only, states enumeratedDepth 1 of requestedDepth 2 and stoppedAt block 5 with its reason, and exits 75',
+     partial.code === 75 && partial.written && partial.numbers.join() === '6'
+     && partial.window?.enumeratedDepth === 1 && partial.window?.requestedDepth === 2
+     && partial.window?.stoppedAt?.block === 5 && /used gas .* answered with no transaction/.test(partial.window?.stoppedAt?.reason ?? ''));
+  const mutantRun = async (needle, replacement, tag) => {
+    const c = join(dirname(producer), `.capture-chain-${tag}-${process.pid}.mjs`);
+    try {
+      if (src.split(needle).length !== 2) return null;
+      writeFileSync(c, src.replace(needle, replacement));
+      return await capture(c, join(sdir, `out-${tag}`), 2);
+    } finally { rmSync(c, { force: true }); }
+  };
+  const askedDepth = await mutantRun('const enumeratedDepth = stopped ? tip - stopped.block : depth;', 'const enumeratedDepth = depth;', 'askeddepth');
+  bite('mutation: writing the depth ASKED FOR, the stopped window claims enumeratedDepth 2', askedDepth?.window?.enumeratedDepth === 2);
+  const zero = await mutantRun("    + `${depth} blocks enumerated; exit 75`);\n  process.exit(75);", "    + `${depth} blocks enumerated; exit 75`);", 'exitzero');
+  bite('mutation: without the partial-window exit the stopped capture exits 0', zero?.code === 0 && zero?.written === true);
+  server.close();
+  rmSync(sdir, { recursive: true, force: true });
+}
+
+// ── ingest-range: a block is recorded only from answers for it (lib/block-answer.mjs) ──────────
+// Pinned by SOURCE: the range ingest's block loop needs the publish toolchain to drive end to end,
+// which this offline suite does not have. Both gates are asserted to stand where the loop reads the
+// node, and a copy with the transaction-list gate removed is asserted NOT to pass the pin.
+{
+  const { readFileSync } = await import('node:fs');
+  const src = readFileSync(new URL('./ingest-range.mjs', import.meta.url), 'utf8');
+  const pin = (code) => /if \(headerAnswerProblem\(n, head\)\) \{/.test(code)
+    && /if \(isThrottle\(full\) \|\| transactionsAnswerProblem\(n, head, full\)\) \{\s*\/\/[^\n]*\n[^\n]*\n\s*served--; throttledOut\.push\(n\); continue;/.test(code)
+    && /for \(const \[i, eff\] of full\.body\.txEffects\.entries\(\)\) \{/.test(code);
+  ck('ingest-range: the header gate and the transaction-list gate (an empty list for a gas-using block is a short range, never an empty block) stand in its block loop',
+     pin(src));
+  bite('mutation: ingest-range without the transaction-list gate fails the pin',
+       !pin(src.replace('transactionsAnswerProblem(n, head, full)', 'false')));
+}
+
+// ── capture-chain: A STOPPED RUN IS NEVER A TRACE, whatever its stdout says ───────────────
+//
+// capture-chain parsed the driver's stdout BEFORE asking whether `run` had stopped the driver.
+// A driver killed for time after writing a complete report and a container was therefore
+// published as a trace. The stub driver here does exactly that: it writes its container and a
+// reproduced report at once, then never exits. With a 1 s budget and 1 s of grace `run` stops
+// it, and the row must be `runtime-budget-exceeded`. The mutation runs a copy of the producer
+// with the stop check removed, and the same run comes back TRACED: that is the defect.
+{
+  const { createServer } = await import('node:http');
+  const { spawn } = await import('node:child_process');
+  const { mkdirSync, writeFileSync, rmSync, mkdtempSync, readFileSync } = await import('node:fs');
+  const T0 = `0x${'d0'.repeat(32)}`;
+  const sdir = mkdtempSync(join(tmpdir(), 'capture-stop-'));
+  const rt = join(sdir, 'runtime');
+  mkdirSync(join(rt, 'replay', 'src'), { recursive: true });
+  mkdirSync(join(rt, 'replay', 'tools'), { recursive: true });
+  writeFileSync(join(rt, 'replay', 'src', 'artifact_resolution.ts'), '// stub\n');
+  const report = { verdict: { reproduced: true, matched: 3, mismatched: 0 }, l2BlockNumber: 5,
+    txIndexInBlock: 0, preStateReadAt: 4, rounds: 2, seedSize: { nullifiers: 1, publicData: 1 },
+    instructionsExecuted: 10, published: { revertCode: 0 }, replayed: { revertCode: 0 },
+    mismatches: [], recording: { steps: 10, declaredRung: 3, stepsPositioned: 0 }, artifacts: [],
+    roots: [], rootsAnyAgree: false, skipped: [] };
+  writeFileSync(join(rt, 'replay', 'tools', 'replay_settled_transaction.mjs'),
+    `import { writeFileSync } from 'node:fs';\n`
+    + `const ct = process.argv[process.argv.indexOf('--ct') + 1];\n`
+    + `writeFileSync(ct, 'a container');\n`
+    + `process.stdout.write(${JSON.stringify(JSON.stringify(report))});\n`
+    + `setInterval(() => {}, 1000);\n`);
+  for (const f of ['avm.wasm', 'ct_writer.wasm']) writeFileSync(join(sdir, f), 'stub');
+  const block5 = { hash: `0x${'b5'.repeat(32)}`, archive: { root: `0x${'c5'.repeat(32)}` },
+    header: { totalManaUsed: '0x5', lastArchive: { root: `0x${'c4'.repeat(32)}` },
+      globalVariables: { blockNumber: 5, timestamp: '1700000005', coinbase: '0x0', gasFees: { feePerL2Gas: '0x1' } } } };
+  const server = createServer((req, res) => {
+    let body = '';
+    req.on('data', (c) => { body += c; });
+    req.on('end', () => {
+      const { id, method, params = [] } = JSON.parse(body);
+      let result = null;
+      if (method === 'node_getNodeInfo') result = { nodeVersion: 'stub', l1ChainId: 1, rollupVersion: 1 };
+      else if (method === 'node_getBlockNumber') result = params[0] === undefined ? 5 : 4;
+      else if (method === 'node_getBlock' && params[0] === 5) {
+        result = { ...block5, ...(params[1]?.includeTransactions ? { body: { txEffects: [
+          { txHash: T0, revertCode: 0, transactionFee: '0x2' }] } } : {}) };
+      } else if (method === 'node_getTxByHash' || method === 'node_getTxEffect') {
+        result = { txHash: params[0] };
+      }
+      res.writeHead(200, { 'content-type': 'application/json' });
+      res.end(JSON.stringify({ jsonrpc: '2.0', id, result }));
+    });
+  });
+  await new Promise((r) => server.listen(0, '127.0.0.1', r));
+  const capture = (producer, out) => new Promise((resolve) => {
+    const p = spawn(process.execPath, [producer,
+      '--runtime', rt, '--url', `http://127.0.0.1:${server.address().port}`, '--chain',
+      'aztec-testnet', '--out', out, '--avm', join(sdir, 'avm.wasm'), '--ct-writer',
+      join(sdir, 'ct_writer.wasm'), '--depth', '1', '--max', '6',
+      '--replay-budget-s', '1', '--replay-kill-grace-s', '1',
+      // Every replaying producer must declare the node it reads state from (Chain-Data-Ingestion
+      // §4.9); the stub node is this test's own, so it is declared operator-run.
+      '--trusted-node', `http://127.0.0.1:${server.address().port}`, '--node-trust', 'operator-run'],
+      { stdio: ['ignore', 'pipe', 'pipe'] });
+    let se = '';
+    p.stderr.on('data', (c) => { se += c; });
+    p.on('close', (code) => {
+      let snap = null;
+      try { snap = JSON.parse(readFileSync(join(out, 'snapshot.json'), 'utf8')); } catch { /* below */ }
+      resolve({ code, se, row: snap?.transactions?.find((t) => t.txHash === T0) });
+    });
+  });
+  const producer = new URL('./capture-chain.mjs', import.meta.url).pathname;
+  const t0 = Date.now();
+  const fixed = await capture(producer, join(sdir, 'out'));
+  ck(`capture-chain: a driver stopped for time after writing a report and a container is `
+     + `\`runtime-budget-exceeded\`, not a trace (exit ${fixed.code}, ${Date.now() - t0} ms)`,
+     fixed.code === 0 && fixed.row?.outcome === 'refused'
+     && fixed.row.refusalReason === 'runtime-budget-exceeded' && fixed.row.refusal === 'ReplayBudgetExceeded'
+     && Date.now() - t0 < 60_000);
+  if (fixed.code !== 0) console.error(fixed.se.split('\n').slice(-8).join('\n'));
+  const src = readFileSync(producer, 'utf8');
+  const guard = "  if (!stopped) {\n    try { facts = JSON.parse(r.out); } catch { /* no report — fall through to the refusal path */ }\n  }";
+  const copy = join(dirname(producer), `.capture-chain-nostop-${process.pid}.mjs`);
+  try {
+    writeFileSync(copy, src.replace(guard, '  try { facts = JSON.parse(r.out); } catch { /* none */ }'));
+    const broken = await capture(copy, join(sdir, 'out-mut'));
+    bite('mutation: parsing before the stop check publishes the stopped run as a TRACE',
+         src.includes(guard) && broken.row !== undefined && broken.row.outcome !== 'refused');
+  } finally {
+    rmSync(copy, { force: true });
+  }
+  server.close();
+  rmSync(sdir, { recursive: true, force: true });
 }
 
 // 102 before `ingest-range.mjs --replay`.
@@ -2011,7 +2960,118 @@ test('a producer with no arguments prints usage instead of ingesting range 0..0'
 //   +1  a TWENTY-NINTH suite joined `chain-selftest` — `site-publish-selftest`, the site
 //       path's terms gate and the history backfill (Chain-Data-Ingestion §4.8, §6.2 ⑤,
 //       2026-12-03) — at the same single assertion.
-expectCount(269);
+//   +1  a THIRTY-SECOND suite joined `chain-selftest` — `eth-producer-facts-selftest`, the
+//       EVM instance set and its identities (Recorder-EVM CXP-EVM-1, Arbitrum Sepolia
+//       declared, 2026-12-18) — at the same single assertion.
+//   +4  `blocktracer/chain-snapshot@3` (CPC-7): `@3` is readable, it promises §5.3's facts
+//       and `@1`/`@2` promise none, a writer refuses `@3` over a row with no `executions`,
+//       and the `@2` -> `@3` stamp is earned only from `@2` with every fact stated.
+//   +23 L6, `test_intra_block_rows_reach_runtime_and_redecide` (L6, intra-block replay):
+//       the three runtime classes and their explicit table entries (4), the overlay and
+//       note-hash sentences (4), the retired sentence gone, the member repairable, no
+//       producer calling the legacy refusal and none skipping index > 0, a late index-1 row
+//       (5), the re-decide set over the whole closed set on both sides, traced rows, the
+//       selections (4), `@4`'s prohibition, the writer's refusal, the grower's token and the
+//       `@3` -> `@4` migration (4), and a k = 1 transaction reaching a stub runtime through
+//       `capture-chain.mjs` with its named refusal in an `@4` snapshot (2). The other arms
+//       this change touched were re-pointed, not added: the runtime-class control names
+//       `MissingContractArtifact`, the permanent refusal subject is `body-unavailable`, and
+//       the format test reads `@4` current and `@5` unknown.
+//   +4  L6's transitional `@3` hold (manager condition, 2026-12-19): the writer gate refuses
+//       a needless `@3` and is quiet otherwise (2), settling at save is the exit (1), and
+//       every snapshot writer gates and every grower settles (1).
+//   +1  the narrowed `IntraBlockPredecessorsUnavailable` carries its own sentence (L6 interim
+//       mapping: each intra-block class says what happened, not "refused with <class>").
+//   +1  the follower's window selection (`lib/finality.mjs windowCandidates`), driven over a
+//       three-transaction block, so re-adding an index > 0 skip in any spelling reddens it.
+//   +4  `L1ToL2MessageNotConfirmed` (aztec-avm-runtime l1_to_l2_message_seed.ts): its mapping
+//       to `l1-to-l2-message-unseedable`, the refused row under that member, and its rule-2b
+//       sentence (names the message, the leaf and the node's answer; not the cannot-hold one).
+//   +9  SettledTransactionNotFound is the node's answer: the class alone is not-attempted (1), with
+//       the store's no-body answer body-unavailable (1) and with any other answer never (1);
+//       decideOutcome without evidence is pruned / not-attempted, keeps the class, says the
+//       store was not asked (3), with evidence names the answer (1); the migration corrects a
+//       published row and keeps the store-evidenced control (2).
+//   +4  the follower rows nobody asked the store for: `store-unasked` picks the node-pruned and
+//       the SettledTransactionNotFound rows by itself (2), not an asked, budget or generic row
+//       (1), and its waiting sentence is truthful (1). The follower side also replaces
+//       `not-attempted` now (the existing arm's list).
+//   +5  L1-to-L2 rows: picked only by the two gated selections (1), the committed capabilities
+//       file lists no runtime (1), the gate keeps rows pending and leaves ungated selections
+//       alone (1), a listed runtime opens it for that commit only (1), and ingest-range leaves
+//       them pending end to end (1). Both sides' lists include the member (existing arm).
+//   +2  `hydration-unconverged` picks a HydrationDidNotConverge row alone (1) and no other class or
+//       a traced row (1).
+//   +1  the member-is-reached loop gains `trace-pending` (2026-12-27).
+// = 333 with thirty-two suites registered. Then the expected count became `BASE_ARMS` plus
+//   one per registered suite — 301 + 32, the same 333 — so the "+1 a suite joined" entries
+//   above stop here: registering a suite no longer edits this file's figure, its `ci.yml`
+//   comment or any total. In the same change the Justfile header's four arms (it parses;
+//   its suite word fits its term count; its terms are the suites' own; its arithmetic
+//   closes) were replaced by four that do not need a shared line: no stored total in the
+//   Justfile or `ci.yml`, the `tools/chain` selftest sweep finds files, every selftest file
+//   is registered or listed as run elsewhere, and that list names only real, unregistered
+//   files.
+//   +1  …and every run-elsewhere suite is invoked by a Justfile recipe or a `ci.yml` step,
+//       so the list cannot account for a suite nothing runs (it held one, which gained a
+//       recipe in the same change).
+// ── SettledTransactionNotFound is the NODE's answer, not a permanence ────────────────────────
+// The runtime class alone used to publish `body-unavailable` (PERMANENT) with the store never
+// asked; the served generations carried 48 such rows and the store served all 48.
+{
+  ck('SettledTransactionNotFound ALONE is not-attempted: the class is the node\'s answer, one clause',
+     reasonForRuntimeClass('SettledTransactionNotFound') === 'not-attempted');
+  ck('…WITH the store\'s no-body answer (absent, mismatched, truncated) it is body-unavailable: both clauses',
+     ['absent', 'mismatched', 'truncated'].every((o) =>
+       reasonForRuntimeClassWithEvidence('SettledTransactionNotFound', { storeOutcome: o }) === 'body-unavailable'));
+  ck('…and with no store answer, a verified one or an unreachable store it is NEVER body-unavailable',
+     [undefined, null, 'verified', 'unavailable'].every((o) =>
+       reasonForRuntimeClassWithEvidence('SettledTransactionNotFound', { storeOutcome: o }) !== 'body-unavailable'));
+  const bare = decideOutcome({ code: 1, out: '', err: nodeThrow('SettledTransactionNotFound', 'tx not found') }, 'ct/x.ct', false, 0);
+  ck('decideOutcome without store evidence: pruned / not-attempted, the node\'s observation and what the run established',
+     bare.outcome === 'pruned' && bare.refusalReason === 'not-attempted' && bare.replayed === false);
+  ck('…the runtime class stays as evidence', bare.refusal === 'SettledTransactionNotFound');
+  ck('…and the page sentence says the store was NOT asked and never that it cannot be re-executed',
+     /did not ask it/.test(bare.reason) && !/can no longer be re-executed/.test(bare.reason)
+     && refusalDurability(bare.refusalReason) === 'repairable');
+  const asked = decideOutcome({ code: 1, out: '', err: nodeThrow('SettledTransactionNotFound', 'tx not found') }, 'ct/x.ct', false, 0,
+    { storeOutcome: 'absent' });
+  ck('decideOutcome WITH the store\'s absent answer: body-unavailable, and the sentence names that answer',
+     asked.outcome === 'refused' && asked.refusalReason === 'body-unavailable' && /answered absent/.test(asked.reason));
+  // THE MIGRATION, run as a process over a committed fixture with two rows planted: one the old
+  // mapping published (no store evidence), one with the store's absent answer (the control).
+  const dir = await mkdtemp(join(tmpdir(), 'stnf-migrate-'));
+  const fx = JSON.parse(readFileSync(new URL('../../client/fixtures/chain/aztec-testnet/snapshot.json', import.meta.url), 'utf8'));
+  const untraced = fx.transactions.filter((t) => UNTRACED_OUTCOMES.includes(t.outcome)).slice(0, 2);
+  const legacy = { outcome: 'refused', refusal: 'SettledTransactionNotFound', refusalReason: 'body-unavailable',
+    reason: 'This transaction could not be re-executed: the replay runtime refused with SettledTransactionNotFound. No trace was recorded for it.' };
+  Object.assign(untraced[0], legacy);
+  delete untraced[0].storeOutcome;
+  Object.assign(untraced[1], legacy, { storeOutcome: 'absent' });
+  const f = join(dir, 'snapshot.json');
+  await writeFile(f, JSON.stringify(fx, null, 1) + '\n');
+  const run = spawnSync(process.execPath, [join(dirname(new URL(import.meta.url).pathname), 'migrate-refusal-reasons.mjs'), f], { encoding: 'utf8' });
+  const after = JSON.parse(readFileSync(f, 'utf8')).transactions;
+  const a0 = after.find((t) => t.txHash === untraced[0].txHash);
+  const a1 = after.find((t) => t.txHash === untraced[1].txHash);
+  ck(`migrate-refusal-reasons corrects a published SettledTransactionNotFound body-unavailable row with no store evidence (rc ${run.status})`,
+     run.status === 0 && a0.outcome === 'pruned' && a0.refusalReason === 'not-attempted'
+     && a0.refusal === 'SettledTransactionNotFound' && /did not ask it/.test(a0.reason));
+  ck('…CONTROL: the row carrying the store\'s absent answer keeps body-unavailable',
+     a1.outcome === 'refused' && a1.refusalReason === 'body-unavailable' && a1.storeOutcome === 'absent');
+  await rm(dir, { recursive: true, force: true });
+}
+
+/** This file's assertions that do NOT depend on the `chain-selftest` registry. The registry
+ *  arm spends exactly one more per registered suite (the one that reads that suite's own
+ *  count), so the expected total is this base plus the registry's length, and registering
+ *  a suite moves neither this figure nor its CI step's comment. Bump this only when an
+ *  arm is added or removed here; the registry reads it as this suite's declared count.
+ *  316 → 320: capture-chain's stopped window: the tip itself unanswered writes nothing and
+ *  exits 75 (1); a window stopped below the tip states the depth it reached, the depth asked
+ *  for and where it stopped, and exits 75 (1); two mutants (the asked-for depth, exit 0). */
+const BASE_ARMS = 321;
+expectCount(BASE_ARMS + registeredSuites);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
   : `\nFAIL — ${failed} assertion(s)`);

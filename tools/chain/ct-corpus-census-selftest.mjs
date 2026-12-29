@@ -15,7 +15,7 @@ import { dirname, join } from 'node:path';
 import { tmpdir } from 'node:os';
 import { prepareRecordings } from '../fixtures/prepare-recordings.mjs';
 
-const BASE_ARMS = 20;
+const BASE_ARMS = 22;
 const READER_ARMS = 4;
 const clone = (value) => structuredClone(value);
 let pass = 0, fail = 0;
@@ -154,7 +154,9 @@ export async function selftest() {
     const scratch = mkdtempSync(join(tmpdir(), 'ct-corpus-reader-'));
     const saved = process.env.CT_PRINT;
     const expectReader = (what, root, want) => {
-      const got = findReader(root);
+      // The fixture trees are their own world: no workspace marker above `scratch`
+      // may count, wherever the host put its temporary directory.
+      const got = findReader(root, { ceiling: scratch });
       if (got === want) ok(what);
       else bad(what, `expected ${JSON.stringify(want)}, got ${JSON.stringify(got)}`);
     };
@@ -189,6 +191,24 @@ export async function selftest() {
       expectReader('a standalone checkout can discover its immediate sibling reader', standalone, standaloneSibling);
       rmSync(standaloneSibling);
       expectReader('a standalone checkout never searches beyond its immediate parent', standalone, null);
+      // THE CEILING IS WHAT MAKES THESE FIXTURES HERMETIC. `outerws` stands in for a
+      // real workspace that happens to contain the host's temporary directory: it
+      // carries a marker and a reader, and the standalone checkout sits below it.
+      // Bounded below `outerws`, the checkout is standalone and finds nothing. The
+      // CONTROL drops the ceiling and must find `outerws`'s reader: that is the trap
+      // a workspace-resident TMPDIR sprang on the arm above, reproduced on purpose.
+      const outerws = join(scratch, 'outerws');
+      const outerwsInner = join(outerws, 'inner');
+      const outerwsCheckout = join(outerwsInner, 'standalone', 'blocktracer');
+      mkdirSync(outerwsCheckout, { recursive: true });
+      writeFileSync(join(outerws, 'repro-workspace.toml'), '');
+      const outerwsReader = readerAt(outerws);
+      const viaCeiling = findReader(outerwsCheckout, { ceiling: outerwsInner });
+      if (viaCeiling === null) ok('a ceiling below an enclosing workspace keeps its reader out of reach');
+      else bad('a ceiling below an enclosing workspace', `expected null, got ${JSON.stringify(viaCeiling)}`);
+      const unbounded = findReader(outerwsCheckout);
+      if (unbounded === outerwsReader) ok('control: without a ceiling the enclosing workspace\'s reader is selected');
+      else bad('control: without a ceiling', `expected ${JSON.stringify(outerwsReader)}, got ${JSON.stringify(unbounded)}`);
       process.env.CT_PRINT = outer;
       expectReader('CT_PRINT explicitly selects an outside reader ahead of local discovery', repo, outer);
       process.env.CT_PRINT = join(scratch, 'missing-reader');
