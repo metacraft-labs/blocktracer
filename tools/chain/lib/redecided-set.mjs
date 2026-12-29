@@ -16,7 +16,8 @@
 //
 // A set is never edited after sealing; a different decision is a different set.
 
-import { readFileSync, writeFileSync, existsSync, readdirSync, renameSync } from 'node:fs';
+import { readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs';
+import { listInputFolder, needInputFile, readInputFile } from './input-files.mjs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { loadavg as osLoadavg } from 'node:os';
@@ -89,9 +90,7 @@ function requiredFiles(set) {
 function listFiles(dir) {
   const out = [];
   for (const sub of ['ct', 'sources']) {
-    const d = join(dir, sub);
-    if (!existsSync(d)) continue;
-    for (const f of readdirSync(d).sort()) out.push(`${sub}/${f}`);
+    for (const f of listInputFolder(join(dir, sub))) out.push(`${sub}/${f}`);
   }
   return out;
 }
@@ -127,18 +126,20 @@ export function sealRedecidedSet(dir, { sealedAt = new Date().toISOString() } = 
   return seal;
 }
 
-/** Read a sealed set, verifying the seal over the rows AND every file. */
+/** Read a sealed set, verifying the seal over the rows AND every file. `files` says what was read:
+ *  `{ "ct/<tx>.ct": { sha256, bytes }, … }`, so that a later use of a file can be compared. */
 export function readSealedRedecidedSet(dir) {
   const sealPath = join(dir, 'SEALED.json');
-  if (!existsSync(sealPath)) {
+  const sealBytes = readInputFile(sealPath);
+  if (sealBytes === null) {
     throw new RedecidedSetRefused(`${dir} has no SEALED.json: a re-decided set is joined only `
       + `once ingest-range.mjs --redecide has decided every row and sealed it`);
   }
-  const seal = JSON.parse(readFileSync(sealPath, 'utf8'));
+  const seal = JSON.parse(sealBytes);
   if (seal.format !== REDECIDED_SEAL_FORMAT) {
     throw new RedecidedSetRefused(`${sealPath} is ${seal.format}, not ${REDECIDED_SEAL_FORMAT}`);
   }
-  const bytes = readFileSync(join(dir, 'snapshot.json'));
+  const bytes = needInputFile(join(dir, 'snapshot.json'));
   if (sha256(bytes) !== seal.sha256) {
     throw new RedecidedSetRefused(`${dir}/snapshot.json does not match its seal; a sealed set `
       + `is never edited, only re-made`);
@@ -155,8 +156,11 @@ export function readSealedRedecidedSet(dir) {
     throw new RedecidedSetRefused(`${dir}: files differ from the seal (unsealed `
       + `${extra.slice(0, 3).join(', ') || 'none'}; missing ${absent.slice(0, 3).join(', ') || 'none'})`);
   }
+  const files = {};
   for (const rel of sealed) {
-    if (sha256(readFileSync(join(dir, rel))) !== seal.files[rel]) {
+    const file = needInputFile(join(dir, rel));
+    files[rel] = { sha256: sha256(file), bytes: file.length };
+    if (files[rel].sha256 !== seal.files[rel]) {
       throw new RedecidedSetRefused(`${dir}/${rel} does not match its seal`);
     }
   }
@@ -165,7 +169,7 @@ export function readSealedRedecidedSet(dir) {
     throw new RedecidedSetRefused(`${dir}: traced row(s) whose container the seal does not `
       + `cover: ${unsealedContainer.slice(0, 3).join(', ')}`);
   }
-  return { set, seal, dir };
+  return { set, seal, dir, files };
 }
 
 // ── which rows, and what a row waits as (shared by ingest-range --redecide and the delta) ──

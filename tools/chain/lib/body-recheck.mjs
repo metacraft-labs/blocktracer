@@ -4,6 +4,7 @@
 // the bytes are read back (a producer's retained copy, or a fresh fetch from the store) and checked.
 // A row whose bytes cannot be had, or do not verify, refuses the delta by name.
 import { existsSync, readFileSync } from 'node:fs';
+import { readInputFile } from './input-files.mjs';
 import { join, dirname } from 'node:path';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { createHash } from 'node:crypto';
@@ -84,8 +85,8 @@ export async function loadRuntimeVerifier(runtime, pin = RUNTIME_PIN) {
 export function retainedBodyReader(dirs) {
   return (txHash) => {
     for (const d of dirs) {
-      const f = join(d, `${txHash.toLowerCase()}.bin`);
-      if (existsSync(f)) return new Uint8Array(readFileSync(f));
+      const bytes = readInputFile(join(d, `${txHash.toLowerCase()}.bin`));
+      if (bytes !== null) return new Uint8Array(bytes);
     }
     return null;
   };

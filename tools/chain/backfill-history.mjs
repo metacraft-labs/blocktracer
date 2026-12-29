@@ -53,6 +53,7 @@ import { createHash } from 'node:crypto';
 import { refuseBodyUnavailable, refuseBodySourceUnreachable,
          classifyRefusal, historicStoreBodyNotReplayed, assertRefusalsAreClosed,
          positionInBlock } from './lib/refusal.mjs';
+import { optionsProblem } from './lib/known-options.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
 import { headerAnswerProblem, transactionsAnswerProblem } from './lib/block-answer.mjs';
 import { SNAPSHOT_FORMAT, settleHeldFormat, assertWritableSnapshot }
@@ -281,6 +282,12 @@ export async function backfillHistory({ rpc, fetchBody, outDir, from, to, height
 
 async function cli(argv) {
   const arg = (k, d) => { const i = argv.indexOf(`--${k}`); return i >= 0 ? argv[i + 1] : d; };
+  // A word this tool does not know is refused before anything is asked or written.
+  const why = optionsProblem(argv, {
+    values: ['url', 'out', 'from', 'to', 'heights', 'network', 'config', 'store-base',
+      'allow-store-host', 'chain', 'expect-rollup', 'concurrency', 'checkpoint'],
+  });
+  if (why) { console.error(`backfill-history: ${why}`); return 2; }
   const url = arg('url'), out = arg('out');
   const heightsFile = arg('heights');
   const heights = heightsFile

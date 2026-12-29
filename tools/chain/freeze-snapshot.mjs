@@ -53,11 +53,22 @@ import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { existsSync } from 'node:fs';
 import { join, resolve } from 'node:path';
 
+import { optionsProblem } from './lib/known-options.mjs';
 import { completeBlockCount, completeBlockNumbers } from './lib/replay.mjs';
 
 const argv = process.argv.slice(2);
 const arg = (n, d) => { const i = argv.indexOf(`--${n}`); return i >= 0 && i + 1 < argv.length ? argv[i + 1] : d; };
 const flag = (n) => argv.includes(`--${n}`);
+// A word this tool does not know is refused before anything is read, asked or written.
+{
+  const why = optionsProblem(argv, {
+    values: [
+      'snapshot', 'min-complete', 'url',
+    ],
+    switches: ['check-only'],
+  });
+  if (why) { console.error(`freeze-snapshot: ${why}`); process.exit(2); }
+}
 
 const snapDir = resolve(arg('snapshot', ''));
 const minComplete = Number(arg('min-complete', 2));

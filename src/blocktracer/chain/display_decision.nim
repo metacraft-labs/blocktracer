@@ -14,6 +14,7 @@
 import std/[json, os]
 
 import ./source_display
+from ./rebuild_records import insideTreePath
 import ../contract/ids
 
 export DisplayDecisionPair, DisplayDecisionError, PublishedRead
@@ -53,12 +54,14 @@ proc decisionFromPointers*(chain: string, codeHashes: openArray[string],
 
 proc fileReader*(roots: openArray[string]): PublishedRead =
   ## A `PublishedRead` over a tree on disk: the first of `roots` that holds the
-  ## object answers (a delta's output, then its base). Empty roots are skipped.
+  ## object answers (a delta's output, then its base). Empty roots are skipped. A path that is not
+  ## below the tree is an error, like an object that is there and cannot be read.
   var rs: seq[string]
   for r in roots:
     if r.len > 0: rs.add r
   result = proc (rel: string): tuple[found: bool, node: JsonNode, error: string,
                                      data: string] =
+    if not insideTreePath(rel): return (true, nil, "'" & rel & "' is not a path below the tree", "")
     for r in rs:
       let p = r & "/" & rel
       if fileExists(p):
