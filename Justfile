@@ -354,7 +354,9 @@ test-runquota-bridge:
 # `tools/chain/*-selftest.{mjs,sh}` must be either in that registry or in its
 # short, commented list of suites deliberately run elsewhere — so a suite that is
 # never registered, or one dropped from both the registry and this body, is a red
-# rather than a test that quietly stopped running.
+# rather than a test that quietly stopped running. The same suite also sweeps
+# every suite-shaped file under `tools/**` and fails on one that no workflow
+# step and no recipe runs, unless it is listed as an exception with a reason.
 #
 # `yield-method-selftest` IS THE ONE WHOSE SUBJECT IS A COMMITTED READING, and it
 # was added because the two readings in `tools/chain/measurements/` were read by
@@ -2619,8 +2621,10 @@ journeys-selftest-verdict:
 journeys-selftest-diagnosis:
     node tools/journeys/selftest-diagnosis-test.mjs
 
-# All four VD.0 verifications, end to end.
+# All four VD.0 verifications, end to end. The settle suite is named here so
+# a missed load wait is checked even when the capture regeneration never starts.
 capture-selftest:
+    node tools/capture/settle-selftest.mjs
     node tools/capture/selftest.mjs
 
 # ── Review brief and the quality gate (VD.1) ────────────────────────────────
@@ -3008,8 +3012,11 @@ eth-follower-proof *ARGS:
 
 # Prepare the complete historical fixture population with pinned real producers.
 # The index check catches old recordings an additions-only hook cannot see.
+# The canary needs the same pinned NARGO and CT_COMPACT_CONTAINER as preparation;
+# `packages.fixture-recordings` already runs it before recording.
 prepare-recordings:
     node tools/fixtures/check-recordings-policy.mjs
+    node tools/fixtures/recorder-env-canary-selftest.mjs
     node tools/fixtures/prepare-recordings.mjs
 
 recordings-test:
@@ -3017,6 +3024,11 @@ recordings-test:
     node tools/fixtures/prepare-recordings-selftest.mjs
     node tools/fixtures/check-recordings-wiring.mjs --selftest
     node tools/fixtures/check-recordings-wiring.mjs
+
+# The stored-encoding answer comes from the manifest beside a container.
+# Offline and node only.
+stored-encoding-selftest:
+    node tools/lib/stored-encoding-selftest.mjs
 
 prepare-template:
     node tools/fixtures/template-placeholders.mjs
