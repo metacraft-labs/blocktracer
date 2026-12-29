@@ -29,6 +29,7 @@ import { spawnSync } from 'node:child_process';
 import { readFileSync, existsSync, readdirSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
 
 import {
   REFUSAL_REASONS, REFUSAL_REASON_IDS, REFUSAL_REASONS_PATH,
@@ -80,6 +81,445 @@ const expectCount = (expected) => {
 /** Run `fn` and return the error it threw, or `null`. Never rethrows: a test asserts about
  *  the throw, and a suite that died on the first one could not check the rest. */
 const threw = (fn) => { try { fn(); return null; } catch (e) { return e; } };
+
+/** Suite-shaped files under `tools/**`. A name containing `selftest` is the
+ *  population the issue audited. Only source files of suites count: a report
+ *  whose name happens to contain `selftest` is not a suite, and neither is a
+ *  file git ignores. `node_modules` is skipped so a dependency's own tests
+ *  cannot enter the set. */
+const SUITE_NAME = /selftest/;
+const SUITE_SOURCE = /\.(?:mjs|cjs|js|sh|bash|py)$/i;
+const SKIP_DIR = new Set(['node_modules', '.git']);
+
+function gitIgnoredPaths(repoRoot, relPaths) {
+  if (relPaths.length === 0) return new Set();
+  const r = spawnSync('git', ['-C', repoRoot, 'check-ignore', '--stdin'], {
+    encoding: 'utf8',
+    input: `${relPaths.join('\n')}\n`,
+  });
+  // 0 = some ignored, 1 = none ignored, 128 = not a git repo / git error.
+  if (r.status !== 0 && r.status !== 1) return new Set();
+  return new Set((r.stdout ?? '').split('\n').map((s) => s.trim()).filter(Boolean));
+}
+
+function listToolsSuites(repoRoot) {
+  const toolsRoot = join(repoRoot, 'tools');
+  const candidates = [];
+  const walk = (abs, rel) => {
+    for (const ent of readdirSync(abs, { withFileTypes: true })) {
+      if (ent.isDirectory()) {
+        if (SKIP_DIR.has(ent.name)) continue;
+        walk(join(abs, ent.name), `${rel}/${ent.name}`);
+      } else if (SUITE_NAME.test(ent.name) && SUITE_SOURCE.test(ent.name)) {
+        candidates.push(`${rel}/${ent.name}`);
+      }
+    }
+  };
+  walk(toolsRoot, 'tools');
+  const ignored = gitIgnoredPaths(repoRoot, candidates);
+  return candidates.filter((p) => !ignored.has(p)).sort();
+}
+
+/** Strip shell comments from a `run:` script. YAML comments never reach here:
+ *  they are not part of the parsed `run:` value. */
+function stripShellComments(script) {
+  return script.split('\n').map((line) => {
+    let out = '';
+    let quote = null;
+    for (let i = 0; i < line.length; i++) {
+      const c = line[i];
+      if (quote) {
+        out += c;
+        if (c === quote && line[i - 1] !== '\\') quote = null;
+        continue;
+      }
+      if (c === '"' || c === "'") { quote = c; out += c; continue; }
+      if (c === '#' && (i === 0 || /\s/.test(line[i - 1]))) break;
+      out += c;
+    }
+    return out;
+  }).join('\n');
+}
+
+const EXTRACT_WORKFLOW_RUNS_PY = [
+  'import json, sys, yaml',
+  'docs = json.load(sys.stdin)',
+  'out = []',
+  'for text in docs:',
+  '    doc = yaml.safe_load(text)',
+  '    runs = []',
+  '    jobs = doc.get("jobs") if isinstance(doc, dict) else None',
+  '    if isinstance(jobs, dict):',
+  '        for job in jobs.values():',
+  '            steps = job.get("steps") if isinstance(job, dict) else None',
+  '            if isinstance(steps, list):',
+  '                for step in steps:',
+  '                    if isinstance(step, dict) and isinstance(step.get("run"), str):',
+  '                        runs.append(step["run"])',
+  '    out.append(runs)',
+  'json.dump(out, sys.stdout)',
+].join('\n');
+
+/** Parse workflow YAML documents using the repository's PyYAML dependency and
+ *  return every step `run:` script (with shell comments stripped). `with.path`,
+ *  `env:`, artifact `name`, and YAML comments are never part of `run:`. */
+function workflowRunScriptsBatch(yamlTexts) {
+  if (yamlTexts.length === 0) return [];
+  const r = spawnSync('python3', ['-c', EXTRACT_WORKFLOW_RUNS_PY], {
+    input: JSON.stringify(yamlTexts),
+    encoding: 'utf8',
+    maxBuffer: 32 * 1024 * 1024,
+  });
+  if (r.status !== 0) {
+    throw new Error(
+      `failed to parse workflow YAML with python3/pyyaml (status ${r.status}): ${(r.stderr || '').trim()}`,
+    );
+  }
+  const perDoc = JSON.parse(r.stdout);
+  return perDoc.map((runs) => runs.map((script) => stripShellComments(script)));
+}
+
+/** Recipe bodies from a Justfile, keyed by recipe name. Comments are dropped. */
+function justRecipesOf(text) {
+  const recipes = new Map();
+  let current = null;
+  let body = [];
+  const flush = () => {
+    if (current) recipes.set(current, stripShellComments(body.join('\n')));
+    current = null;
+    body = [];
+  };
+  for (const line of text.split('\n')) {
+    if (/^[A-Za-z0-9_-]/.test(line) && line.includes(':') && !line.startsWith('#')) {
+      flush();
+      current = line.slice(0, line.indexOf(':')).trim().split(/\s+/)[0];
+      continue;
+    }
+    if (current && (/^[ \t]/.test(line) || line.trim() === '')) {
+      if (!/^[ \t]*#/.test(line)) body.push(line);
+    } else if (current && line.trim() !== '' && !/^[ \t]/.test(line) && !line.startsWith('#')) {
+      flush();
+    }
+  }
+  flush();
+  return recipes;
+}
+
+function recipesCalledBy(runText, recipeMaps) {
+  const called = [];
+  const re = /\bjust\b(?:\s+--justfile\s+\S+)?\s+([A-Za-z0-9_-]+)/g;
+  let m;
+  while ((m = re.exec(runText))) {
+    for (const recipes of recipeMaps) {
+      if (recipes.has(m[1])) called.push(recipes.get(m[1]));
+    }
+  }
+  return called;
+}
+
+/** Command texts that actually run something: Justfile recipe bodies, workflow
+ *  `run:` scripts without comments, and the recipes those scripts call.
+ *  Recipe maps stay per Justfile: the root and `client/` files share names
+ *  (`prepare-recordings`, `test`) whose bodies are not the same. */
+function commandLinesOf({ justfiles, workflows }) {
+  const recipeMaps = justfiles.map((text) => justRecipesOf(text));
+  const lines = recipeMaps.flatMap((recipes) => [...recipes.values()]);
+  for (const runs of workflowRunScriptsBatch(workflows)) {
+    for (const run of runs) {
+      lines.push(run);
+      lines.push(...recipesCalledBy(run, recipeMaps));
+    }
+  }
+  return lines;
+}
+
+/** Tokenize a shell script into simple commands (lists of words), handling
+ *  quotes, escapes, backslash-newline continuations, and command separators. */
+function splitShellCommands(script) {
+  const commands = [];
+  let tokens = [];
+  let tok = '';
+  let inTok = false;
+  let quote = null;
+  const pushTok = () => {
+    if (inTok) { tokens.push(tok); tok = ''; inTok = false; }
+  };
+  const pushCmd = () => {
+    pushTok();
+    if (tokens.length > 0) { commands.push(tokens); tokens = []; }
+  };
+  for (let i = 0; i < script.length; i++) {
+    const c = script[i];
+    if (quote === "'") {
+      if (c === "'") quote = null;
+      else tok += c;
+      inTok = true;
+      continue;
+    }
+    if (quote === '"') {
+      if (c === '\\' && i + 1 < script.length) {
+        const next = script[i + 1];
+        if (next === '\n') { i++; continue; }
+        if (next === '\r' && script[i + 2] === '\n') { i += 2; continue; }
+        tok += next;
+        inTok = true;
+        i++;
+        continue;
+      }
+      if (c === '"') quote = null;
+      else tok += c;
+      inTok = true;
+      continue;
+    }
+    if (c === '\\' && i + 1 < script.length) {
+      const next = script[i + 1];
+      if (next === '\n') { i++; continue; }
+      if (next === '\r' && script[i + 2] === '\n') { i += 2; continue; }
+      tok += next;
+      inTok = true;
+      i++;
+      continue;
+    }
+    if (c === "'" || c === '"') { quote = c; inTok = true; continue; }
+    if (c === '#' && !inTok) {
+      while (i < script.length && script[i] !== '\n') i++;
+      pushCmd();
+      continue;
+    }
+    if (c === '\n' || c === '\r' || c === ';' || c === '(' || c === ')') {
+      pushCmd();
+      continue;
+    }
+    if (c === '&' || c === '|') {
+      if (script[i + 1] === c) i++;
+      pushCmd();
+      continue;
+    }
+    if (/\s/.test(c)) { pushTok(); continue; }
+    tok += c;
+    inTok = true;
+  }
+  pushCmd();
+  return commands;
+}
+
+const NODE_NON_EXEC_FLAGS = new Set([
+  '-c', '--check', '-e', '--eval', '-p', '--print',
+  '-i', '--interactive', '-v', '--version', '-h', '--help',
+]);
+const NODE_VALUE_FLAGS = new Set([
+  '-r', '--require', '--import', '--loader', '--experimental-loader',
+  '-C', '--conditions', '--env-file', '--env-file-if-exists',
+  '--inspect-port', '--max-old-space-size', '--title', '--redirect-warnings',
+  '--test-name-pattern', '--input-type', '--diagnostic-dir',
+  '--heapsnapshot-signal', '--report-directory', '--report-filename',
+  '--icu-data-dir', '--openssl-config', '--cpu-prof-dir', '--cpu-prof-name',
+  '--heap-prof-dir', '--heap-prof-name', '--trace-event-categories',
+  '--trace-event-file-pattern',
+]);
+
+/** Strip env assignments and command wrappers (`env`, `nix run ... --`,
+ *  `nix develop ... --command`, `vd0-capture-env`, `{{rq}}`, etc.). */
+function unwrapCommand(rawTokens) {
+  const tokens = rawTokens.slice();
+  if (tokens.length > 0 && /^[@-]+/.test(tokens[0]) && tokens[0].length > 1 && !tokens[0].startsWith('--')) {
+    tokens[0] = tokens[0].replace(/^[@-]+/, '');
+  }
+  let idx = 0;
+  while (idx < tokens.length) {
+    const t = tokens[idx];
+    if (/^[A-Za-z_][A-Za-z0-9_]*=/.test(t) || /^\{\{[^}]+\}\}$/.test(t)) {
+      idx++;
+      continue;
+    }
+    const base = t.split('/').pop();
+    if (base === 'env') {
+      idx++;
+      while (idx < tokens.length) {
+        const arg = tokens[idx];
+        if (arg === '--') { idx++; break; }
+        if (arg === '-u' || arg === '-C' || arg === '--unset' || arg === '--chdir') { idx += 2; continue; }
+        if (arg.startsWith('-') || /^[A-Za-z_][A-Za-z0-9_]*=/.test(arg)) { idx++; continue; }
+        break;
+      }
+      continue;
+    }
+    if (base === 'exec' || base === 'command' || base === 'nohup' || base === 'time' || base === 'vd0-capture-env') {
+      idx++;
+      while (idx < tokens.length && tokens[idx].startsWith('-')) {
+        if (base === 'exec' && tokens[idx] === '-a') { idx += 2; continue; }
+        if (tokens[idx] === '--') { idx++; break; }
+        idx++;
+      }
+      continue;
+    }
+    if (base === 'nice') {
+      idx++;
+      if (idx < tokens.length && tokens[idx] === '-n') idx += 2;
+      continue;
+    }
+    if (base === 'timeout') {
+      idx++;
+      while (idx < tokens.length && tokens[idx].startsWith('-')) {
+        if (tokens[idx] === '-k' || tokens[idx] === '-s') { idx += 2; continue; }
+        if (tokens[idx] === '--') { idx++; break; }
+        idx++;
+      }
+      if (idx < tokens.length) idx++; // duration
+      continue;
+    }
+    if (base === 'nix' && idx + 1 < tokens.length) {
+      const sub = tokens[idx + 1];
+      if (sub === 'run') {
+        const sep = tokens.indexOf('--', idx + 2);
+        if (sep >= 0) { idx = sep + 1; continue; }
+      } else if (sub === 'develop' || sub === 'shell') {
+        let j = idx + 2;
+        while (j < tokens.length && tokens[j] !== '--command' && tokens[j] !== '-c') j++;
+        if (j < tokens.length) { idx = j + 1; continue; }
+      }
+    }
+    break;
+  }
+  return tokens.slice(idx);
+}
+
+function normalizeScriptPath(token) {
+  return token.replace(/^\.\//, '');
+}
+
+/** Return `{ kind, script, args }` for a simple command that actually executes
+ *  a script (`node <script>`, `bash <script>`, `python3 <script>`, or direct
+ *  `<script>`), or `null` for syntax checks / evals / non-script commands. */
+function invokedScript(rawTokens) {
+  const tokens = unwrapCommand(rawTokens);
+  if (tokens.length === 0) return null;
+  const prog = tokens[0];
+  const base = prog.split('/').pop();
+  const rest = tokens.slice(1);
+
+  if (base === 'node' || base === 'nodejs') {
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === '--') {
+        return i + 1 < rest.length
+          ? { kind: 'node', script: normalizeScriptPath(rest[i + 1]), args: rest.slice(i + 2) }
+          : null;
+      }
+      if (NODE_NON_EXEC_FLAGS.has(arg) || arg.startsWith('--eval=') || arg.startsWith('--print=')) {
+        return null;
+      }
+      if (NODE_VALUE_FLAGS.has(arg)) { i++; continue; }
+      if (arg.startsWith('-')) continue;
+      return { kind: 'node', script: normalizeScriptPath(arg), args: rest.slice(i + 1) };
+    }
+    return null;
+  }
+
+  if (base === 'bash' || base === 'sh') {
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === '--') {
+        return i + 1 < rest.length
+          ? { kind: 'sh', script: normalizeScriptPath(rest[i + 1]), args: rest.slice(i + 2) }
+          : null;
+      }
+      if (arg === '--version' || arg === '--help') return null;
+      if (arg === '-o' || arg === '+o') { i++; continue; }
+      if (/^-[^-]/.test(arg)) {
+        if (/[cn]/.test(arg.slice(1))) return null;
+        continue;
+      }
+      if (arg.startsWith('--') || arg.startsWith('+')) continue;
+      return { kind: 'sh', script: normalizeScriptPath(arg), args: rest.slice(i + 1) };
+    }
+    return null;
+  }
+
+  if (base === 'python3' || base === 'python') {
+    for (let i = 0; i < rest.length; i++) {
+      const arg = rest[i];
+      if (arg === '--') {
+        return i + 1 < rest.length
+          ? { kind: 'python', script: normalizeScriptPath(rest[i + 1]), args: rest.slice(i + 2) }
+          : null;
+      }
+      if (arg === '--version' || arg === '--help') return null;
+      if (arg === '-W' || arg === '-X' || arg === '--check-hash-based-pycs') { i++; continue; }
+      if (/^-[^-]/.test(arg)) {
+        if (/[cmVh]/.test(arg.slice(1))) return null;
+        continue;
+      }
+      if (arg.startsWith('--')) continue;
+      return { kind: 'python', script: normalizeScriptPath(arg), args: rest.slice(i + 1) };
+    }
+    return null;
+  }
+
+  return { kind: 'direct', script: normalizeScriptPath(prog), args: rest };
+}
+
+function interpreterMatchesExtension(kind, scriptPath) {
+  if (kind === 'direct') return true;
+  if (/\.(?:mjs|cjs|js)$/i.test(scriptPath)) return kind === 'node';
+  if (/\.(?:sh|bash)$/i.test(scriptPath)) return kind === 'sh';
+  if (/\.py$/i.test(scriptPath)) return kind === 'python';
+  return false;
+}
+
+/** A suite whose runner does not spell the suite's own path. The directory
+ *  sweep finds the file; the recipe and `ci.yml` invoke the tool. */
+const SUITE_RUN_ALIASES = Object.freeze({
+  'tools/chain/rerecord-snapshot-selftest.mjs': [
+    'tools/chain/rerecord-snapshot.mjs --selftest',
+  ],
+});
+
+function suiteIsRun(path, commandLines, aliases = SUITE_RUN_ALIASES) {
+  const targets = [
+    { script: normalizeScriptPath(path), requiredArgs: [] },
+    ...(aliases[path] ?? []).map((alias) => {
+      const parts = alias.trim().split(/\s+/);
+      return { script: normalizeScriptPath(parts[0]), requiredArgs: parts.slice(1) };
+    }),
+  ];
+  for (const block of commandLines) {
+    for (const tokens of splitShellCommands(block)) {
+      const inv = invokedScript(tokens);
+      if (!inv) continue;
+      for (const target of targets) {
+        if (
+          inv.script === target.script
+          && interpreterMatchesExtension(inv.kind, target.script)
+          && target.requiredArgs.every((req) => inv.args.includes(req))
+        ) {
+          return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+/** Classify every suite under `tools/**` against command lines and the
+ *  exception list. Used by the live check and by the mutation arms that
+ *  prove it bites. */
+function classifyToolsSuites({ suites, commandLines, exceptions }) {
+  const excepted = new Map(exceptions.map(([path, reason]) => [path, reason]));
+  const unnamed = [];
+  const both = [];
+  for (const path of suites) {
+    const run = suiteIsRun(path, commandLines);
+    const ex = excepted.has(path);
+    if (run && ex) both.push(path);
+    else if (!run && !ex) unnamed.push(path);
+  }
+  const stale = exceptions.filter(([path]) => !suites.includes(path)).map(([path]) => path);
+  const unreasoned = exceptions
+    .filter(([, reason]) => typeof reason !== 'string' || reason.trim() === '')
+    .map(([path]) => path);
+  return { unnamed, both, stale, unreasoned };
+}
 
 /** EVERY snapshot this repository commits, repo-relative.
  *
@@ -2041,6 +2481,283 @@ test('every chain selftest is registered, and each one\'s declared count is its 
      ciTerms.length === terms.length && ciTerms.every((n, i) => n === terms[i]));
 }
 
+test('every tools/** suite is run by a workflow step or a recipe, or listed as an exception');
+{
+  // THE CHAIN SWEEP ABOVE STOPS AT `tools/chain/`. Issue 112: a suite-shaped
+  // file anywhere else under `tools/` that no workflow step and no recipe
+  // names is run by nobody, and nothing said so. The same idea — every suite
+  // in exactly one of two lists — now ranges over the whole of `tools/**`.
+  // The two lists are RUN (a command line names the file, or a declared
+  // alias of it) and EXCEPTIONS (a reason, and the file must still exist).
+  // A comment is not a command line.
+  const repoRoot = fileURLToPath(new URL('../..', import.meta.url));
+  const suites = listToolsSuites(repoRoot);
+  ck(`the tools/** sweep finds suite-shaped files — ${suites.length} found`,
+     suites.length >= 50);
+
+  const justfiles = [
+    readFileSync(join(repoRoot, 'Justfile'), 'utf8'),
+    readFileSync(join(repoRoot, 'client', 'Justfile'), 'utf8'),
+  ];
+  const workflowDir = join(repoRoot, '.github', 'workflows');
+  const workflows = readdirSync(workflowDir)
+    .filter((f) => f.endsWith('.yml') || f.endsWith('.yaml'))
+    .map((f) => readFileSync(join(workflowDir, f), 'utf8'));
+  const commandLines = commandLinesOf({ justfiles, workflows });
+  ck(`command lines were collected from the Justfiles and workflows — ${commandLines.length} line(s)`,
+     commandLines.length > 0);
+
+  // Exceptions: a suite that is intentionally not invoked by a workflow step
+  // or a recipe. Each entry is `[path, reason]`. An empty reason fails. A
+  // path that is no longer on disk fails. A path that IS run fails, because
+  // every suite belongs in exactly one of the two lists. Every suite the
+  // check accepts as not run is named here with its reason.
+  const TOOLS_SUITE_EXCEPTIONS = [
+  ];
+  ck(`suites accepted as not run — ${TOOLS_SUITE_EXCEPTIONS.length}`
+     + `${TOOLS_SUITE_EXCEPTIONS.length
+        ? `: ${TOOLS_SUITE_EXCEPTIONS.map(([p, r]) => `${p} (${r})`).join('; ')}`
+        : ''}`,
+     TOOLS_SUITE_EXCEPTIONS.every(([p, r]) => typeof p === 'string' && p.length > 0
+       && typeof r === 'string' && r.trim() !== ''));
+
+  const live = classifyToolsSuites({
+    suites, commandLines, exceptions: TOOLS_SUITE_EXCEPTIONS,
+  });
+  ck(`every tools/** suite is run or listed as an exception — `
+     + `${live.unnamed.length} unaccounted for`
+     + `${live.unnamed.length ? `: ${live.unnamed.join(', ')}` : ''}`,
+     live.unnamed.length === 0);
+  ck(`…and no suite is both run and excepted — ${live.both.length} in both lists`
+     + `${live.both.length ? `: ${live.both.join(', ')}` : ''}`,
+     live.both.length === 0);
+  ck(`…and every exception names a file that exists — ${live.stale.length} stale`
+     + `${live.stale.length ? `: ${live.stale.join(', ')}` : ''}`,
+     live.stale.length === 0);
+  ck(`…and every exception states a reason — ${live.unreasoned.length} without one`
+     + `${live.unreasoned.length ? `: ${live.unreasoned.join(', ')}` : ''}`,
+     live.unreasoned.length === 0);
+
+  // ── THE CHECK BITES ────────────────────────────────────────────────────
+  // Mutations run in a temporary folder with a small tree of its own, so two
+  // concurrent runs cannot collide and an existing checkout file cannot be
+  // overwritten. An added suite nobody lists is a red. Named only in
+  // `with.path`, a comment, or an artifact name, it is still a red. Named on
+  // a `run:` line, it is accounted for.
+  const probeRel = 'tools/lib/coverage-probe-selftest.mjs';
+  const probeRoot = await mkdtemp(join(tmpdir(), 'tools-suite-probe-'));
+  try {
+    spawnSync('git', ['init', '-q'], { cwd: probeRoot });
+    await mkdir(join(probeRoot, 'tools', 'lib'), { recursive: true });
+    await mkdir(join(probeRoot, 'tools', 'journeys'), { recursive: true });
+    await writeFile(join(probeRoot, '.gitignore'),
+                    '/tools/journeys/.selftest-report.json\n'
+                    + '/tools/journeys/.selftest-journal.json\n'
+                    + '/tools/lib/ignored-selftest.mjs\n');
+    await writeFile(join(probeRoot, probeRel),
+                    '// coverage probe — lives only in this temporary tree\n');
+    await writeFile(join(probeRoot, 'tools', 'lib', 'ignored-selftest.mjs'),
+                    '// gitignored source — not a suite\n');
+    await writeFile(join(probeRoot, 'tools', 'journeys', '.selftest-report.json'), '{}\n');
+    await writeFile(join(probeRoot, 'tools', 'journeys', '.selftest-journal.json'), '{}\n');
+
+    const planted = listToolsSuites(probeRoot);
+    ck('the planted suite is visible to the sweep', planted.includes(probeRel));
+    bite('a gitignored journey report is not a suite',
+         !planted.includes('tools/journeys/.selftest-report.json')
+         && !planted.includes('tools/journeys/.selftest-journal.json'));
+    bite('a gitignored source file is not a suite',
+         !planted.includes('tools/lib/ignored-selftest.mjs'));
+    ck('a source suite in the same tree is still a suite',
+       planted.includes(probeRel));
+
+    const unlisted = classifyToolsSuites({
+      suites: planted, commandLines: [], exceptions: TOOLS_SUITE_EXCEPTIONS,
+    });
+    bite(`an added, unlisted suite is refused — unnamed: ${unlisted.unnamed.join(', ') || 'none'}`,
+         unlisted.unnamed.includes(probeRel));
+
+    const commented = commandLinesOf({
+      justfiles: [`# node ${probeRel}\n`],
+      workflows: [`
+jobs:
+  x:
+    steps:
+      - name: hold
+        # node ${probeRel}
+        run: echo hi  # node ${probeRel}
+`],
+    });
+    const commentOnly = classifyToolsSuites({
+      suites: planted, commandLines: commented, exceptions: TOOLS_SUITE_EXCEPTIONS,
+    });
+    bite('the same suite named in a comment only is still refused',
+         commentOnly.unnamed.includes(probeRel));
+
+    const withPath = commandLinesOf({
+      justfiles: [],
+      workflows: [`
+jobs:
+  x:
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: reports
+          path: ${probeRel}
+`],
+    });
+    bite('a suite named only in with.path is not run',
+         classifyToolsSuites({
+           suites: planted, commandLines: withPath, exceptions: TOOLS_SUITE_EXCEPTIONS,
+         }).unnamed.includes(probeRel));
+
+    const artifactName = commandLinesOf({
+      justfiles: [],
+      workflows: [`
+jobs:
+  x:
+    steps:
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${probeRel}
+          path: dist
+`],
+    });
+    bite('a suite named only as an artifact name is not run',
+         classifyToolsSuites({
+           suites: planted, commandLines: artifactName, exceptions: TOOLS_SUITE_EXCEPTIONS,
+         }).unnamed.includes(probeRel));
+
+    const named = commandLinesOf({
+      justfiles: [`coverage-probe:\n    node ${probeRel}\n`],
+      workflows: [],
+    });
+    const listed = classifyToolsSuites({
+      suites: planted, commandLines: named, exceptions: TOOLS_SUITE_EXCEPTIONS,
+    });
+    ck('listed on a command line, the planted suite passes',
+       !listed.unnamed.includes(probeRel) && listed.both.length === 0);
+
+    const runNamed = commandLinesOf({
+      justfiles: [],
+      workflows: [`
+jobs:
+  x:
+    steps:
+      - run: node ${probeRel}
+`],
+    });
+    ck('a suite named on a run: line is run',
+       suiteIsRun(probeRel, runNamed));
+
+    const nodeCheckOnly = commandLinesOf({
+      justfiles: [],
+      workflows: [`
+jobs:
+  x:
+    steps:
+      - run: node --check ${probeRel}
+      - run: node -c ${probeRel}
+      - run: echo ${probeRel}
+      - run: node tools/other.mjs ${probeRel}
+`],
+    });
+    bite('node --check, echo, or passing the suite as an argument to another script is not a run',
+         classifyToolsSuites({
+           suites: planted, commandLines: nodeCheckOnly, exceptions: TOOLS_SUITE_EXCEPTIONS,
+         }).unnamed.includes(probeRel));
+
+    const directExec = commandLinesOf({
+      justfiles: [],
+      workflows: [`
+jobs:
+  x:
+    steps:
+      - run: ./${probeRel}
+`],
+    });
+    ck('direct execution of the suite script itself counts as a run',
+       suiteIsRun(probeRel, directExec));
+
+    const stepEnvMetadata = commandLinesOf({
+      justfiles: [],
+      workflows: [`
+jobs:
+  x:
+    steps:
+      - run: |
+          echo hi
+        env:
+          UNUSED_PATH: ${probeRel}
+`],
+    });
+    bite('step metadata (env:) beside a block run: does not enter the command text',
+         classifyToolsSuites({
+           suites: planted, commandLines: stepEnvMetadata, exceptions: TOOLS_SUITE_EXCEPTIONS,
+         }).unnamed.includes(probeRel));
+
+    const blockHeaderComment = commandLinesOf({
+      justfiles: [],
+      workflows: [`
+jobs:
+  x:
+    steps:
+      - run: | # shell commands
+          node ${probeRel}
+`],
+    });
+    ck('a YAML block-header comment on run: | # ... still runs its body',
+       suiteIsRun(probeRel, blockHeaderComment));
+
+    const storedEncodingCheckOnly = commandLinesOf({
+      justfiles: justfiles.map((t) => t.replaceAll(
+        'node tools/lib/stored-encoding-selftest.mjs',
+        'node --check tools/lib/stored-encoding-selftest.mjs',
+      )),
+      workflows: workflows.map((t) => t.replaceAll(
+        'node tools/lib/stored-encoding-selftest.mjs',
+        'node --check tools/lib/stored-encoding-selftest.mjs',
+      )),
+    });
+    bite('replacing stored-encoding invocations with node --check leaves it unaccounted for',
+         classifyToolsSuites({
+           suites, commandLines: storedEncodingCheckOnly, exceptions: TOOLS_SUITE_EXCEPTIONS,
+         }).unnamed.includes('tools/lib/stored-encoding-selftest.mjs'));
+
+    const stale = classifyToolsSuites({
+      suites: planted,
+      commandLines: [],
+      exceptions: [...TOOLS_SUITE_EXCEPTIONS,
+        ['tools/lib/no-such-coverage-probe-selftest.mjs', 'planted stale exception']],
+    });
+    bite('an exception for a file that no longer exists is refused',
+         stale.stale.includes('tools/lib/no-such-coverage-probe-selftest.mjs'));
+
+    const blank = classifyToolsSuites({
+      suites: planted,
+      commandLines: [],
+      exceptions: [...TOOLS_SUITE_EXCEPTIONS, [probeRel, '']],
+    });
+    bite('an exception with no reason is refused',
+         blank.unreasoned.includes(probeRel));
+  } finally {
+    await rm(probeRoot, { recursive: true, force: true });
+  }
+
+  ck('the checkout was not used as the probe tree',
+     !existsSync(join(repoRoot, probeRel)));
+
+  const ciTextForSettle = readFileSync(join(repoRoot, '.github', 'workflows', 'ci.yml'), 'utf8');
+  const canary = ciTextForSettle.split(/^  visual-design-canary:\n/m)[1] ?? '';
+  const canaryBody = canary.split(/^  [a-z0-9-]+:/m)[0] ?? '';
+  const playwrightAt = canaryBody.indexOf('Install the pinned Playwright npm package');
+  const settleAt = canaryBody.indexOf('node tools/capture/settle-selftest.mjs');
+  const captureAt = canaryBody.indexOf('Full regeneration, and the named view list is covered');
+  ck('the settle suite runs after Playwright is installed and before the full capture',
+     playwrightAt >= 0 && settleAt >= 0 && captureAt >= 0
+     && playwrightAt < settleAt && settleAt < captureAt);
+}
+
 test('a producer with no arguments prints usage instead of ingesting range 0..0');
 {
   // ── WHY THIS IS A SPAWN AND NOT A SOURCE SCAN ─────────────────────────────────────
@@ -3069,8 +3786,20 @@ test('test_intra_block_rows_reach_runtime_and_redecide');
  *  arm is added or removed here; the registry reads it as this suite's declared count.
  *  316 → 320: capture-chain's stopped window: the tip itself unanswered writes nothing and
  *  exits 75 (1); a window stopped below the tip states the depth it reached, the depth asked
- *  for and where it stopped, and exits 75 (1); two mutants (the asked-for depth, exit 0). */
-const BASE_ARMS = 321;
+ *  for and where it stopped, and exits 75 (1); two mutants (the asked-for depth, exit 0).
+ *  321 → 333: the `tools/**` suite sweep — subjects found, command lines collected, every
+ *  suite run or excepted, neither list overlapping, exceptions live and reasoned, a planted
+ *  suite visible, unlisted refused, comment-only refused, named accepted, a stale exception
+ *  refused, an empty reason refused.
+ *  333 → 342: gitignored reports and gitignored sources are
+ *  not suites, a source suite still is, with.path / comment / artifact name
+ *  are not a run, a run: line is, the settle step sits before the capture,
+ *  the probe lives in a temporary tree, and every not-run suite is named.
+ *  342 → 347: workflow YAML parsed via PyYAML (step env: metadata excluded,
+ *  block-header comments preserved), and suite execution matched on the
+ *  invoked interpreter/script rather than substrings (node --check / echo /
+ *  non-script arguments refused, direct execution accepted). */
+const BASE_ARMS = 347;
 expectCount(BASE_ARMS + registeredSuites);
 console.error(failed === 0
   ? '\nPASS — the closed set bites on every arm'
