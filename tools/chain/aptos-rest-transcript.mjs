@@ -263,10 +263,12 @@ export const DEFAULT_RETRY = Object.freeze({
  * ceiling, logged, and counted in `stats().failures`, which a driver must check.
  * `retry.backoff: false` retries at once, which exists only so a test can show what the
  * backoff prevents. Any other status is an answer: it is passed through and kept.
+ * `sleepFn` is how every wait of the pacer and between retries is made, and `now` is the
+ * pacer's clock, so a test can read which waits were asked for instead of timing them.
  */
 export async function startTranscriptServer({ mode, dir, upstream = null, port = 0,
                                               ratePerMinute = 30, burst = 1, pacing = true,
-                                              retry = {}, random = Math.random,
+                                              retry = {}, random = Math.random, sleepFn = sleep, now = Date.now,
                                               fetchImpl = fetch, log = () => {} }) {
   if (mode !== 'record' && mode !== 'replay') throw new Error('mode must be record or replay');
   if (mode === 'record' && !upstream) throw new Error('record mode needs --upstream');
@@ -277,7 +279,7 @@ export async function startTranscriptServer({ mode, dir, upstream = null, port =
   const hits = new Set();
   const stats = { upstreamRequests: 0, rateLimited: 0, serverErrors: 0, transportErrors: 0,
                   failures: 0, waitedMs: 0, waits: [] };
-  const pacer = pacing ? createPacer({ ratePerMinute, burst }) : null;
+  const pacer = pacing ? createPacer({ ratePerMinute, burst, sleepFn, now }) : null;
   // ONE upstream request at a time: the rate limit is per IP and per window, and a burst
   // that trips it costs a whole window of waiting.
   let gate = Promise.resolve();
@@ -335,7 +337,7 @@ export async function startTranscriptServer({ mode, dir, upstream = null, port =
       stats.waits.push({ kind, ms: wait });
       waited += wait;
       stats.waitedMs += wait;
-      if (wait > 0) await sleep(wait);
+      if (wait > 0) await sleepFn(wait);
     }
   });
 

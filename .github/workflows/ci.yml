@@ -1432,7 +1432,7 @@ jobs:
         run: node tools/chain/follow-to-tip-selftest.mjs
 
       - name: Does the site path publish store-sourced traces, apply re-decided sets, and seal its history?
-        # 248 arms, host-independent: a stub node and body store on loopback, no network.
+        # 270 arms, host-independent: a stub node and body store on loopback, no network.
         #
         # Chain-Data-Ingestion §4.8 as amended 2026-12-16 (the TxFileStore is cleared): the
         # delta publishes node, store and unlabelled traces with their `bodySource`; a sealed
@@ -1464,7 +1464,7 @@ jobs:
         run: node tools/chain/reverify-selftest.mjs
 
       - name: Does the one-time remake of a chain's re-decided sets keep each transaction in one set?
-        # 132 assertions, offline: stand-in converters (meta-dat-v7 and ct-member-diff), sets made in
+        # 138 assertions, offline: stand-in converters (meta-dat-v7 and ct-member-diff), sets made in
         # a temporary chain folder. Chain-Data-Ingestion §6.2 ⑥: the later seal wins and an earlier
         # replay beats a later divergent row; only a converter's own refusal, or a list of rows that
         # are not in their block, leaves a row out; a stop resumes from this run's inputs only; every
@@ -1475,6 +1475,13 @@ jobs:
         # 15 assertions, offline: a server on the loopback. Search-And-Routing §5: the index is asked
         # as a browser asks it, so an old descriptor in a cache is red and not hidden.
         run: node tools/chain/search-served-selftest.mjs
+
+      - name: Does a misspelt option stop a chain data tool before it does anything?
+        # 42 assertions, offline: a server on the loopback that only counts. Eight tools that
+        # write, replay or publish are each given a command line with one option misspelt
+        # (`--no-publsih`): each names it and stops, no request sent, no file written. The options
+        # a tool refuses by are compared with those its source reads.
+        run: node tools/chain/known-options-selftest.mjs
 
       - name: Does a re-decide leave a row whose container could not be converted as it was?
         # 14 assertions, offline: no node is reached and no runtime runs. Chain-Data-Ingestion
@@ -1725,8 +1732,14 @@ jobs:
           nix-github-token: ${{ secrets.GITHUB_TOKEN }}
 
       - name: Conformance test suite
-        # The package declares no third-party requires — stdlib only — so
-        # `nimble test` resolves nothing over the network.
+        # The package requires only nim itself, so the job needs no package and
+        # should not depend on the package site. But nimble downloads the whole
+        # package list when it finds none, and the job fails when the site refuses.
+        # So this step has a nimble folder of its own, with an empty list, in the
+        # job's temporary folder. It is not the one in the home folder: that one
+        # outlives the job, and nimble does not replace an empty list there, so a
+        # later job that needs a package would not find it. Whoever adds a
+        # third-party `requires` has to take the empty list out again.
         #
         # THIS IS WHERE THE ROOT `just test` SUITES RUN. No job runs that recipe
         # (`debug-route`'s `just test` is the CLIENT one), so every Nim suite it
@@ -1738,6 +1751,9 @@ jobs:
         # find one in (it refused with "ct-print not found"); `.#sol-ct-print` is the one
         # the Solana build itself uses.
         run: |
+          export NIMBLE_DIR="$RUNNER_TEMP/nimble"
+          mkdir -p "$NIMBLE_DIR"
+          echo '[]' > "$NIMBLE_DIR/packages_official.json"
           CT_PRINT="$(nix build --no-link --print-out-paths .#sol-ct-print)/bin/ct-print" \
             nix develop .#ci --command nimble test -y
 

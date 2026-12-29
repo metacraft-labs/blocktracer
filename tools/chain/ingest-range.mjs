@@ -152,6 +152,7 @@ import { resolveNodeRefs } from './lib/redact-node-refs.mjs';
 import { declaredReplayNode, nodeDeclarationFromArgv,
   publishableProvenance } from './lib/node-trust.mjs';
 import { crossCheckUrlFromArgv } from './lib/cross-check-url.mjs';
+import { NODE_OPTIONS, optionsProblem } from './lib/known-options.mjs';
 import { join, resolve, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
 import { spawnSync } from 'node:child_process';
@@ -186,6 +187,24 @@ const arg = (name, dflt) => {
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : dflt;
 };
 const flag = (name) => argv.includes(`--${name}`);
+// A word this tool does not know is refused before anything is read, asked or written.
+{
+  const why = optionsProblem(argv, {
+    values: [
+      'url', 'chain', 'label', 'from', 'to', 'pad', 'state', 'ingest-bin', 'publish-bin', 'backend',
+      'dest', 'bucket', 'endpoint', 'prefix', 'live-copy', 'generation', 'rps', 'attempts',
+      'batch-headers', 'runtime', 'cross-check-url', 'node', 'avm', 'ct-writer', 'meta-dat-v7',
+      'compact-threshold', 'replay-budget-s', 'block-budget-s', 'replay-max', 'replay-rps',
+      'network', 'body-store', 'body-dir', 'store-attempts', 'store-timeout-ms', 'registry-seed',
+      'config', 'allow-store-host', 'replayable-from', 'input', 'out', 'select', 'concurrency',
+      'limit', 'max-load5', 'admit-for', 'leave-pending',
+      ...NODE_OPTIONS,
+    ],
+    switches: ['no-publish', 'no-merge', 'refetch', 'refresh', 'json', 'replay', 'redecide', 'probe-floor', 'allow-new-chain'],
+    equals: ['cross-check-url'],
+  });
+  if (why) { console.error(`ingest-range: ${why}`); process.exit(2); }
+}
 // The argument checks below call `die`, and this file never defined it, so a bad
 // `--compact-threshold` died with "ReferenceError: die is not defined" instead of its sentence.
 // A function declaration, so it is hoisted like the one in follow-chain.mjs.

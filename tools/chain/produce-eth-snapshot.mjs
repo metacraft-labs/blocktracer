@@ -171,6 +171,7 @@ import { createInterface } from 'node:readline';
 import { promisify } from 'node:util';
 
 import { SNAPSHOT_FORMAT, assertReadableSnapshotFormat } from './lib/snapshot-format.mjs';
+import { optionsProblem } from './lib/known-options.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
 import { assertRefusalsAreClosed } from './lib/refusal.mjs';
 import { versionsOf } from './lib/container-versions.mjs';
@@ -765,7 +766,16 @@ function engineSkew(repoRoot, containerVer, metaDatVersion) {
 // main
 // ---------------------------------------------------------------------------
 
+// Every option of this tool, each with a value also as `--name=value`. `endpoint-label` is taken
+// and not read (see below), so that a caller that still passes it keeps working.
+const VALUE_OPTIONS = ['tx', 'capture', 'recorder-log', 'no-execution', 'rpc-url', 'recorder-commit',
+  'recorder-binary', 'out', 'chain', 'label', 'captured-at', 'ct-print', 'from', 'to', 'endpoint-label'];
+const SWITCHES = ['dry-run', 'no-skew-note'];
+
 async function main() {
+  // A word this tool does not know is refused before anything is read, asked or written.
+  const why = optionsProblem(argv, { values: VALUE_OPTIONS, switches: SWITCHES, equals: VALUE_OPTIONS });
+  if (why) throw refuse(CONFIG_REFUSAL, why);
   const txHashes = many('tx');
   // TRANSACTIONS THE REPLAY EXECUTED NO CODE FOR, as `codetracer-evm-recorder trace-block`
   // reports them ("captured 0 EVM steps"): a value transfer to an account with no code. They
