@@ -111,7 +111,7 @@ a separate input on the revision in front of you.**
 
 
 **What it was.** The exit 139 was a **Node.js/V8 bug**, not the AVM module.
-- On node 22.21.1 and later, which includes the follower's 22.23.2, avm.wasm's
+- On node 22.21.1 and later, which includes the follower's 22.24.0, avm.wasm's
   `fd_write` goes through node:wasi's V8 fast API callback.
 - uvwasi's allocation inside that callback can start a full GC.
 - The GC's stack walk then segfaults in `InnerPointerToCodeCache::GetCacheEntry`.
