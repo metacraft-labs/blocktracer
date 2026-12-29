@@ -8,7 +8,7 @@
 // ct-member-diff stand-in compares the two files byte for byte except that byte, printing the
 // real tool's line. Each stand-in counts its calls in a file, so the resume arm can see that a
 // second run converts nothing it had converted.
-import { chmodSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync,
+import { chmodSync, existsSync, mkdirSync, mkdtempSync, realpathSync, readFileSync, readdirSync, rmSync,
   unlinkSync, writeFileSync } from 'node:fs';
 import { join } from 'node:path';
 import { tmpdir } from 'node:os';
@@ -28,7 +28,7 @@ const ck = (label, cond) => {
 const test = (name) => console.log(`\n── ${name} ──`);
 const sha = (b) => createHash('sha256').update(b).digest('hex');
 const tx = (n) => '0x' + n.toString(16).padStart(64, '0');
-const tmp = mkdtempSync(join(tmpdir(), 'remake-selftest-'));
+const tmp = mkdtempSync(join(realpathSync(tmpdir()), 'remake-selftest-'));
 
 // ── stand-ins ──
 const tools = join(tmp, 'tools'); mkdirSync(tools);
@@ -542,9 +542,26 @@ test('--leave-out: exactly the named rows go into no new set');
   const cli = (...more) => spawnSync(process.execPath, [join(import.meta.dirname, 'remake-redecided-sets.mjs'), '--chain-dir', c, '--out-dir', o,
     '--meta-dat-v7', conv, '--ct-member-diff', diff, ...more], { encoding: 'utf8' });
   const last = (r) => { try { return JSON.parse(r.stdout.trim().split('\n').at(-1)); } catch { return {}; } };
-  ck('command line: --check with the list passes, without it fails', last(cli('--check', '--leave-out', file)).leftOutByList === 4 && cli('--check').status === 1);
+  ck('command line: --check with the list passes, without it fails', last(cli('--check', '--leave-out', file)).leftOutByList === 4 && cli('--check').status === 2);
   ck('command line: a run with the list', last(cli('--leave-out', file)).leftOutByList === 4);
   ck('command line: --leave-out without a file is refused', cli('--leave-out').status === 2 && cli('--leave-out', '--plan').status === 2);
+  ck('command line: a run and a plan that name no list are refused', cli().status === 2 && cli('--plan').status === 2);
+  const empty = join(c, 'none.tsv'); writeFileSync(empty, '');
+  const emptied = cli('--check', '--leave-out', empty);
+  ck('command line: an emptied list does not pass --check for a report that has one', emptied.status === 1 && /not of this --leave-out file/.test(emptied.stderr));
+  const word = cli('--check', '--leave-out', 'none');
+  ck('command line: nor does the word none', word.status === 1 && /none is given/.test(word.stderr));
+  const oNone = join(tmp, 'leave-out-none'); mkdirSync(oNone);
+  makeSet(oNone, 'x', OLD, [{ tx: tx(1), block: 1, outcome: 'replayed' }]);
+  const plain = (...more) => spawnSync(process.execPath, [join(import.meta.dirname, 'remake-redecided-sets.mjs'), '--chain-dir', oNone, '--meta-dat-v7', conv,
+    '--ct-member-diff', diff, ...more], { encoding: 'utf8', cwd: oNone });
+  const none = plain('--out-dir', join(oNone, 'remade'), '--leave-out', 'none', '--plan');
+  ck('command line: the word none says that no row is left out', none.status === 0 && last(none).leftOutByList === 0);
+  const zero = plain('--out-dir', join(oNone, 'remade'), '--leave-out', empty, '--plan');
+  ck('command line: an empty file does not', zero.status === 1 && /names no row/.test(zero.stderr));
+  ck('command line: an option in the place of a value, and one dash for two, are refused',
+     plain('--leave-out', 'none', '--out-dir', '--plan').status === 2
+     && plain('--leave-out', 'none', '--out-dir', join(oNone, 'remade'), '-plan').status === 2 && !existsSync(join(oNone, '--plan')));
   // A row moved to another place in a new set, sealed again: --check compares places, not only hashes.
   const bDir = join(o, 'b' + REMADE_SUFFIX), snapFile = join(bDir, 'snapshot.json'), moved = JSON.parse(readFileSync(snapFile, 'utf8'));
   moved.transactions.find((t) => t.txHash === tx(7)).blockNumber = 7;
@@ -553,7 +570,7 @@ test('--leave-out: exactly the named rows go into no new set');
 }
 
 rmSync(tmp, { recursive: true, force: true });
-const EXPECTED = 132;
+const EXPECTED = 138;
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) { console.error(`ASSERTION COUNT IS ${asserted}, EXPECTED ${EXPECTED}`); process.exit(1); }
 if (failed) { console.error(`\nFAIL — ${failed} problem(s)`); process.exit(1); }

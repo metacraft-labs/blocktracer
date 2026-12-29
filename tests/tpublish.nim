@@ -32,7 +32,7 @@
 ## `tools/chain/check-served-trees-selftest.mjs` runs the real scan over real
 ## containers into the real publisher.
 
-import std/[unittest, os, strutils, sha1, sequtils, sets, json, algorithm, options]
+import std/[unittest, os, strutils, sha1, sequtils, sets, json, algorithm, options, posix, tables]
 import ../src/blocktracer/validator
 import ../src/blocktracer/demo/generator
 import ../src/blocktracer/publish/objectstore
@@ -3112,3 +3112,141 @@ suite "SEC-962 — a container that appears after the read-back is refused, neve
     genGen1(tree, seed)
     let res = publishTree(newLocalObjectStore(tmp("race-store-ctl")), tree, defaultOptions())
     check res[0].pointerFlipped
+
+# ───────────────────────────────────────────────────────────────────────────
+# Issue #149: the pre-flip confirmation compares every bulk-uploaded key.
+# Under `--progress` it prints how many keys it compared and what it compared
+# for them, and the publish result carries that count for the summary.
+# ───────────────────────────────────────────────────────────────────────────
+
+proc captureStderr(body: proc ()): string =
+  ## Redirect fd 2 around `body` so a `--progress` line can be asserted.
+  stderr.flushFile()
+  let path = getTempDir() / "blocktracer-publish-test" / "stderr-capture.txt"
+  createDir parentDir(path)
+  let fd = posix.open(path.cstring, O_WRONLY or O_CREAT or O_TRUNC, 0o644)
+  doAssert fd >= 0
+  let saved = dup(STDERR_FILENO)
+  doAssert saved >= 0
+  doAssert dup2(fd, STDERR_FILENO) >= 0
+  try:
+    body()
+  finally:
+    stderr.flushFile()
+    discard dup2(saved, STDERR_FILENO)
+    discard posix.close(fd)
+    discard posix.close(saved)
+  readFile(path)
+
+proc confirmedProgressLine(err: string): string =
+  for ln in err.splitLines():
+    if "confirmed " in ln and " by listing (" in ln:
+      return ln
+  ""
+
+type
+  DroppingStore = ref object of LocalObjectStore
+    ## Accepts a write and does not keep it — the bulk-transfer failure a
+    ## process exit code cannot see. Same stand-in the rehearsal drill uses.
+    dropKey: string
+
+  SizedLocalStore = ref object of LocalObjectStore
+    ## `LocalObjectStore.listMeta` reports size -1, so a short object is
+    ## invisible to the confirmation. This stand-in lists real file sizes
+    ## (and still no MD5), which is what lets the size check fire.
+
+  TruncatingStore = ref object of SizedLocalStore
+    ## After a bulk write, shortens one key so the listing reports a size
+    ## that does not match the tree.
+    shortKey: string
+
+method put(s: DroppingStore, key, data: string) =
+  if key == s.dropKey: return
+  procCall put(LocalObjectStore(s), key, data)
+
+method listMeta(s: SizedLocalStore, prefix: string): Table[string, StoredMeta] =
+  result = initTable[string, StoredMeta]()
+  for k in s.list(prefix):
+    result[k] = StoredMeta(etag: "", size: getFileSize(s.localPath(k)), md5Known: false)
+
+method putMany(s: TruncatingStore, items: seq[BulkItem]) =
+  procCall putMany(LocalObjectStore(s), items)
+  if s.shortKey.len == 0:
+    for it in items:
+      if "/block/" in it.key and it.key.endsWith(".json"):
+        s.shortKey = it.key
+        break
+  if s.shortKey.len > 0 and fileExists(s.localPath(s.shortKey)):
+    writeFile(s.localPath(s.shortKey), "x")
+
+proc firstUploadedBlockKey(tree: string): string =
+  for p in walkDirRec(tree / "d" / DemoChain / "block"):
+    if p.endsWith(".json"):
+      return relativePath(p, tree)
+  ""
+
+suite "issue 149 — the pre-flip confirmation prints what it compared":
+  test "a normal publish prints the confirmation count and records it for the summary":
+    let tree = tmp("confirm-print-tree")
+    genGen1(tree, seed)
+    let dest = tmp("confirm-print-store")
+    var opts = defaultOptions()
+    opts.progress = true
+    var res: seq[PublishResult]
+    let err = captureStderr(proc () =
+      res = publishTree(newLocalObjectStore(dest), tree, opts))
+    check res.len == 1
+    check res[0].pointerFlipped
+    check res[0].contentUploaded.len > 0
+    let line = confirmedProgressLine(err)
+    check line.len > 0
+    check " by listing (" in line
+    # Both sides of N/N: every bulk-uploaded key was compared.
+    if line.len > 0:
+      let slash = line.find('/')
+      check slash > 0
+      if slash > 0:
+        let before = line[0 ..< slash]
+        let nStart = before.rfind(' ')
+        check nStart >= 0
+        let n = before[nStart + 1 .. ^1]
+        let rest = line[slash + 1 .. ^1]
+        let uploaded = rest.split(' ')[0]
+        check n.len > 0 and n == uploaded
+        check parseInt(n) > 0
+        # LocalObjectStore lists neither size nor MD5, so the brackets say so.
+        check "(presence only)" in line
+        # The summary count sits next to content uploaded; the library carries it.
+        check res[0].confirmed == parseInt(n)
+        check res[0].confirmed > 0
+
+  test "an absent uploaded object still refuses the flip, with the same message":
+    let tree = tmp("confirm-absent-tree")
+    genGen1(tree, seed)
+    let dropKey = firstUploadedBlockKey(tree)
+    check dropKey.len > 0
+    let dest = tmp("confirm-absent-store")
+    let store = DroppingStore(root: dest, dropKey: dropKey)
+    createDir dest
+    var said = ""
+    try: discard publishTree(store, tree, defaultOptions())
+    except PublishError as e: said = e.msg
+    check "refusing to flip the pointer:" in said
+    check "object(s) were uploaded in bulk and the store does not confirm all of them" in said
+    check dropKey & " (absent)" in said
+    check not fileExists(dest / "d" / DemoChain / "current.json")
+
+  test "a short uploaded object still refuses the flip, with the same message":
+    let tree = tmp("confirm-short-tree")
+    genGen1(tree, seed)
+    let dest = tmp("confirm-short-store")
+    let store = TruncatingStore(root: dest)
+    createDir dest
+    var said = ""
+    try: discard publishTree(store, tree, defaultOptions())
+    except PublishError as e: said = e.msg
+    check store.shortKey.len > 0
+    check "refusing to flip the pointer:" in said
+    check "object(s) were uploaded in bulk and the store does not confirm all of them" in said
+    check store.shortKey & " (size " in said
+    check not fileExists(dest / "d" / DemoChain / "current.json")

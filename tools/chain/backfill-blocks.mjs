@@ -61,6 +61,7 @@ import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { join } from 'node:path';
 
 import { assertRefusalsAreClosed, classifyRefusal, positionInBlock } from './lib/refusal.mjs';
+import { optionsProblem } from './lib/known-options.mjs';
 import { recountSnapshot } from './lib/recount.mjs';
 import { headerAnswerProblem, transactionsAnswerProblem } from './lib/block-answer.mjs';
 import { assertReadableSnapshotFormat, settleHeldFormat, assertWritableSnapshot }
@@ -74,6 +75,16 @@ const arg = (name, dflt) => {
   return i >= 0 && i + 1 < argv.length ? argv[i + 1] : dflt;
 };
 const flag = (name) => argv.includes(`--${name}`);
+// A word this tool does not know is refused before anything is read, asked or written.
+{
+  const why = optionsProblem(argv, {
+    values: [
+      'snapshot', 'from', 'to', 'url', 'checkpoint',
+    ],
+    switches: ['dry-run'],
+  });
+  if (why) { console.error(`backfill-blocks: ${why}`); process.exit(2); }
+}
 
 const snapshotDir = arg('snapshot', '');
 const url = arg('url', '');

@@ -52,12 +52,12 @@
 // Exit codes: 0 ok; 2 usage; 65 the tree audit refused, or a store body did not verify
 // (EX_DATAERR); 66 an input refused; 74 the reverify record could not be written.
 
-import { readFileSync, writeFileSync, mkdirSync, existsSync, copyFileSync, readdirSync,
-         statSync, renameSync } from 'node:fs';
+import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, renameSync } from 'node:fs';
 import { assertPublishableProvenance } from './lib/publishable.mjs';
 import { join, dirname, basename } from 'node:path';
 import { createHash } from 'node:crypto';
-import { statedBytesProblem, readIfThere, archiveNames, REPLACING_NOTE, REPLACING_RUNS_ERROR, REPLACING_NOT_KEPT,
+import { readInputFile, needInputFile } from './lib/input-files.mjs';
+import { statedBytesProblem, archiveNames, REPLACING_NOTE, REPLACING_RUNS_ERROR, REPLACING_NOT_KEPT,
          readReplacingState, replacingCounts, writeReplacingState } from './lib/stated-bytes.mjs';
 
 import { historicStoreBodyNotReplayed, assertRefusalsAreClosed, TRACED_OUTCOMES,
@@ -137,8 +137,36 @@ export function traceOnItsWay(t) {
         + 'on its way to this site; a later update adds it.' }) };
 }
 
-/** No input may say `trace-pending`: only a publish knows whether a trace file has arrived. */
-function assertNoPendingInput(snap, what) {
+/** The members of a row, and of the snapshot, that name a file beside it (Data-Contract §5.1). */
+const FILE_MEMBERS = ['container', 'sourceBundles', 'positions', 'instructions', 'callTrace'];
+/** The members that state a file's sha256; its first digits name the file in the archive (`archiveNames`). */
+const DIGEST_MEMBERS = ['containerSha256', 'sourcesSha256'];
+const isDigest = (v) => typeof v === 'string' && /^[0-9a-f]{64}$/.test(v);
+const isHash = (v) => typeof v === 'string' && /^0x[0-9a-fA-F]{1,64}$/.test(v);
+/** `ct/0x12.ct`: folders and a file below the snapshot's own folder. */
+const isPlainRelative = (v) => typeof v === 'string'
+  && v.split('/').every((part) => /^[A-Za-z0-9_-][A-Za-z0-9._-]*$/.test(part));
+const said = (v) => JSON.stringify(v ?? null).slice(0, 80);
+
+/** No input may say `trace-pending`: only a publish knows whether a trace file has arrived. And what
+ *  becomes a file's name has a name's form: a transaction's and a block's hash is a hash, a stated
+ *  sha256 is one, and a member that names a file names one below the snapshot's own folder. */
+function assertUsableRows(snap, what) {
+  for (const b of snap?.blocks ?? []) {
+    if (!isHash(b?.hash)) throw new InputRefused(`${what} has a block whose hash is not one: ${said(b?.hash)}`);
+  }
+  const named = (doc, member, whose) => {
+    if (doc[member] == null || doc[member] === '' || isPlainRelative(doc[member])) return;
+    throw new InputRefused(`${what}: ${whose}'s ${member} is not a file below the snapshot's folder: ${said(doc[member])}`);
+  };
+  for (const r of snap?.transactions ?? []) {
+    if (!isHash(r?.txHash)) throw new InputRefused(`${what} has a row whose txHash is not a hash: ${said(r?.txHash)}`);
+    for (const m of FILE_MEMBERS) named(r, m, r.txHash);
+    for (const m of DIGEST_MEMBERS) {
+      if (r[m] != null && !isDigest(r[m])) throw new InputRefused(`${what}: ${r.txHash}'s ${m} is not a sha256: ${said(r[m])}`);
+    }
+  }
+  if (snap) named(snap, 'artifactResolution', 'the snapshot');
   const t = (snap?.transactions ?? []).find((r) => r?.outcome === TRACE_PENDING || r?.refusalReason === TRACE_PENDING);
   if (t) {
     throw new InputRefused(`${what} carries ${t.txHash} as ${TRACE_PENDING}, which only the site publish `
@@ -150,12 +178,13 @@ function assertNoPendingInput(snap, what) {
 export function readSealedHistory(dir) {
   const snapPath = join(dir, 'snapshot.json');
   const sealPath = join(dir, 'SEALED.json');
-  if (!existsSync(sealPath)) {
+  const sealBytes = readInputFile(sealPath);
+  if (sealBytes === null) {
     throw new InputRefused(`${dir} has no SEALED.json: a history snapshot is joined only `
       + `once backfill-history.mjs has finished and sealed it`);
   }
-  const bytes = readFileSync(snapPath, 'utf8');
-  const seal = readJson(sealPath);
+  const bytes = needInputFile(snapPath);
+  const seal = JSON.parse(sealBytes);
   if (seal.sha256 !== sha256(bytes)) {
     throw new InputRefused(`${snapPath} does not match its seal (sha256 ${seal.sha256}); `
       + `a sealed history is never edited, only re-made`);
@@ -226,7 +255,8 @@ export function assertContiguous(blocks) {
  * height, never by editing the follower's live snapshot. Where both hold a height, their
  * hashes must agree.
  *
- * @returns {{snapshot: object, copies: Array<[string,string]>, manifest: object}}
+ * @returns {{snapshot: object, copies: Array<[string,string,string?]>, manifest: object}} a copy is
+ *   where from, where to, and, for a file of a sealed set, the sha256 it was read with
  */
 /** How DECIDED a row is: a trace, in the archive or on its way (4), any decided refusal or chain-absent row (3), the retired
  *  `not-first-in-block` (2), `not-attempted`, the run did not look (1). */
@@ -272,8 +302,8 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
                                fromBlock = 0, base = null, slug = '', replacingState = null, lateLimit = null }) {
   const histories = (Array.isArray(history) ? history : history ? [history] : []);
   for (const hs of histories) assertSameRollup(hs, follower, 'history and follower disagree');
-  assertNoPendingInput(follower, 'the follower\'s snapshot');
-  for (const hs of histories) assertNoPendingInput(hs, 'a sealed history');
+  assertUsableRows(follower, 'the follower\'s snapshot');
+  for (const hs of histories) assertUsableRows(hs, 'a sealed history');
 
   const blocks = new Map();
   const historyTo = fromBlock - 1;
@@ -325,14 +355,14 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   // two answers to one question, and neither wins by order.
   const sets = (Array.isArray(redecided) ? redecided : [redecided]).filter(Boolean);
   const replacement = new Map();
-  for (const { set, dir } of sets) {
-    assertNoPendingInput(set, `the re-decided set ${dir}`);
+  for (const { set, dir, files } of sets) {
+    assertUsableRows(set, `the re-decided set ${dir}`);
     for (const t of set.transactions ?? []) {
       if (replacement.has(t.txHash)) {
         throw new RedecidedSetRefused(`${t.txHash} is in two re-decided sets `
           + `(${replacement.get(t.txHash).dir} and ${dir})`);
       }
-      replacement.set(t.txHash, { row: t, dir });
+      replacement.set(t.txHash, { row: t, dir, files });
     }
   }
   const replaced = [];
@@ -390,14 +420,14 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
         const ct = join(capDir, names.ct);
         if (!existsSync(ct)) continue;
         // One whose files are not whole yet does not use up the limit; past the limit nobody asks.
-        if (left > 0 && statedBytesProblem(row, readIfThere(ct),
-          names.sources === null ? null : readIfThere(join(capDir, names.sources)))) continue;
+        if (left > 0 && statedBytesProblem(row, readInputFile(ct),
+          names.sources === null ? null : readInputFile(join(capDir, names.sources)))) continue;
       }
       if (left > 0) left -= 1; else deferred.add(t.txHash);
     }
   }
   const rows = [];
-  const copies = [];
+  const copiesOf = new Map(); // a row published with files -> its copies, so only a row that is kept brings any
   let firstPending = Infinity;
   const noContainer = new Map(); // txHash -> its lowest block: a follower can repeat a row
   const wrongFiles = new Set();  // published without their traces: the files are there, and not the row's
@@ -410,15 +440,17 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     withheld.push(row.txHash);
     return withholdNoTerms(row, { where: 'site-publish.mjs delta (body source not cleared)' });
   };
-  const takeRedecided = ({ row, dir }) => {
+  const takeRedecided = ({ row, dir, files }) => {
     const w = termsGate(row);
     if (w) { rows.push(w); return; }
     if (TRACED_OUTCOMES.includes(row.outcome)) {
-      const ct = join(dir, 'ct', `${row.txHash}.ct`);
-      copies.push([ct, `ct/${row.txHash}.ct`]);
-      const src = join(dir, 'sources', `${row.txHash}.json`);
-      if (existsSync(src)) copies.push([src, `sources/${row.txHash}.json`]);
-      rows.push({ ...row, container: `ct/${row.txHash}.ct`, containerBytes: statSync(ct).size });
+      // As the seal was checked: what is copied later must be the same bytes (writeDelta).
+      const ct = `ct/${row.txHash}.ct`, src = `sources/${row.txHash}.json`;
+      const copies = [[join(dir, ct), ct, files[ct].sha256]];
+      if (src in files) copies.push([join(dir, src), src, files[src].sha256]);
+      const t = { ...row, container: ct, containerBytes: files[ct].bytes };
+      copiesOf.set(t, copies);
+      rows.push(t);
     } else {
       rows.push(row);
     }
@@ -463,7 +495,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
       // (S5-CONTAINER-BYTES, lib/stated-bytes.mjs); held like a missing one. It is named as
       // REPLACING only when a file is there with other bytes, or a container is there without its
       // stated sources; a container that is not there is only missing.
-      const ctBytes = readIfThere(ct), srcBytes = src === null ? null : readIfThere(src);
+      const ctBytes = readInputFile(ct), srcBytes = src === null ? null : readInputFile(src);
       const stale = statedBytesProblem(t0, ctBytes, srcBytes);
       if (!traceIsServed(t0) && (ctBytes === null || deferred.has(t0.txHash) || (stale && t0.blockNumber <= baseHead))) {
         if (stale && ctBytes !== null) wrongFiles.add(t0.txHash);
@@ -477,8 +509,9 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
       }
       const t = { ...t0, container: `ct/${t0.txHash}.ct`, containerBytes: ctBytes !== null
         ? ctBytes.length : t0.containerBytes };
-      copies.push([ct, t.container]);
+      const copies = [[ct, t.container]];
       if (src !== null && srcBytes !== null) copies.push([src, `sources/${t0.txHash}.json`]);
+      copiesOf.set(t, copies);
       rows.push(t);
       continue;
     }
@@ -546,10 +579,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   assertContiguous(new Map(keptBlocks.map((b) => [b.number, b])));
   const keptRows = rows.filter((t) => t.blockNumber <= readyTo);
   const keptHashes = new Set(keptRows.map((t) => t.txHash));
-  const keptCopies = copies.filter(([, rel]) => {
-    const h = rel.replace(/^(ct|sources)\//, '').replace(/\.(ct|json)$/, '');
-    return keptHashes.has(h);
-  });
+  const keptCopies = keptRows.flatMap((t) => copiesOf.get(t) ?? []);
 
   // THE FOLLOWER'S FORMAT, not the current one: stamping `@2` over an `@1` file whose old
   // rows carry no `refusalReason` would claim a guarantee the rows do not meet.
@@ -683,8 +713,12 @@ function writeDelta(outDir, { snapshot, copies, manifest }) {
   const snapDir = join(outDir, 'snap');
   mkdirSync(join(snapDir, 'ct'), { recursive: true });
   mkdirSync(join(snapDir, 'sources'), { recursive: true });
-  for (const [src, rel] of copies) {
-    if (existsSync(src)) copyFileSync(src, join(snapDir, rel));
+  for (const [src, rel, was] of copies) {
+    const bytes = readInputFile(src);
+    if (was !== undefined && (bytes === null || sha256(bytes) !== was)) {
+      throw new InputRefused(`${src} is not the file that was read a moment ago with sha256 ${was}`);
+    }
+    if (bytes !== null) writeFileSync(join(snapDir, rel), bytes);
   }
   const tmp = join(snapDir, 'snapshot.json.tmp');
   assertPublishableProvenance(snapshot, 'tools/chain/site-publish.mjs'); // §4.9, the write-time gate
@@ -777,7 +811,7 @@ const repeated = (argv, flagName) => argv.flatMap((x, i) => (x === flagName && i
 
 function loadFollower(dir) {
   const p = join(dir, 'snapshot.json');
-  const s = readJson(p);
+  const s = JSON.parse(needInputFile(p));
   assertReadableSnapshotFormat(s.format, p);
   return s;
 }

@@ -17,7 +17,8 @@
 // it, so an arm a later edit made unkillable is reported, not counted.
 
 import { createHash } from 'node:crypto';
-import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, cpSync, statSync, copyFileSync }
+import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, cpSync, statSync, copyFileSync,
+  realpathSync, renameSync, symlinkSync }
   from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -27,6 +28,7 @@ import { fileURLToPath } from 'node:url';
 
 import { computeDelta, publishDelta, auditTree, readSealedHistory, InputRefused, replacingTooLong } from './site-publish.mjs';
 import { archiveNames } from './lib/stated-bytes.mjs';
+import { InputFileRefused, listInputFolder, readInputFile } from './lib/input-files.mjs';
 import { replayTransaction } from './lib/replay.mjs';
 import { writeMetaDatV7Stub, STUB_META_AT } from './lib/meta-dat-v7-stub.mjs';
 import { BodyRecheckMissing, retainedBodyReader } from './lib/body-recheck.mjs';
@@ -55,7 +57,8 @@ const test = (name) => console.log(`\n── ${name} ──`);
 const throwsAs = (fn, cls) => { try { fn(); return false; } catch (e) { return e instanceof cls; } };
 const IN_MUTANT = process.env.SITE_PUBLISH_SELFTEST_MUTANT === '1';
 
-const tmp = mkdtempSync(join(tmpdir(), 'site-publish-selftest-'));
+// Resolved: an input's path holds no link, and a host's temporary folder may lie behind one.
+const tmp = mkdtempSync(join(realpathSync(tmpdir()), 'site-publish-selftest-'));
 const h = (n) => `0x${String(n).padStart(64, '0')}`;
 const prov = { kind: 'live-capture', chain: 'aztec-testnet', l1ChainId: '11155111',
                rollupVersion: '679261766', rollupAddress: '0x1f435a7f' };
@@ -832,6 +835,91 @@ const redecidedRow = (n, tx, extra = {}) => traced(n, tx, { bodySource: 'store',
      throwsAs(() => readSealedRedecidedSet(openDir), RedecidedSetRefused));
 }
 
+test('an input is a plain file below plain folders, and what is copied is what was read (lib/input-files.mjs)');
+{
+  // A follower with no store-body row, so a delta over it is written without a verifier.
+  const plain = { ...follower, transactions: follower.transactions.filter((t) => t.txHash === NODE || t.txHash === RR) };
+  const nodeRow = redecidedRow(13, RR, { bodySource: 'node' });
+  /** Read a set, let `change` alter its folder, then write the delta: what became of it. */
+  const written = async (change) => {
+    const dir = makeSet([nodeRow]);
+    const d = computeDelta({ follower: plain, redecided: [readSealedRedecidedSet(dir)], mirrorDir: mirror, instance: 'aztec-testnet' });
+    change(dir);
+    const out = mkdtempSync(join(tmp, 'plain-'));
+    let error = null;
+    try { await publishDelta(out, d, {}); } catch (e) { error = e; }
+    const ct = join(out, 'snap', 'ct', `${RR}.ct`);
+    return { error, copied: existsSync(ct) ? readFileSync(ct, 'utf8') : null, wrote: existsSync(join(out, 'manifest.json')) };
+  };
+  // Each link leads to the SAME bytes: only the form of the path can be what is refused.
+  const linkTo = (p) => { const to = join(mkdtempSync(join(tmp, 'moved-')), 'it'); renameSync(p, to); symlinkSync(to, p); };
+  const refusedPlain = (r, cls) => r.error instanceof cls && r.copied === null && !r.wrote;
+  const same = await written(() => {});
+  ck('CONTROL: an unchanged set\'s container is copied', same.error === null && same.copied === `SET-${RR}` && same.wrote);
+  ck('a container that became a link after the set was read is not copied, and nothing is written',
+     refusedPlain(await written((dir) => linkTo(join(dir, 'ct', `${RR}.ct`))), InputFileRefused));
+  ck('…nor one whose folder became a link', refusedPlain(await written((dir) => linkTo(join(dir, 'ct'))), InputFileRefused));
+  ck('…nor one below a set folder that became a link', refusedPlain(await written((dir) => linkTo(dir)), InputFileRefused));
+  ck('…nor one with other bytes than were read',
+     refusedPlain(await written((dir) => writeFileSync(join(dir, 'ct', `${RR}.ct`), 'OTHER')), InputRefused));
+  ck('…nor one that is gone', refusedPlain(await written((dir) => rmSync(join(dir, 'ct', `${RR}.ct`))), InputRefused));
+
+  // THE READERS: a set, a history, a retained body, each with one part of its path a link.
+  const set = (part) => { const dir = makeSet([nodeRow]); linkTo(join(dir, part)); return () => readSealedRedecidedSet(dir); };
+  ck('a set with a linked container, container folder, snapshot or seal is refused',
+     [`ct/${RR}.ct`, 'ct', 'snapshot.json', 'SEALED.json'].every((part) => throwsAs(set(part), InputFileRefused)));
+  const sealedHistory = () => {
+    const dir = mkdtempSync(join(tmp, 'plain-history-')), text = JSON.stringify(histFor());
+    writeFileSync(join(dir, 'snapshot.json'), text);
+    writeFileSync(join(dir, 'SEALED.json'), JSON.stringify({ sha256: createHash('sha256').update(text).digest('hex') }));
+    return dir;
+  };
+  const history = (part) => { const dir = sealedHistory(); linkTo(join(dir, part)); return () => readSealedHistory(dir); };
+  ck('a history is read, and one with a linked snapshot, seal or folder is refused',
+     readSealedHistory(sealedHistory()).snap.blocks.length === 3
+     && ['snapshot.json', 'SEALED.json', ''].every((part) => throwsAs(history(part), InputFileRefused)));
+  const bodies = mkdtempSync(join(tmp, 'plain-bodies-'));
+  writeFileSync(join(bodies, `${RR}.bin`), 'BODY');
+  const body = () => retainedBodyReader([bodies])(RR);
+  const before = Buffer.from(body()).toString();
+  linkTo(join(bodies, `${RR}.bin`));
+  ck('a retained body is read, and a linked one is refused', before === 'BODY' && throwsAs(body, InputFileRefused));
+  ck('what is not there is absent, and a folder is not a file', readInputFile(join(tmp, 'no', 'such')) === null
+     && listInputFolder(join(tmp, 'no-such')).length === 0 && throwsAs(() => readInputFile(bodies), InputFileRefused));
+  const pipe = join(tmp, 'plain-pipe');
+  ck('a pipe is refused, without waiting for its other end', spawnSync('mkfifo', [pipe]).status === 0
+     && throwsAs(() => readInputFile(pipe), InputFileRefused));
+
+  // ONE ROW, ONE SET OF FILES: the follower holds the transaction a second time, higher up, with a
+  // file in the archive. The set's row is the one kept, so only the set's file is copied.
+  {
+    const again = traced(14, RR, { bodySource: 'node' });
+    writeFileSync(join(cap, `${RR}.ct`), 'ARCHIVED');
+    const f = { ...plain, blocks: [...plain.blocks, block(14)], transactions: [...plain.transactions, again] };
+    const dir = makeSet([nodeRow]);
+    const d = computeDelta({ follower: f, redecided: [readSealedRedecidedSet(dir)], mirrorDir: mirror, instance: 'aztec-testnet' });
+    rmSync(join(cap, `${RR}.ct`));
+    const kept = d.snapshot.transactions.filter((t) => t.txHash === RR);
+    ck('a transaction with two rows has the files of the row that is kept', kept.length === 1 && kept[0].blockNumber === 13
+       && d.copies.filter(([, rel]) => rel === `ct/${RR}.ct`).map(([src]) => src).join() === join(dir, 'ct', `${RR}.ct`));
+  }
+
+  // WHAT BECOMES A FILE'S NAME.
+  const row = plain.transactions[0];
+  const odd = (f) => throwsAs(() => computeDelta({ follower: f, mirrorDir: mirror, instance: 'aztec-testnet' }), InputRefused);
+  const oddRow = (extra) => odd({ ...plain, transactions: [{ ...row, ...extra }, ...plain.transactions.slice(1)] });
+  ck('CONTROL: rows that name files beside the snapshot are taken',
+     !oddRow({ sourceBundles: `sources/${NODE}.json`, positions: `positions/${NODE}.json` }) && !odd(plain));
+  ck('a row that names a file anywhere else is refused, whichever member names it',
+     ['container', 'sourceBundles', 'positions', 'instructions', 'callTrace'].every((m) =>
+       ['../x.json', 'sources/../../x.json', '/x.json', 'sources//x.json', 7].every((v) => oddRow({ [m]: v })))
+     && odd({ ...plain, artifactResolution: '../x.json' }));
+  ck('a stated sha256 that is not one is refused', ['containerSha256', 'sourcesSha256'].every((m) =>
+    ['/../../x.json', 'ab', 7].every((v) => oddRow({ [m]: v }))) && !oddRow({ containerSha256: 'a'.repeat(64) }));
+  ck('a transaction or block hash that is not a hash is refused', oddRow({ txHash: `${NODE}/../x` })
+     && odd({ ...plain, blocks: [{ ...plain.blocks[0], hash: '../x' }, ...plain.blocks.slice(1)] }));
+}
+
 test('a row WAITING for re-decision publishes as not-attempted, not as its old verdict (§6.2 ⑥)');
 {
   // The follower as it lies on testnet: the generic-Error row is first in block, and a
@@ -1536,7 +1624,19 @@ const MUTANTS = [
    'site-publish.mjs', `  if (t?.refusalReason !== 'withheld-no-terms') return t;`, '  return t;'],
   ['the seal does not cover container bytes',
    'lib/redecided-set.mjs',
-   '    if (sha256(readFileSync(join(dir, rel))) !== seal.files[rel]) {', '    if (false) {'],
+   '    if (files[rel].sha256 !== seal.files[rel]) {', '    if (false) {'],
+  ['an input file may be a link',
+   'lib/input-files.mjs', 'const FILE = C.O_RDONLY | C.O_NOFOLLOW | C.O_NONBLOCK;', 'const FILE = C.O_RDONLY | C.O_NONBLOCK;'],
+  ['an input\'s folder may be a link',
+   'lib/input-files.mjs', 'const FOLDER = C.O_DIRECTORY | C.O_NOFOLLOW;', 'const FOLDER = C.O_DIRECTORY;'],
+  ['a set\'s file is copied without comparing it with what was read',
+   'site-publish.mjs', '    if (was !== undefined && (bytes === null || sha256(bytes) !== was)) {', '    if (false) {'],
+  ['a row may name any file',
+   'site-publish.mjs', '    for (const m of FILE_MEMBERS) named(r, m, r.txHash);\n', ''],
+  ['a stated sha256 may be anything',
+   'site-publish.mjs', '      if (r[m] != null && !isDigest(r[m]))', '      if (false)'],
+  ['a dropped row still brings its files',
+   'site-publish.mjs', '  const keptCopies = keptRows.flatMap((t) => copiesOf.get(t) ?? []);', '  const keptCopies = [...copiesOf.values()].flat();'],
   ['a canonical re-fetch is treated as an ordinary history (no supersede)',
    'site-publish.mjs', `    const isCanon = hs.provenance?.kind === 'canonical-refetch';`,
    '    const isCanon = false;'],
@@ -1641,7 +1741,8 @@ rmSync(tmp, { recursive: true, force: true });
 // +1 for the uploader's converted container, whose row is published.
 // +12 for a trace that has not arrived (`trace-pending`): 7 behaviour arms, 5 mutants.
 // +14 for the limit of late traces: 8 behaviour arms, 6 mutants.
-const BASE_ARMS = 248;
+// +22 for inputs that are plain files below plain folders: 16 behaviour arms, 6 mutants.
+const BASE_ARMS = 270;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

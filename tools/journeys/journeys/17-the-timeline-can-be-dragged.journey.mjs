@@ -88,7 +88,7 @@ export const spec = "Debugger-Integration.md §3, §4.2 — BlockTracer";
 // 35 -> 36. The chain arm's drags were judged on readings it never checked were
 // the gesture's result. See "REAL: each drag ran to a LIVE session with no seek
 // still outstanding" — the demo arm's equivalent has existed since the `alive`
-// correction and this arm, the slow one, had no version of it.
+// correction and this arm, the chain's, had no version of it.
 //
 // 36 -> 37. The chain arm's mid-drag reading rested on a slow engine and never said
 // so. The seeks are held back now (`SEEK_GATE`), and that each reading was taken
@@ -511,8 +511,8 @@ export async function run({ browser, site, j }) {
 
   // TWO SUBJECT LISTS, EACH ASSERTED NON-EMPTY, AND NO FALLBACK BETWEEN THEM —
   // journey 09's rule, and it earned its place on THIS control too. The two arms
-  // drag in two different conditions: the demo's engine answers while the pointer
-  // is still down, and the chain capture's hears of no seek until it is up
+  // drag in two different conditions: the demo's engine is free to answer while the
+  // pointer is still down, and the chain capture's hears of no seek until it is up
   // (`SEEK_GATE`). So the coalescing that keeps a drag honest is exercised in one
   // shape by the first and in a quite different one by the second. A
   // synthetic-only run would have judged the easy half.
@@ -522,7 +522,7 @@ export async function run({ browser, site, j }) {
   j.atLeast(
     realCaptures.length,
     1,
-    "SUBJECTS: REAL-capture sessions, so the slow-engine arm has a subject",
+    "SUBJECTS: REAL-capture sessions, so the chain arm has a subject",
   );
 
   await demoArm(browser, site, j, synthetic[0]);
@@ -940,7 +940,7 @@ async function chainArm(browser, site, j, subject) {
     j.countIs(
       drags.filter((d) => d.landedAtDrop).length,
       drags.length,
-      "REAL: the slow engine still finished each drag at the released point",
+      "REAL: the engine still finished each drag at the released point",
     );
     j.countIs(
       drags.filter((d) => d.markMoved).length,

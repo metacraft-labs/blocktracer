@@ -316,6 +316,7 @@ type
     pagesRewritten*: seq[string]   ## existing pages a pack overwrote, after the pointer
     pagesGuarded*: seq[string]     ## …and those skipped because the stored one is newer
     listedPrefixes*: seq[string]   ## the prefixes the store was listed under (§2.5)
+    confirmed*: int                ## keys the post-upload listing compared before the flip
     pointersWithdrawn*: seq[string] ## served source pointers of classes this generation
                                     ## does not judge, withdrawn because the current
                                     ## source-display list no longer admits their bundle
@@ -1223,6 +1224,24 @@ proc listingPrefixes*(keys: seq[string], exactBelow = 8, budget = 64): seq[strin
 
 proc listScoped(store: ObjectStore, prefixes: seq[string]): Table[string, StoredMeta] =
   store.listMetaMany(prefixes)
+
+func listingCompareLabel(sizeAndMd5, sizeOnly, md5Only, presenceOnly: int): string =
+  ## What the pre-flip listing really compared. A uniform run uses one phrase;
+  ## a mixed run names each share so a key that lacked an MD5 or a size is not
+  ## reported as if it had been checked that way. `LocalObjectStore` reports
+  ## neither size nor MD5, so that run is `presence only`.
+  let compared = sizeAndMd5 + sizeOnly + md5Only + presenceOnly
+  if compared == 0 or (sizeAndMd5 == 0 and sizeOnly == 0 and md5Only == 0):
+    return "presence only"
+  if sizeAndMd5 == compared: return "size+md5"
+  if sizeOnly == compared: return "size only"
+  if md5Only == compared: return "md5 only"
+  var parts: seq[string]
+  if sizeAndMd5 > 0: parts.add "size+md5 for " & $sizeAndMd5
+  if sizeOnly > 0: parts.add "size only for " & $sizeOnly
+  if md5Only > 0: parts.add "md5 only for " & $md5Only
+  if presenceOnly > 0: parts.add "presence only for " & $presenceOnly
+  parts.join(", ")
 
 # ---------------------------------------------------------------------------
 # Mutable pages (Publishing-And-Caching §2.5): a render pack re-renders pages
@@ -2309,23 +2328,44 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
   if confirmed.len > 0:
     let after = listScoped(store, listingPrefixes(confirmed))
     var bad: seq[string] = @[]
+    var compared = 0
+    var sizeAndMd5 = 0
+    var sizeOnly = 0
+    var md5Only = 0
+    var presenceOnly = 0
     for k in confirmed:
+      inc compared
       let src = treeDir / k
       if not after.hasKey(k):
         bad.add k & " (absent)"
-      elif after[k].size >= 0 and after[k].size != getFileSize(src):
-        # A short object is the shape a truncated transfer takes, and it is
-        # invisible to a presence check.
-        bad.add k & " (size " & $after[k].size & " != " & $getFileSize(src) & ")"
-      elif etagsAreMd5 and after[k].md5Known and
-           after[k].etag != getMD5(readFile(src)):
-        bad.add k & " (content digest differs)"
+        inc presenceOnly
+      else:
+        let sizeKnown = after[k].size >= 0
+        let md5Known = etagsAreMd5 and after[k].md5Known
+        if sizeKnown and md5Known: inc sizeAndMd5
+        elif sizeKnown: inc sizeOnly
+        elif md5Known: inc md5Only
+        else: inc presenceOnly
+        if sizeKnown and after[k].size != getFileSize(src):
+          # A short object is the shape a truncated transfer takes, and it is
+          # invisible to a presence check.
+          bad.add k & " (size " & $after[k].size & " != " & $getFileSize(src) & ")"
+        elif md5Known and after[k].etag != getMD5(readFile(src)):
+          bad.add k & " (content digest differs)"
       if bad.len >= 5: break        # the first few name the failure; the count is the story
     if bad.len > 0:
       raise newException(PublishError,
         "refusing to flip the pointer: " & $confirmed.len &
         " object(s) were uploaded in bulk and the store does not confirm all of " &
         "them — " & bad.join("; "))
+    # A future early exit that left `bad` empty would otherwise flip the pointer
+    # over keys the listing never looked at. The five-bad-key `break` above
+    # raises before this, and keeps its message.
+    doAssert compared == confirmed.len
+    result.confirmed = compared
+    if opts.progress:
+      stderr.writeLine "  ", chain, ": confirmed ", compared, "/", confirmed.len,
+        " by listing (", listingCompareLabel(sizeAndMd5, sizeOnly, md5Only, presenceOnly), ")"
 
   if opts.haltBeforePointer:
     # Crash simulated after all content is in place but before the visibility flip.
