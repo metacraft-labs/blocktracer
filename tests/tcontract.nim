@@ -9,7 +9,8 @@
 ##   - M5b test_both_producers_satisfy_one_contract (demo + a hand-built EVM tree)
 
 import std/[unittest, os, json, strutils, algorithm, sha1, sequtils, tables, sets, unicode, times]
-import ../src/blocktracer/contract/[blake3, model, version, ids, searchidx, entrypage]
+import ../src/blocktracer/contract/[blake3, model, version, ids, searchidx, entrypage,
+                                   accepted]
 import ../client/src/viewmodel/search_shapes
 import ../src/blocktracer/validator
 import ../src/blocktracer/demo/generator
@@ -2612,3 +2613,179 @@ suite "the tree's own files: links, stray HTML, host control files":
         echo "  not refused: ", name
         for e in errs: echo "    ERR ", e
       check errs.anyIt("_headers" in it and why in it)
+
+suite "the accepted-generations record, as published":
+  # `d/<chain>/accepted.json` and the pointer's `acceptedHead`, judged as the
+  # publisher writes them: the record parses, its hash chain verifies, the pointer
+  # names its head, and every generation it lists is still published with the root
+  # bytes it was accepted with, at the schema floor, under a rule set the validator
+  # knows. No page is judged against the record. The generations besides the current
+  # one are whole copies of it, so a finding is the record's and nothing else's.
+  let genBase = tmp("acc-base")
+  discard generate(DemoConfig(outDir: genBase, seed: "acc", traceFixturePath: fixture,
+                              traceSourcesDir: sourcesDir))
+  let cur = parseFile(genBase / "d" / DemoChain / "current.json")["generation"].getStr
+
+  proc genTree(name: string): string =
+    result = tmp(name)
+    copyDir(genBase, result)
+
+  proc copyGeneration(tree, gen: string) =
+    ## Generation `cur` copied as generation `gen`, its root's paths rewritten to
+    ## name its own objects: a whole generation the chain pointer does not name.
+    let src = tree / "d" / DemoChain / "g" / cur
+    let dst = tree / "d" / DemoChain / "g" / gen
+    copyDir(src, dst)
+    var root = parseJson(readFile(dst / "root.json").replace(
+      "/g/" & cur & "/", "/g/" & gen & "/"))
+    root["generation"] = %gen
+    writeJsonNl(dst / "root.json", root)
+
+  proc recordFor(d: string, gens: openArray[string],
+                 under = ValidationRules): AcceptedRecord =
+    ## A record accepting `gens`, in order, over the roots `d` holds now.
+    result = AcceptedRecord(chain: DemoChain)
+    for g in gens:
+      let bytes = readFile(d / rootPath(DemoChain, g))
+      result.entries.add result.nextEntry(g, MinArtifactSchemaVersion, rootDigest(bytes),
+                                          under)
+
+  proc publishRecord(d: string, r: AcceptedRecord, head = "") =
+    ## `r` as the chain's record, and `head` (the record's own by default) in
+    ## `current.json`, as the publisher writes them.
+    writeFile(d / acceptedPath(DemoChain), serialize(r))
+    var c = parseFile(d / "d" / DemoChain / "current.json")
+    c["acceptedHead"] = %(if head.len > 0: head else: r.head)
+    writeJsonNl(d / "d" / DemoChain / "current.json", c)
+
+  proc withGenerations(name: string): string =
+    result = genTree(name)
+    copyGeneration(result, "2")
+    copyGeneration(result, "3")
+
+  test "control: a record over three published generations conforms":
+    let d = withGenerations("acc-control")
+    publishRecord(d, recordFor(d, [cur, "2", "3"]))
+    let errs = validateTree(d)
+    for e in errs: echo "  ERR ", e
+    check errs.len == 0
+
+  test "a tampered entry, a truncated record, a foreign head, a broken link: each fails":
+    let base = withGenerations("acc-chain-base")
+    let good = recordFor(base, [cur, "2", "3"])
+    # A tampered entry: generation 2's digest changed, so entry 3's link breaks.
+    block:
+      let d = withGenerations("acc-chain-tamper")
+      var r = good
+      r.entries[1].rootSha256 = rootDigest("something else")
+      publishRecord(d, r, head = good.head)
+      check validateTree(d).anyIt("hash chain does not verify" in it)
+    # Truncated: the last entry removed; the pointer's head names it.
+    block:
+      let d = withGenerations("acc-chain-trunc")
+      var r = good
+      r.entries.setLen(2)
+      publishRecord(d, r, head = good.head)
+      check validateTree(d).anyIt("acceptedHead" in it and "truncated" in it)
+    # A head that is no entry's hash.
+    block:
+      let d = withGenerations("acc-chain-head")
+      publishRecord(d, good, head = rootDigest("not a head"))
+      check validateTree(d).anyIt("acceptedHead" in it and "hash of no entry" in it)
+    # A broken prev link: entry 2 linked to the genesis.
+    block:
+      let d = withGenerations("acc-chain-prev")
+      var r = good
+      r.entries[1].prev = genesis(DemoChain)
+      publishRecord(d, r, head = good.head)
+      check validateTree(d).anyIt("hash chain does not verify" in it and "links to" in it)
+    # The rule set is inside the hash: changing it breaks the chain too.
+    block:
+      let d = withGenerations("acc-chain-under")
+      var r = good
+      r.entries[0].validatedUnder = "blocktracer/validation-rules/other"
+      publishRecord(d, r, head = good.head)
+      check validateTree(d).anyIt("hash chain does not verify" in it)
+
+  test "a listed root that changed, a schema below the floor, a mismatched schema: not accepted":
+    let d = withGenerations("acc-listed-bad")
+    var r = AcceptedRecord(chain: DemoChain)
+    r.entries.add r.nextEntry(cur, MinArtifactSchemaVersion,
+      rootDigest(readFile(d / rootPath(DemoChain, cur))), ValidationRules)
+    r.entries.add r.nextEntry("2", MinArtifactSchemaVersion,
+      rootDigest(readFile(d / rootPath(DemoChain, "2"))), ValidationRules)
+    r.entries.add r.nextEntry("3", MinArtifactSchemaVersion - 1,
+      rootDigest(readFile(d / rootPath(DemoChain, "3"))), ValidationRules)
+    publishRecord(d, r)
+    # Generation 2's root is changed after it was accepted.
+    var root2 = parseFile(d / rootPath(DemoChain, "2"))
+    root2["probe"] = %1
+    writeJsonNl(d / rootPath(DemoChain, "2"), root2)
+    let errs = validateTree(d)
+    check errs.anyIt("entries[2]" in it and "root changed after it was accepted" in it)
+    check errs.anyIt("entries[3]" in it and "below the schema floor" in it)
+    check not errs.anyIt("entries[" & cur & "]" in it)
+
+  test "an entry made under a rule set the validator does not know is a finding":
+    let d = withGenerations("acc-unknown-rules")
+    publishRecord(d, recordFor(d, [cur, "2"], under = "blocktracer/validation-rules/later"))
+    check validateTree(d).anyIt("entries[" & cur & "]" in it and
+      "a rule set this validator does not know" in it)
+
+  test "an acceptedHead with no record, and a record with no acceptedHead, each fail":
+    block:
+      let d = genTree("acc-head-only")
+      var c = parseFile(d / "d" / DemoChain / "current.json")
+      c["acceptedHead"] = %recordFor(d, [cur]).head
+      writeJsonNl(d / "d" / DemoChain / "current.json", c)
+      check validateTree(d).anyIt("record was removed" in it)
+    block:
+      let d = genTree("acc-record-only")
+      writeFile(d / acceptedPath(DemoChain), serialize(recordFor(d, [cur])))
+      check validateTree(d).anyIt("records no acceptedHead" in it)
+
+  test "an entry with a member outside its hash, or a malformed digest, is refused":
+    block:
+      let d = genTree("acc-extra-member")
+      let r = recordFor(d, [cur])
+      publishRecord(d, r)
+      var n = parseFile(d / acceptedPath(DemoChain))
+      n["entries"][0]["note"] = %"outside the hash"
+      writeFile(d / acceptedPath(DemoChain), n.pretty & "\n")
+      check validateTree(d).anyIt("outside the entry's hash" in it)
+    block:
+      let d = genTree("acc-bad-digest")
+      var r = AcceptedRecord(chain: DemoChain)
+      r.entries.add r.nextEntry(cur, MinArtifactSchemaVersion, "sha256:NOT-HEX",
+                                ValidationRules)
+      publishRecord(d, r)
+      check validateTree(d).anyIt("64 lowercase hex digits" in it)
+
+  test "the receipt: issued for a conforming tree, with the rule set; never for a refused one":
+    let d = genTree("acc-receipt")
+    let r = validateTreeRunWithReceipt(d)
+    check r.findings.len == 0 and r.notMeasured.len == 0
+    check r.receipt != nil
+    check r.receipt["format"].getStr == ValidationReceiptFormat
+    let gens = r.receipt["generations"].getElems
+    check gens.len == 1
+    check gens[0]["chain"].getStr == DemoChain
+    check gens[0]["generation"].getStr == cur
+    check gens[0]["rootSha256"].getStr == rootDigest(readFile(d / rootPath(DemoChain, cur)))
+    check gens[0]["artifactSchemaVersion"].getInt == MinArtifactSchemaVersion
+    check gens[0]["validatedUnder"].getStr == ValidationRules
+    # A tree with a finding gets no receipt.
+    let bad = genTree("acc-receipt-refused")
+    writeFile(bad / "stray.html", "<p>not a page</p>")
+    let rb = validateTreeRunWithReceipt(bad)
+    check rb.findings.len > 0
+    check rb.receipt == nil
+    # A root that declares no schema version gets no receipt, and says why.
+    let nov = genTree("acc-receipt-noversion")
+    var root = parseFile(nov / rootPath(DemoChain, cur))
+    root.delete("artifactSchemaVersion")
+    writeJsonNl(nov / rootPath(DemoChain, cur), root)
+    let rn = validateTreeRunWithReceipt(nov)
+    check rn.receipt == nil
+    check rn.findings.anyIt("no artifactSchemaVersion" in it.message and
+                            "no validation receipt" in it.message)

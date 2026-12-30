@@ -9,8 +9,10 @@ installExt     = @["nim"]
 bin            = @["blocktracer_demo_gen", "blocktracer_validate", "blocktracer_publish",
                    "blocktracer_chain_ingest", "blocktracer_client_conformance",
                    "blocktracer_conformance", "blocktracer_rehearse",
-                   "blocktracer_verify_published"]
+                   "blocktracer_verify_published", "blocktracer_accept_generations"]
 namedBin["blocktracer_demo_gen"] = "blocktracer-demo-gen"
+# The one-time accepted-generations bootstrap (docs/data-contract.md).
+namedBin["blocktracer_accept_generations"] = "blocktracer-accept-generations"
 namedBin["blocktracer_validate"] = "blocktracer-validate"
 namedBin["blocktracer_publish"] = "blocktracer-publish"
 # The real-chain producer's CLI. `chain/ingest.nim` had no command over it: its two

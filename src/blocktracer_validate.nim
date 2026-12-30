@@ -22,23 +22,36 @@
 ## found there is checked exactly as if it were under PATH, and an object found
 ## in neither tree is a failure. It has no default: without it, every object
 ## must be under PATH.
+##
+## `--receipt FILE` writes the validation receipt (`validator.validateTreeRunWithReceipt`)
+## to FILE when, and only when, the command exits 0: each chain's validated generation
+## and the SHA-256 of its root's bytes. The publisher appends a generation to the
+## chain's accepted-generations record only on such a receipt (Rendering-And-Delivery
+## §4.2b). On any other exit FILE is not written, and a stale one is removed first.
 
-import std/[os, strutils, times]
+import std/[json, os, strutils, times]
 import blocktracer/validator
 import blocktracer/contract/version
 
-const Usage = "usage: blocktracer-validate PATH [--pointer-targets DIR]"
+const Usage = "usage: blocktracer-validate PATH [--pointer-targets DIR] [--receipt FILE]"
 
 proc main() =
-  # Hand-parsed rather than through `parseopt`, so the one option is accepted
+  # Hand-parsed rather than through `parseopt`, so each option is accepted
   # only in its explicit two-word form with a value, and anything else is a
   # usage error rather than a positional argument read as a path.
   var root = ""
   var pointerTargets = ""
+  var receiptPath = ""
   var i = 1
   while i <= paramCount():
     let a = paramStr(i)
-    if a == "--pointer-targets":
+    if a == "--receipt":
+      if i == paramCount() or receiptPath.len > 0 or paramStr(i + 1).len == 0:
+        stderr.writeLine Usage
+        quit ExitUsage
+      receiptPath = paramStr(i + 1)
+      i += 2
+    elif a == "--pointer-targets":
       if i == paramCount() or pointerTargets.len > 0:
         stderr.writeLine Usage
         quit ExitUsage
@@ -62,7 +75,9 @@ proc main() =
   # Progress goes to stderr, every 50,000 objects and once at the end, so the
   # verdict lines and the exit codes below are unchanged.
   let started = epochTime()
-  let rep = validateTreeRun(root, pointerTargets, progressEvery = 50_000)
+  # A receipt from an earlier run must not survive a run that does not issue one.
+  if receiptPath.len > 0 and fileExists(receiptPath): removeFile(receiptPath)
+  let rep = validateTreeRunWithReceipt(root, pointerTargets, progressEvery = 50_000)
   stderr.writeLine "checked " & $rep.objects & " objects in " &
     formatFloat(epochTime() - started, ffDecimal, 1) & " s"
   # ── WHAT WAS NOT LOOKED AT IS PRINTED AS LOUDLY AS WHAT WAS (CCP-6) ────────
@@ -83,6 +98,12 @@ proc main() =
   case code
   of ExitConforms:
     echo "OK: tree at " & root & " conforms to contract version " & $ContractVersion
+    if receiptPath.len > 0:
+      if rep.receipt == nil:
+        stderr.writeLine "FAIL: the tree conforms and no receipt could be issued"
+        quit ExitFindings
+      writeFile(receiptPath, rep.receipt.pretty & "\n")
+      echo "receipt: " & receiptPath
   of ExitNotMeasured:
     stderr.writeLine "NOT VERIFIED: tree at " & root & " has no conformance error, " &
       "and " & $rep.notMeasured.len & " check(s) above could not be run. Supply " &

@@ -18,8 +18,9 @@
 ## It performs no cryptographic provenance check — v1 has none
 ## (Trace-Artifacts.md §8) — and it recomputes container hashes only structurally.
 
-import std/[algorithm, json, os, strutils, sets, tables]
-import ./contract/[model, version, ids, searchidx, entrypage, chain_profile, trace_record]
+import std/[algorithm, json, os, sequtils, strutils, sets, tables]
+import ./contract/[model, version, ids, searchidx, entrypage, chain_profile, trace_record,
+                   accepted]
 import ./publish/encoding
 import ./chain/refusal_reasons
 import ./chain/contract_rules
@@ -137,6 +138,17 @@ type
     walkedTx: seq[string]
     walkedBlock: seq[string]
     walkedAddr: seq[string]
+    walkedGeneration: Table[string, string]
+      ## chain -> the generation this run's walk validated in full: the one its
+      ## pointer names, or the override (`runValidation`). What a receipt lists.
+    onlyChain: string
+      ## When set, the walk judges this chain alone: its generation, its source
+      ## bundles, and not the tree's own files (`validateGenerationRun`). Empty: every
+      ## chain and the whole tree.
+    recordCheck: bool
+      ## Whether each chain's accepted-generations record is judged
+      ## (`checkAcceptedRecord`). Off only for the bootstrap's per-generation
+      ## validation, which runs before any record exists.
 
 const
   outcomeOveralls = ["succeeded", "reverted", "partial", "failedWithEffects"]
@@ -476,6 +488,7 @@ proc checkEveryPublishedBundle(v: var Validator) =
     for chainDir in walkDir(base / "src"):
       if chainDir.kind != pcDir: continue
       let chain = extractFilename(chainDir.path)
+      if v.onlyChain.len > 0 and chain != v.onlyChain: continue
       for classDir in walkDir(chainDir.path):
         if classDir.kind != pcDir: continue
         for f in walkDir(classDir.path):
@@ -939,6 +952,9 @@ proc checkIdentifierForms(v: var Validator, chain, rel, kind, named: string,
     v.err(rel, "this object carries the " & kind & " identifier '" & carried &
           "', whose display form is '" & shown & "'. The body carries what a " &
           "page renders, and this encoding's rule says that is not it.")
+
+const ValidationReceiptFormat* = "blocktracer/validation-receipt/v1"
+  ## The `format` member of the receipt `validateTreeRunWithReceipt` issues.
 
 proc checkExecTrace(v: var Validator, ctx: string, t: JsonNode,
                     chain, txHash: string, execIds: Table[string, string]) =
@@ -1649,14 +1665,84 @@ proc treePages(v: var Validator): seq[string] =
   result.sort()
 
 
-proc runValidation(root: string, pointerTargets = "", progressEvery = 0): Validator =
+# ── THE ACCEPTED-GENERATIONS RECORD, AS PUBLISHED ───────────────────────────
+#
+# `d/<chain>/accepted.json` (`contract/accepted`) lists the generations that passed
+# validation in full, append-only and hash-chained, and the chain pointer records
+# its head (`acceptedHead`). Its one writer is the publisher, from a validation
+# receipt. What is judged here is the record itself: that it parses, that its chain
+# verifies, that the pointer names its head, and that every generation it lists is
+# still published with the root bytes it was accepted with, at the schema floor,
+# under a rule set this validator knows. Which pages may be judged against which
+# accepted generation is not decided here.
+
+proc checkAcceptedRecord(v: var Validator, chain: string) =
+  ## Judge `chain`'s accepted-generations record (see above). A tree with no record
+  ## and no `acceptedHead` has nothing to judge.
+  let recRel = acceptedPath(chain)
+  let curRel = "d" / chain / "current.json"
+  let pointer = v.readIfPresent(curRel)
+  let headNode = (if pointer != nil and pointer.kind == JObject: pointer{"acceptedHead"}
+                  else: nil)
+  let headStr = (if headNode != nil and headNode.kind == JString: headNode.getStr else: "")
+  if headNode != nil and headNode.kind != JString:
+    v.err(curRel, "records acceptedHead " & $headNode & ", which is not a string")
+    return
+  let recFile = v.pathOf(recRel)
+  if not fileExists(recFile):
+    if headNode != nil:
+      v.err(curRel, "records acceptedHead " & headStr & ", and there is no " & recRel &
+            " for it to be the head of: the record was removed")
+    return
+  v.countObject()
+  let (rec, perr) = parseAccepted(readFile(recFile), chain)
+  if perr.len > 0:
+    v.err(recRel, "is not an accepted-generations record: " & perr)
+    return
+  let (hashes, cerr) = verifyChain(rec)
+  if cerr.len > 0:
+    v.err(recRel, "its hash chain does not verify: " & cerr)
+    return
+  if headStr.len == 0:
+    v.err(curRel, "records no acceptedHead, and " & recRel & " exists: the pointer " &
+          "must name the record's head as of its flip")
+    return
+  if headStr notin hashes:
+    v.err(curRel, "records acceptedHead " & headStr & ", which is the hash of no entry " &
+          "of " & recRel & " (" & $rec.entries.len & " entries" &
+          (if hashes.len > 0: ", last " & hashes[^1] else: "") &
+          "): the record was truncated or the head belongs to another record")
+    return
+  for e in rec.entries:
+    let ctx = recRel & ".entries[" & e.generation & "]"
+    let rootRel = rootPath(chain, e.generation)
+    let rootFile = v.pathOf(rootRel)
+    if not fileExists(rootFile):
+      v.err(ctx, "lists generation '" & e.generation & "', and its root " & rootRel &
+            " is not published: the generation is partial")
+      continue
+    let bytes = readFile(rootFile)
+    let why = entryWhyNot(e.generation, e.artifactSchemaVersion, e.rootSha256,
+                          e.validatedUnder, declaredVersionOf(bytes))
+    if why.len > 0:
+      v.err(ctx, why)
+    elif rootDigest(bytes) != e.rootSha256:
+      v.err(ctx, "lists generation '" & e.generation & "' with root digest " &
+            e.rootSha256 & ", and " & rootRel & " now hashes to " & rootDigest(bytes) &
+            ": the root changed after it was accepted")
+
+
+proc runValidation(root: string, pointerTargets = "", progressEvery = 0,
+                   generationOverride = initTable[string, string](),
+                   recordCheck = true, onlyChain = ""): Validator =
   ## THE ONE WALK. Everything public below is this, read differently — which is
   ## the property `validateTree`'s own doc comment asks for ("ONE walk and one
   ## sentence per finding rather than two implementations that can drift"), and
   ## which adding a second entry point would have broken if it had copied the
   ## body instead of calling it.
   result = Validator(root: root, pointerTargets: pointerTargets,
-                     progressEvery: progressEvery,
+                     progressEvery: progressEvery, recordCheck: recordCheck,
+                     onlyChain: onlyChain,
                      visited: initHashSet[string]())
   # A pointer-targets tree that was asked for and is not there is a finding, not
   # a silent fall back to `root` alone: the caller said the pointers' targets
@@ -1679,19 +1765,25 @@ proc runValidation(root: string, pointerTargets = "", progressEvery = 0): Valida
   for chainDir in walkDir(root / crel):
     if chainDir.kind != pcDir: continue
     let chain = extractFilename(chainDir.path)
+    if onlyChain.len > 0 and chain != onlyChain: continue
     let cur = result.loadJson("d" / chain / "current.json")
     if cur == nil: continue
     for field in ["chain", "generation", "head", "finalized"]:
       discard result.need(cur, "d" / chain / "current.json", field)
-    let gen = cur{"generation"}.getStr
+    let gen = generationOverride.getOrDefault(chain, cur{"generation"}.getStr)
     if gen.len > 0:
+      result.walkedGeneration[chain] = gen
       result.checkGeneration(chain, gen)
+    # The chain's accepted-generations record, judged on its own: no page is
+    # judged against it (`checkAcceptedRecord`).
+    if result.recordCheck: result.checkAcceptedRecord(chain)
   # Every published source bundle, after every generation, so each chain's synthetic
   # declaration is known (`checkEveryPublishedBundle`).
   result.checkEveryPublishedBundle()
   # The tree's own files, as an uploader sees them: a link, a stray HTML file or a
-  # host control file is a finding (`treePages`).
-  discard result.treePages()
+  # host control file is a finding (`treePages`). Not in the one-chain walk, which
+  # judges a generation, not an upload.
+  if onlyChain.len == 0: discard result.treePages()
 
 proc validateTreeFindings*(root: string, pointerTargets = ""): seq[ValidationFinding] =
   ## Validate a published tree rooted at `root`. Returns the findings — empty
@@ -1763,3 +1855,68 @@ proc validateTreeRun*(root: string, pointerTargets = "", progressEvery = 0):
   ## The command-line validator uses it; the findings are the same walk's.
   let v = runValidation(root, pointerTargets, progressEvery)
   (v.findings, v.notMeasured, v.objectsRead)
+
+proc validateTreeRunWithReceipt*(root: string, pointerTargets = "", progressEvery = 0):
+    tuple[findings, notMeasured: seq[ValidationFinding], objects: int,
+          receipt: JsonNode] =
+  ## `validateTreeRun` plus the VALIDATION RECEIPT the publisher appends accepted
+  ## entries from (`publish/publisher`, `--accept-receipt`): for each chain, the
+  ## generation the walk validated in full, the SHA-256 of its root's exact bytes,
+  ## the `artifactSchemaVersion` the root declares, and the rule set it was validated
+  ## under (`ValidationRules`). `receipt` is nil unless the tree conforms with every
+  ## check run: a receipt is never issued for a tree that was refused. A root below
+  ## the schema floor, or one that declares no version, is a finding here, so the
+  ## run that would have issued its receipt does not conform.
+  var v = runValidation(root, pointerTargets, progressEvery)
+  var gens = newJArray()
+  var chains = toSeq(v.walkedGeneration.keys)
+  chains.sort()
+  var complete = true
+  for chain in chains:
+    let gen = v.walkedGeneration[chain]
+    let rel = rootPath(chain, gen)
+    let p = resolvePath(root, pointerTargets, rel)
+    if not fileExists(p):
+      complete = false   # walked, so a finding names it already; never guess
+      continue
+    let bytes = readFile(p)
+    let asv = declaredVersionOf(bytes)
+    if asv < MinArtifactSchemaVersion:
+      v.err(rel, "declares " & (if asv < 0: "no artifactSchemaVersion" else:
+            "artifactSchemaVersion " & $asv) & ", and a generation is accepted only " &
+            "at the schema floor " & $MinArtifactSchemaVersion & " or above: no " &
+            "validation receipt is issued for it")
+      continue
+    gens.add %*{"chain": chain, "generation": gen, "rootSha256": rootDigest(bytes),
+                "artifactSchemaVersion": asv, "validatedUnder": ValidationRules}
+  result.findings = v.findings
+  result.notMeasured = v.notMeasured
+  result.objects = v.objectsRead
+  if not complete or validateExitCode(v.findings, v.notMeasured) != ExitConforms: return
+  result.receipt = %*{"format": ValidationReceiptFormat, "generations": gens}
+
+proc validateGenerationRun*(root, chain, generation: string, pointerTargets = ""):
+    tuple[findings, notMeasured: seq[ValidationFinding]] =
+  ## Validate generation `generation` of `chain` in full, as if the chain pointer named
+  ## it: its root, maps and every object they reach, under the same rules as the
+  ## current generation. Only `chain` is walked, so another chain's findings, and the
+  ## tree's own files, do not fail it. The accepted-generations record is not
+  ## judged: this is the bootstrap's per-generation check, run before any record
+  ## exists (`blocktracer_accept_generations`).
+  var o = initTable[string, string]()
+  o[chain] = generation
+  let v = runValidation(root, pointerTargets, generationOverride = o,
+                        recordCheck = false, onlyChain = chain)
+  (v.findings, v.notMeasured)
+
+proc currentGenerations*(root: string): Table[string, string] =
+  ## Per chain under `root/d`, the generation its `current.json` names.
+  if not dirExists(root / "d"): return
+  for k in walkDir(root / "d"):
+    if k.kind != pcDir: continue
+    let p = k.path / "current.json"
+    if not fileExists(p): continue
+    try:
+      let g = parseJson(readFile(p)){"generation"}.getStr
+      if g.len > 0: result[extractFilename(k.path)] = g
+    except CatchableError: discard

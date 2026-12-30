@@ -1763,6 +1763,12 @@ validate dir="demo-site" *args:
 validate-release dir *args:
     nim c -r --hints:off -d:release src/blocktracer_validate.nim "$@"
 
+# The one-time accepted-generations bootstrap (docs/data-contract.md, "Bootstrapping the
+# accepted-generations record"). With only `--tree <snapshot>` it PLANS and writes
+# nothing; `--apply --log FILE --backend …` writes through the publisher's writer.
+accept-generations *args:
+    nim c -r --hints:off -d:release src/blocktracer_accept_generations.nim {{args}}
+
 # Generate a demo tree and validate it (the M5c end-to-end check).
 demo: (demo-gen) (validate)
 
