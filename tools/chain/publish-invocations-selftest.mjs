@@ -108,6 +108,7 @@ export const ALLOWED = {
   quiet: 'progress output', help: 'usage', h: 'usage',
   'container-scan-verdict': 'checked IN ADDITION to the in-process scan, never instead',
   report: 'writes a run report after a successful publish; relaxes no gate',
+  'accept-receipt': 'adds refusals only: a receipt that does not match the published root stops the flip, else the generation may be added to the accepted record; the scan still runs first',
 };
 /** Flags that relax the scan or a gate beside it: no workflow or script may pass one. */
 export const FORBIDDEN = {
