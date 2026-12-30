@@ -89,6 +89,15 @@ export async function tunnelRequest(socketPath, { url, method = 'GET', headers =
   if (u.protocol !== 'https:' || u.port !== '') throw new Error(`egress fetch: '${url}' is not https on port 443`);
   const tunnel = await openTunnel(socketPath, u.hostname);
   const tlsSock = tlsConnect({ socket: tunnel, servername: u.hostname, ...(trustPem ? { ca: trustPem } : {}) });
+  // The request gets the connection only once the handshake is done and the certificate is
+  // verified. Node's client refuses a connection with unread bytes on it ("socket hang up"),
+  // and the server's half of the handshake would be such bytes.
+  await new Promise((resolveP, reject) => {
+    const closed = () => reject(new Error(`TLS with ${u.hostname}: the connection ended before the handshake was done`));
+    tlsSock.once('error', reject);
+    tlsSock.once('close', closed);
+    tlsSock.once('secureConnect', () => { tlsSock.off('error', reject); tlsSock.off('close', closed); resolveP(); });
+  });
   return new Promise((resolveP, reject) => {
     // No `agent`: given `createConnection` and no agent, Node's client uses that connection
     // and no pool (https://nodejs.org/api/http.html#httprequestoptions-callback); `agent: false`
