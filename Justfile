@@ -452,6 +452,26 @@ test-runquota-bridge:
 check-publish-flags *ARGS:
     node tools/deploy/check-publish-flags.mjs {{ARGS}}
 
+# Does every workflow that uploads a site tree run `validate` over that tree first?
+#
+# Reads publish-r2-site.yml, deploy-cloudflare-pages.yml, r2-staging.yml and
+# publish-r2.yml and asserts, per upload job: one step named "Validate the tree about
+# to be uploaded (blocktracer_validate)" runs `just validate-release <dir>` over the
+# directory the upload step reads, unconditionally, before every upload step, with
+# nothing between it and the upload except steps on a read-only allow-list; the
+# validate step passes `--pointer-targets` only in publish-r2.yml's render-over-live
+# branch; and, in every workflow, `--pointer-targets "$LIVE_ORIGIN"` is an argument
+# of the validator's own command line or of check-served-trees.mjs and of no other
+# command (the Pages deploy may give the latter its own directory instead); and,
+# where the publisher uploads (publish-r2-site.yml, r2-staging.yml, publish-r2.yml),
+# the validate step writes the validation receipt and every publisher command reads
+# that same receipt. Each workflow is then mutated in memory, and every mutation must
+# be refused by the rule it breaks; publish-r2.yml's validate step must also carry its
+# own timeout of at most 180 minutes. It checks where the validator runs, not what it
+# judges. CI runs it in `deploy-gates`.
+check-validate-before-upload:
+    node tools/deploy/check-validate-before-upload.mjs
+
 # Nothing the site points at is missing — the gate INCREMENTAL-PUBLISH.md §5 names as
 # the prerequisite for the first incremental publish, "not after".
 #

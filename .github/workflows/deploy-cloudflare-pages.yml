@@ -610,6 +610,12 @@ jobs:
             --site site --origin site --pointer-targets site \
             --cache "${RUNNER_TEMP:?}/served-trees"
 
+      - name: Validate the tree about to be uploaded (blocktracer_validate)
+        # Runs over `site/` after its last change (the stamp above) and before
+        # `Deploy to Cloudflare Pages` uploads it. A conformance error fails the job here,
+        # before any upload.
+        run: nix develop .#ci --command just validate-release site
+
       - name: Deploy to Cloudflare Pages
         id: deploy
         # The self-hosted runners are Nix runners with no preinstalled
