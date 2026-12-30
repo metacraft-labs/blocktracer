@@ -2351,3 +2351,156 @@ suite "a source bundle's bytes hash to the id its pointer names":
     writeFile(outDir / bundleRel, readFile(outDir / bundleRel) & " ")
     let errs = validateTree(outDir)
     check errs.anyIt(pointerRel in it and ("not to its sourceBundleId " & id) in it)
+
+suite "pointer targets — a tree whose chain pointers name generations held elsewhere":
+  # A tree rendered over another deployment's data carries its own pages and the
+  # chain pointers it publishes, while the generations those pointers name, and
+  # the data plane under them, are already in the bucket and are read from a
+  # staged copy of it. `validateTree(site, live)` resolves data-plane objects
+  # absent from `site` against `live`, and must check them exactly as if they
+  # were in `site`.
+  #
+  # The shape is built from one demo tree: `live` is a full copy, and `site` is a
+  # copy with every generation (`d/<chain>/g/`) and every container (`t/`)
+  # removed, so those can only be found in `live`.
+  proc splitTree(name: string): tuple[full, site, live: string] =
+    result.full = tmp(name & "-full")
+    discard generate(DemoConfig(outDir: result.full, seed: "pointer-targets",
+                                traceFixturePath: fixture, traceSourcesDir: sourcesDir))
+    result.site = tmp(name & "-site")
+    result.live = tmp(name & "-live")
+    copyDir(result.full, result.site)
+    copyDir(result.full, result.live)
+    for kind, chainDir in walkDir(result.site / "d"):
+      if kind == pcDir: removeDir(chainDir / "g")
+    removeDir(result.site / "t")
+
+  proc firstContainer(dir: string): string =
+    for p in walkDirRec(dir / "t"):
+      if p.extractFilename == "trace.ct": return p
+    ""
+
+  test "control: the whole tree validates, with and without a pointer-targets tree":
+    let t = splitTree("pt-control-full")
+    check validateTree(t.full).len == 0
+    check validateTree(t.full, t.live).len == 0
+    # The run the command line uses walks the same tree to the same findings,
+    # and counts the objects it read.
+    let run = validateTreeRun(t.full, progressEvery = 0)
+    check run.findings.len == 0
+    check run.objects > 0
+
+  test "control: without pointer targets the split tree fails as it always has":
+    let t = splitTree("pt-control-split")
+    check not dirExists(t.site / "d" / DemoChain / "g")
+    let errs = validateTree(t.site)
+    check errs.anyIt("dangling" in it and "root.json" in it)
+
+  test "a pointer whose generation lives only in the pointer-targets tree PASSES":
+    let t = splitTree("pt-good")
+    check not dirExists(t.site / "d" / DemoChain / "g")
+    check not dirExists(t.site / "t")
+    let errs = validateTree(t.site, t.live)
+    if errs.len > 0:
+      for e in errs: echo "  ERR ", e
+    check errs.len == 0
+
+  test "a pointer to a generation neither tree holds FAILS":
+    let t = splitTree("pt-dangling")
+    let ptrPath = t.site / "d" / DemoChain / "current.json"
+    var cur = parseFile(ptrPath)
+    cur["generation"] = %"gen-that-was-never-published"
+    writeJsonNl(ptrPath, cur)
+    let errs = validateTree(t.site, t.live)
+    check errs.anyIt("gen-that-was-never-published" in it and "dangling" in it)
+
+  test "a corrupted object resolved from the pointer-targets tree FAILS (hash mismatch)":
+    let t = splitTree("pt-corrupt")
+    check validateTree(t.site, t.live).len == 0     # the same split, intact, passes
+    let ct = firstContainer(t.live)
+    check ct.len > 0
+    let f = open(ct, fmAppend)
+    f.write("\0")
+    f.close()
+    check firstContainer(t.site).len == 0           # so only `live` holds it
+    let errs = validateTree(t.site, t.live)
+    if errs.len == 0: echo "  no finding after corrupting ", ct
+    check errs.anyIt("container." in it and "does not match" in it)
+
+  test "the pointer-targets tree cannot stand in for the tree's own pages":
+    let t = splitTree("pt-pages")
+    removeFile(t.site / "index.html")
+    check fileExists(t.live / "index.html")
+    let errs = validateTree(t.site, t.live)
+    check errs.anyIt(it.startsWith("index.html"))
+
+  test "a pointer-targets tree that does not exist FAILS":
+    let t = splitTree("pt-absent")
+    let errs = validateTree(t.site, t.live & "-absent")
+    check errs.anyIt("does not exist" in it)
+
+
+suite "pointer targets: a path in both trees is judged from the tree under test":
+  # `pathOf`'s invariant: a data-plane path the tree under test carries is read from
+  # it, whatever the pointer-targets tree holds at the same path, and the walk over
+  # `/src` lists both trees, so a path only the pointer-targets tree holds is still
+  # judged. The two trees here carry the same demo `/src`; each arm makes one copy
+  # of one bundle disagree with the other.
+  proc twoTrees(name: string): tuple[site, live: string] =
+    let full = tmp(name & "-full")
+    discard generate(DemoConfig(outDir: full, seed: "both-trees",
+                                traceFixturePath: fixture, traceSourcesDir: sourcesDir))
+    result.site = tmp(name & "-site")
+    result.live = tmp(name & "-live")
+    copyDir(full, result.site)
+    copyDir(full, result.live)
+    for kind, chainDir in walkDir(result.site / "d"):
+      if kind == pcDir: removeDir(chainDir / "g")
+    removeDir(result.site / "t")
+
+  proc aBundle(dir: string): string =
+    ## A published bundle object, tree-relative, chosen deterministically.
+    var all: seq[string]
+    for p in walkDirRec(dir / "src"):
+      if p.endsWith(".json") and p.extractFilename != "current.json":
+        all.add p.relativePath(dir)
+    all.sort()
+    doAssert all.len > 0, "the demo tree publishes no source bundle"
+    all[0]
+
+  test "site good and pointer-targets copy corrupt: passes, judged from the site":
+    let t = twoTrees("both-live-corrupt")
+    let rel = aBundle(t.site)
+    writeFile(t.live / rel, "{ not json")
+    let errs = validateTree(t.site, t.live)
+    for e in errs: echo "  ERR ", e
+    check errs.len == 0
+
+  test "site corrupt and pointer-targets copy good: fails":
+    let t = twoTrees("both-site-corrupt")
+    let rel = aBundle(t.site)
+    writeFile(t.site / rel, "{ not json")
+    let errs = validateTree(t.site, t.live)
+    check errs.anyIt(rel in it and "invalid JSON" in it)
+
+  test "a path only the pointer-targets tree holds is still judged":
+    let t = twoTrees("both-live-only")
+    let rel = aBundle(t.site)
+    let extra = rel.parentDir / "0000000000000000000000000000000000000000.json"
+    writeFile(t.live / extra, "{ not json")
+    check not fileExists(t.site / extra)
+    check validateTree(t.site, t.live).anyIt(extra in it and "invalid JSON" in it)
+
+  test "a path in both trees is listed once":
+    # Each object read is counted. The split tree over its pointer targets reads
+    # exactly what the whole tree reads alone; listing `/src` in both trees without
+    # judging each path once would read every bundle and pointer a second time.
+    let t = twoTrees("both-once")
+    let full = tmp("both-once-whole")
+    copyDir(t.live, full)
+    let whole = validateTreeRun(full, progressEvery = 0)
+    let split = validateTreeRun(t.site, t.live, progressEvery = 0)
+    check whole.findings.len == 0
+    check split.findings.len == 0
+    check whole.objects > 0
+    check split.objects == whole.objects

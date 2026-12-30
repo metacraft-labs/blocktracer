@@ -1,22 +1,62 @@
 ## `blocktracer-validate` — run the conformance validator over a static tree (M5b).
 ##
 ## Usage:
-##   blocktracer-validate PATH
+##   blocktracer-validate PATH [--pointer-targets DIR]
 ##
-## Exits 0 when the tree conforms to the supported contract version, non-zero with
-## a list of conformance errors otherwise. Both the demo generator (M5c) and the
-## real pipeline (M7 + M10) run this in CI.
+## Exits 0 when the tree conforms to the supported contract version, 1 with a
+## list of conformance errors otherwise, and 2 on a usage error. Both the demo
+## generator (M5c) and the real pipeline (M7 + M10) run this in CI.
+##
+## `--pointer-targets DIR` names a second, read-only tree that the data plane
+## (`d/`, `idx/`, `t/`, `src/`) may be resolved against when PATH does not carry
+## an object: the case of a tree rendered over another deployment's data, whose
+## chain pointers name generations that are already published. Every object
+## found there is checked exactly as if it were under PATH, and an object found
+## in neither tree is a failure. It has no default: without it, every object
+## must be under PATH.
 
-import std/os
+import std/[os, strutils, times]
 import blocktracer/validator
 import blocktracer/contract/version
 
+const Usage = "usage: blocktracer-validate PATH [--pointer-targets DIR]"
+
 proc main() =
-  if paramCount() < 1:
-    stderr.writeLine "usage: blocktracer-validate PATH"
+  # Hand-parsed rather than through `parseopt`, so the one option is accepted
+  # only in its explicit two-word form with a value, and anything else is a
+  # usage error rather than a positional argument read as a path.
+  var root = ""
+  var pointerTargets = ""
+  var i = 1
+  while i <= paramCount():
+    let a = paramStr(i)
+    if a == "--pointer-targets":
+      if i == paramCount() or pointerTargets.len > 0:
+        stderr.writeLine Usage
+        quit 2
+      pointerTargets = paramStr(i + 1)
+      if pointerTargets.len == 0 or not dirExists(pointerTargets):
+        stderr.writeLine "--pointer-targets: not a directory: " & pointerTargets
+        quit 2
+      i += 2
+    elif a.startsWith("-") or root.len > 0:
+      stderr.writeLine Usage
+      quit 2
+    else:
+      root = a
+      i += 1
+  if root.len == 0:
+    stderr.writeLine Usage
     quit 2
-  let root = paramStr(1)
-  let rep = validateTreeReport(root)
+  if pointerTargets.len > 0:
+    echo "pointer targets: data-plane objects absent from " & root &
+      " are read from " & pointerTargets
+  # Progress goes to stderr, every 50,000 objects and once at the end, so the
+  # verdict lines and the exit codes below are unchanged.
+  let started = epochTime()
+  let rep = validateTreeRun(root, pointerTargets, progressEvery = 50_000)
+  stderr.writeLine "checked " & $rep.objects & " objects in " &
+    formatFloat(epochTime() - started, ffDecimal, 1) & " s"
   # ── WHAT WAS NOT LOOKED AT IS PRINTED AS LOUDLY AS WHAT WAS (CCP-6) ────────
   #
   # Printed BEFORE the verdict and on both paths, because a gap reported after an

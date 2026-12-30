@@ -1744,9 +1744,19 @@ noir-engine-dap-test: prepare-recordings
 demo-gen out="demo-site" seed="blocktracer-demo-0": prepare-recordings
     nim c -r --hints:off src/blocktracer_demo_gen.nim --out:{{out}} --seed:{{seed}}
 
-# Validate a static tree against the contract.
-validate dir="demo-site":
-    nim c -r --hints:off src/blocktracer_validate.nim {{dir}}
+# Validate a static tree against the contract. ARGS go to the validator, e.g.
+# `--pointer-targets DIR` (read src/blocktracer_validate.nim's header).
+validate dir="demo-site" *args: (_validate "" dir args)
+
+# The same check, with the validator built `-d:release`: the deploy workflows run it
+# over a whole site tree before uploading it. Both recipes are `_validate`, so they
+# run the identical check set over the identical arguments and differ only in the
+# compiler flag.
+validate-release dir *args: (_validate "-d:release" dir args)
+
+[private]
+_validate nimflags dir *args:
+    nim c -r --hints:off {{nimflags}} src/blocktracer_validate.nim {{dir}} {{args}}
 
 # Generate a demo tree and validate it (the M5c end-to-end check).
 demo: (demo-gen) (validate)

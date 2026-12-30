@@ -63,7 +63,24 @@ type
 
   Validator* = object
     root*: string                 ## filesystem path to the published tree root
+    pointerTargets*: string
+      ## A second, read-only tree that data-plane objects may be resolved
+      ## against when the tree at `root` does not carry them. Empty (the
+      ## default) means every object must be under `root`, as it always was.
+      ##
+      ## It exists for a tree rendered over another deployment's data: the
+      ## tree carries its own pages and the chain pointers it publishes, and
+      ## the generations those pointers name live in a staged copy of the
+      ## bucket they are already in. Lookup is `root` first, then this tree,
+      ## and only for the data-plane prefixes in `PointerTargetPrefixes`. An
+      ## object found here goes through exactly the same checks as one found
+      ## under `root`; an object found in neither is reported as missing.
     findings*: seq[ValidationFinding]
+    objectsRead*: int
+      ## Files the walk read (JSON objects, byte objects, containers).
+    progressEvery*: int
+      ## When positive, a `checked N objects` line goes to stderr every
+      ## `progressEvery` objects read. Zero (the default) prints nothing.
     notMeasured*: seq[ValidationFinding]
       ## ── THE THIRD STATE, AND IT IS NOT A FINDING AND NOT A PASS (CCP-6) ───
       ##
@@ -158,13 +175,67 @@ proc findingFile*(f: ValidationFinding): string =
   if '/' in f.context: return f.context
   ""
 
+const PointerTargetPrefixes = ["d", "idx", "t", "src"]
+  ## The data-plane prefixes `Validator.pointerTargets` may stand in for. Pages,
+  ## assets and the registry are the tree's own and are always read from `root`.
+
+proc resolvePath(root, pointerTargets, rel: string): string =
+  ## Where the tree-relative object `rel` is read from: `root / rel` when it is
+  ## there, otherwise `pointerTargets / rel` when that tree is given, `rel` is
+  ## under a data-plane prefix and the object is there. When neither holds it,
+  ## `root / rel`, so a missing object is reported against the tree under test.
+  ##
+  ## THE ONE LOOKUP. Every read of a data-plane object in this module goes through
+  ## it, by `pathOf` or by `treeReader`, so the walk, the source-display checks
+  ## and the display decision all see the same file for the same path.
+  result = root / rel
+  if pointerTargets.len == 0 or fileExists(result): return
+  # Only a plain relative path under a data-plane prefix is looked up there: a
+  # path with an empty, `.` or `..` segment is read from the tree under test alone.
+  let segments = rel.split({DirSep, AltSep})
+  if segments[0] notin PointerTargetPrefixes: return
+  for s in segments:
+    if s in ["", ".", ".."]: return
+  let there = pointerTargets / rel
+  if fileExists(there): result = there
+
+proc pathOf(v: Validator, rel: string): string =
+  ## `resolvePath` for the tree this validator walks.
+  ##
+  ## THE INVARIANT FOR A PATH PRESENT IN BOTH TREES: it is read, and so judged,
+  ## from the tree under test only; the pointer-targets copy is never read for it.
+  ## The tree under test is what is uploaded, so its copy is the one that will be
+  ## served. Walks that list the data plane (`checkEveryPublishedBundle`) list BOTH
+  ## trees, so a path only the pointer-targets tree holds is still seen and judged.
+  resolvePath(v.root, v.pointerTargets, rel)
+
+proc treeReader(v: Validator): PublishedRead =
+  ## A `display_decision.PublishedRead` over the tree this validator walks, resolved
+  ## through `resolvePath`, so the display decision reads the objects the walk reads.
+  ## Its answers are `display_decision.fileReader`'s, over the same lookup.
+  let root = v.root
+  let pointerTargets = v.pointerTargets
+  result = proc (rel: string): tuple[found: bool, node: JsonNode, error: string] =
+    let p = resolvePath(root, pointerTargets, rel)
+    if not fileExists(p): return (false, nil, "")
+    try: return (true, parseJson(readFile(p)), "")
+    except CatchableError as e: return (true, nil, p & ": " & e.msg)
+
+proc countObject(v: var Validator) =
+  ## One more object read. The only cost per object is the counter; a line is
+  ## written only every `progressEvery` objects.
+  inc v.objectsRead
+  if v.progressEvery > 0 and v.objectsRead mod v.progressEvery == 0:
+    stderr.writeLine "checked " & $v.objectsRead & " objects"
+
 proc loadJson(v: var Validator, rel: string): JsonNode =
   ## Load a tree-relative file, recording it as reached (walkability).
-  let p = v.root / rel
+  let p = v.pathOf(rel)
   v.visited.incl rel
   if not fileExists(p):
     v.err(rel, "dangling reference — file does not exist")
     return nil
+  v.countObject()
   try:
     result = parseFile(p)
   except CatchableError as e:
@@ -240,7 +311,7 @@ proc judgeBundle(v: var Validator, bundleRel, chain: string, bundle: JsonNode) =
 proc readIfPresent(v: Validator, rel: string): JsonNode =
   ## A published object, or nil when it is absent or unreadable. For the class
   ## decision, where absence is an answer and not a finding.
-  let p = v.root / rel
+  let p = v.pathOf(rel)
   if not fileExists(p): return nil
   try: parseJson(readFile(p)) except CatchableError: nil
 
@@ -267,7 +338,7 @@ proc publishedDecisionId(v: var Validator, chain: string,
   ## the client derives the address with (`display_decision.decisionFromPointers`).
   ## `""` with a finding when the pointers cannot form one.
   let d = decisionFromPointers(chain, codeHashes, v.chainInScope(chain),
-                               chain in v.syntheticChains, fileReader([v.root]))
+                               chain in v.syntheticChains, v.treeReader())
   if d.error.len > 0:
     v.err("src/" & chain, "the source pointers of a transaction's classes cannot " &
           "form a display decision: " & d.error)
@@ -333,7 +404,7 @@ proc checkPublishedPositionsAndFrames(v: var Validator, dir, chain: string,
   # THE FRAMES, read once: they attribute both the steps and themselves.
   let crel = dir / "calltrace.json"
   var frames: JsonNode = nil
-  if fileExists(v.root / crel):
+  if fileExists(v.pathOf(crel)):
     let cf = v.loadJson(crel)
     frames = (if cf == nil: nil else: cf{"frame"})
   var spans: seq[FrameSpan]
@@ -351,7 +422,7 @@ proc checkPublishedPositionsAndFrames(v: var Validator, dir, chain: string,
     shownFiles[cls] = files
     for path, content in files: allFiles[path] = content
   let prel = dir / "positions.json"
-  if fileExists(v.root / prel):
+  if fileExists(v.pathOf(prel)):
     let pos = v.loadJson(prel)
     if pos != nil:
       if bundleCount == 0:
@@ -392,44 +463,54 @@ proc checkEveryPublishedBundle(v: var Validator) =
   ## `current.json` pointer and through the address code page
   ## (`client/src/reader.nim` `sourceBundleAt`), so a tree that still carries one the
   ## rule refuses is refused, whoever wrote it.
-  let srcRoot = v.root / "src"
-  if not dirExists(srcRoot): return
-  for chainDir in walkDir(srcRoot):
-    if chainDir.kind != pcDir: continue
-    let chain = extractFilename(chainDir.path)
-    for classDir in walkDir(chainDir.path):
-      if classDir.kind != pcDir: continue
-      for f in walkDir(classDir.path):
-        if f.kind != pcFile or not f.path.endsWith(".json"): continue
-        let rel = relativePath(f.path, v.root).replace('\\', '/')
-        if extractFilename(f.path) == "current.json":
-          # EVERY POINTER NAMES A PUBLISHED BUNDLE. A pointer is read for the
-          # display decision of every transaction that ran the class
-          # (Trace-Artifacts.md §2.1a), not only through a manifest, so a dangling
-          # one is a finding wherever it is.
-          #
-          # AND EVERY POINTER IS ONE A READER CAN ACT ON (`readSourcePointer`): a
-          # withdrawal, or one bundle named by both its id and its path. Any other
-          # pointer is refused by name, wherever it is, because every reader takes
-          # it as admitting nothing and the ingest refuses to address a trace by it.
-          let cur = v.loadJson(rel)
-          if cur == nil: continue
-          let p = readSourcePointer(cur, chain, extractFilename(classDir.path))
-          case p.kind
-          of pkRefused: v.err(rel, p.why)
-          of pkNames:
-            if not fileExists(v.root / p.bundle):
-              v.err(rel, "pointer references a missing bundle: " & p.bundle)
-            else:
-              # THE BUNDLE IS THE BYTES ITS ID NAMES, on every chain (SEC-962).
-              let why = bundleBytesWhyNot(p.sourceBundleId, readFile(v.root / p.bundle),
-                                          p.bundle)
-              if why.len > 0: v.err(rel, why)
-          of pkWithheld, pkAbsent: discard
-          continue
-        let bundle = v.loadJson(rel)
-        if bundle == nil: continue
-        v.judgeBundle(rel, chain, bundle)
+  ##
+  ## With a pointer-targets tree, `/src` is listed in BOTH trees and each path is
+  ## judged once, read through `pathOf` like every other object: the set of bundles
+  ## judged is the set a reader of the deployed bucket can reach. A path in both
+  ## trees is judged from the tree under test's copy only (`pathOf`'s invariant),
+  ## and a path only the pointer-targets tree holds is still listed, so nothing
+  ## there goes unseen.
+  var seen = initHashSet[string]()
+  for base in [v.root, v.pointerTargets]:
+    if base.len == 0 or not dirExists(base / "src"): continue
+    for chainDir in walkDir(base / "src"):
+      if chainDir.kind != pcDir: continue
+      let chain = extractFilename(chainDir.path)
+      for classDir in walkDir(chainDir.path):
+        if classDir.kind != pcDir: continue
+        for f in walkDir(classDir.path):
+          if f.kind != pcFile or not f.path.endsWith(".json"): continue
+          let rel = relativePath(f.path, base).replace('\\', '/')
+          if rel in seen: continue
+          seen.incl rel
+          if extractFilename(f.path) == "current.json":
+            # EVERY POINTER NAMES A PUBLISHED BUNDLE. A pointer is read for the
+            # display decision of every transaction that ran the class
+            # (Trace-Artifacts.md §2.1a), not only through a manifest, so a dangling
+            # one is a finding wherever it is.
+            #
+            # AND EVERY POINTER IS ONE A READER CAN ACT ON (`readSourcePointer`): a
+            # withdrawal, or one bundle named by both its id and its path. Any other
+            # pointer is refused by name, wherever it is, because every reader takes
+            # it as admitting nothing and the ingest refuses to address a trace by it.
+            let cur = v.loadJson(rel)
+            if cur == nil: continue
+            let p = readSourcePointer(cur, chain, extractFilename(classDir.path))
+            case p.kind
+            of pkRefused: v.err(rel, p.why)
+            of pkNames:
+              if not fileExists(v.pathOf(p.bundle)):
+                v.err(rel, "pointer references a missing bundle: " & p.bundle)
+              else:
+                # THE BUNDLE IS THE BYTES ITS ID NAMES, on every chain.
+                let why = bundleBytesWhyNot(p.sourceBundleId, readFile(v.pathOf(p.bundle)),
+                                            p.bundle)
+                if why.len > 0: v.err(rel, why)
+            of pkWithheld, pkAbsent: discard
+            continue
+          let bundle = v.loadJson(rel)
+          if bundle == nil: continue
+          v.judgeBundle(rel, chain, bundle)
 
 proc checkSourceBundles(v: var Validator, mrel, chain: string, m: JsonNode,
                         filesOf: var Table[string, Table[string, string]]) =
@@ -592,11 +673,12 @@ proc checkContainerAndManifest(v: var Validator, tid, txHash, chain,
   if "container" in m:
     let c = m["container"]
     let crel = dir / c{"file"}.getStr("trace.ct")
-    let cpath = v.root / crel
+    let cpath = v.pathOf(crel)
     v.visited.incl crel
     if not fileExists(cpath):
       v.err(mrel, "container file missing: " & crel)
     else:
+      v.countObject()
       let stored = readFile(cpath)
       let encField = c{"encoding"}.getStr("")
       let parsed = parseContainerEncoding(encField)
@@ -678,7 +760,7 @@ proc checkContainerAndManifest(v: var Validator, tid, txHash, chain,
   # this particular recording; only the program counters say that, and they
   # still have to.
   let irel = dir / "instructions.json"
-  if fileExists(v.root / irel):
+  if fileExists(v.pathOf(irel)):
     let ins = v.loadJson(irel)
     if ins != nil:
       let declaredVm = v.profileFor(chain).vm
@@ -924,7 +1006,7 @@ proc checkExecTrace(v: var Validator, ctx: string, t: JsonNode,
       rec{"build"}.getStr, prof{"hash"}.getStr, reg{"traceSchema"}.getStr, decision)
     let tsh = traceShards(tid)
     let tdir = "t" / tsh.a / tsh.b / tid
-    if not fileExists(v.root / tdir / "manifest.json"):
+    if not fileExists(v.pathOf(tdir / "manifest.json")):
       var pointers: seq[string]
       for cls in decisionHashes: pointers.add "src/" & chain & "/" & cls & "/current.json"
       let why =
@@ -1126,7 +1208,7 @@ proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
   let orel = "d" / chain / "ts" / version / sh / txHash & ".json"
   let ov = v.loadJson(orel)
   # A version of its own is the name of the record's bytes, so the two cannot disagree.
-  if ov != nil and version != tsv and version != ownVersionOf(readFile(v.root / orel)):
+  if ov != nil and version != tsv and version != ownVersionOf(readFile(v.pathOf(orel))):
     v.err(orel, "the record's version is not the name of its content")
   if version == tsv and addsReplay(ov):
     v.err(orel, "the record adds to the transaction's facts, and its state names no version for it")
@@ -1164,11 +1246,12 @@ proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
 # ---------------------------------------------------------------------------
 
 proc loadBytes(v: var Validator, rel: string): tuple[data: string, ok: bool] =
-  let p = v.root / rel
+  let p = v.pathOf(rel)
   v.visited.incl rel
   if not fileExists(p):
     v.err(rel, "declared in generation root but missing")
     return ("", false)
+  v.countObject()
   (readFile(p), true)
 
 proc checkEntryPage(v: var Validator, htmlRel, canonicalPath, robots,
@@ -1432,13 +1515,24 @@ proc checkGeneration(v: var Validator, chain, gen: string) =
   v.checkRenderLayer(chain, root)
   v.checkSearchIndices(chain, root)
 
-proc runValidation(root: string): Validator =
+proc runValidation(root: string, pointerTargets = "", progressEvery = 0): Validator =
   ## THE ONE WALK. Everything public below is this, read differently — which is
   ## the property `validateTree`'s own doc comment asks for ("ONE walk and one
   ## sentence per finding rather than two implementations that can drift"), and
   ## which adding a second entry point would have broken if it had copied the
   ## body instead of calling it.
-  result = Validator(root: root, visited: initHashSet[string]())
+  result = Validator(root: root, pointerTargets: pointerTargets,
+                     progressEvery: progressEvery,
+                     visited: initHashSet[string]())
+  # A pointer-targets tree that was asked for and is not there is a finding, not
+  # a silent fall back to `root` alone: the caller said the pointers' targets
+  # live there, so validating without it would report every one as dangling
+  # for the wrong reason, or, worse, find nothing to check.
+  if pointerTargets.len > 0 and not dirExists(pointerTargets):
+    result.findings.add ValidationFinding(
+      context: pointerTargets,
+      message: "the pointer-targets tree " & pointerTargets & " does not exist")
+    return
   let crel = "d"  # discover chains under /d
   if not dirExists(root / crel):
     # THE CONTEXT IS THE ROOT ITSELF, which is the file this finding is about as
@@ -1462,7 +1556,7 @@ proc runValidation(root: string): Validator =
   # declaration is known (`checkEveryPublishedBundle`).
   result.checkEveryPublishedBundle()
 
-proc validateTreeFindings*(root: string): seq[ValidationFinding] =
+proc validateTreeFindings*(root: string, pointerTargets = ""): seq[ValidationFinding] =
   ## Validate a published tree rooted at `root`. Returns the findings — empty
   ## means the tree conforms to contract version `ContractVersion`.
   ##
@@ -1472,17 +1566,20 @@ proc validateTreeFindings*(root: string): seq[ValidationFinding] =
   ## reference names a path that is not on disk, which is precisely the case a
   ## scan over "tokens that exist" cannot find, and it is the commonest finding
   ## this check produces.
-  runValidation(root).findings
+  ##
+  ## `pointerTargets`, when given, is a read-only tree the data plane may be
+  ## resolved against too; see `Validator.pointerTargets`.
+  runValidation(root, pointerTargets).findings
 
-proc validateTree*(root: string): seq[string] =
+proc validateTree*(root: string, pointerTargets = ""): seq[string] =
   ## Validate a published tree rooted at `root`. Returns the list of conformance
   ## errors — empty means the tree conforms to contract version `ContractVersion`.
   ##
   ## Defined as `validateTreeFindings` rendered, so there is ONE walk and one
   ## sentence per finding rather than two implementations that can drift.
-  for f in validateTreeFindings(root): result.add f.errorLine
+  for f in validateTreeFindings(root, pointerTargets): result.add f.errorLine
 
-proc validateTreeReport*(root: string):
+proc validateTreeReport*(root: string, pointerTargets = ""):
     tuple[findings, notMeasured: seq[ValidationFinding]] =
   ## `validateTreeFindings` PLUS the checks that could not be run and why.
   ##
@@ -1492,5 +1589,13 @@ proc validateTreeReport*(root: string):
   ## report what it did not look at — `blocktracer-validate` and
   ## `blocktracer-conformance` — and a check nobody reports as unrun is a check
   ## that silently became optional.
-  let v = runValidation(root)
+  let v = runValidation(root, pointerTargets)
   (v.findings, v.notMeasured)
+
+proc validateTreeRun*(root: string, pointerTargets = "", progressEvery = 0):
+    tuple[findings, notMeasured: seq[ValidationFinding], objects: int] =
+  ## `validateTreeReport` plus the number of objects the walk read, with an
+  ## optional `checked N objects` line on stderr every `progressEvery` objects.
+  ## The command-line validator uses it; the findings are the same walk's.
+  let v = runValidation(root, pointerTargets, progressEvery)
+  (v.findings, v.notMeasured, v.objectsRead)
