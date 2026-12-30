@@ -3273,6 +3273,16 @@ suite "issue 149 — the pre-flip confirmation prints what it compared":
 # refused. No mocks: the real generator, publisher, local object store and validator.
 # ---------------------------------------------------------------------------
 
+type UnreadableRootStore = ref object of LocalObjectStore
+  ## A store that does not answer for one key, through either read.
+  silent: string
+
+method fetch(s: UnreadableRootStore, key: string): tuple[data: string, outcome: FetchOutcome] =
+  if key == s.silent: ("", foUnreadable) else: procCall fetch(LocalObjectStore(s), key)
+
+method get(s: UnreadableRootStore, key: string): tuple[data: string, ok: bool] =
+  if key == s.silent: ("", false) else: procCall get(LocalObjectStore(s), key)
+
 suite "the accepted-generations record on the store":
   let tree1 = tmp("acc-tree1")
   let tree2 = tmp("acc-tree2")
@@ -3323,6 +3333,45 @@ suite "the accepted-generations record on the store":
     check not fileExists(d / acceptedPath(DemoChain))
     check parseFile(d / "d" / DemoChain / "current.json"){"acceptedHead"} == nil
 
+  test "a root only the store holds: read there, and refused when the store is silent":
+    # A tree rendered over a generation the store already holds carries no root of it.
+    let (d, _) = storeWith("acc-store-root", true, true)
+    let over = tmp("acc-tree-over")
+    copyDir(tree2, over)
+    let rootKey = rootPath(DemoChain, "2")
+    removeFile(over / rootKey)
+    # The source-display rule's own gate needs the root in the tree, so the chain is
+    # published here under a recorder that rule does not judge.
+    for t in [d, over]:
+      let reg = t / "registry" / "chains.v1.json"
+      var doc = parseFile(reg)
+      doc["chains"][DemoChain]["recorder"]["id"] = %"a-recorder-the-rule-does-not-judge"
+      writeFile(reg, doc.pretty & "\n")
+    check not chainJudgedBySourceDisplay(over, DemoChain)
+    let pointer = d / "d" / DemoChain / "current.json"
+    let before = readFile(pointer)
+    let head = parseJson(before){"acceptedHead"}.getStr
+    check head.len > 0
+    let silent = UnreadableRootStore(root: d, silent: rootKey)
+    let msg = refusal((discard publishTree(silent, over, accepting(tree2))))
+    check "the validation receipt cannot be compared with it" in msg
+    if "cannot be compared" notin msg: echo "  got: ", msg
+    check readFile(pointer) == before
+    # Control: the same tree over the store that answers publishes and keeps the head.
+    discard publishTree(newLocalObjectStore(d), over, accepting(tree2))
+    check parseFile(pointer){"acceptedHead"}.getStr == head
+    # A root neither the tree nor the store holds: nothing is appended, and the head of
+    # the record the store has stays on the pointer.
+    let (d1, _) = storeWith("acc-no-root", true, false)
+    removeFile(d1 / rootKey)
+    copyFile(d / "registry" / "chains.v1.json", d1 / "registry" / "chains.v1.json")
+    let recordKey = acceptedPath(DemoChain)
+    let record = readFile(d1 / recordKey)
+    let headOne = storedAccepted(newLocalObjectStore(d1), DemoChain).record.head
+    discard publishTree(newLocalObjectStore(d1), over, accepting(tree2))
+    check readFile(d1 / recordKey) == record
+    check parseFile(d1 / "d" / DemoChain / "current.json"){"acceptedHead"}.getStr == headOne
+
   test "an accepted root that was changed afterwards fails":
     let (d, _) = storeWith("acc-tampered-root", true, true)
     var root = parseFile(d / rootPath(DemoChain, "1"))
@@ -3339,7 +3388,7 @@ suite "the accepted-generations record on the store":
     var bad = AcceptedRecord(chain: DemoChain)
     bad.entries.add bad.nextEntry("1", MinArtifactSchemaVersion - 1, digestOf(d, "1"),
                                   ValidationRules)
-    check "below the schema floor" in refusal(discard appendAccepted(s, bad))
+    check "below the schema floor" in refusal((discard appendAccepted(s, bad)))
     writeFile(d / acceptedPath(DemoChain), serialize(bad))
     discard publishTree(s, tree2, accepting(tree2))
     check validateTree(d).anyIt("entries[1]" in it and "below the schema floor" in it)
@@ -3375,11 +3424,11 @@ suite "the accepted-generations record on the store":
     writeFile(t / acceptedPath(DemoChain), "{}")
     let s = newLocalObjectStore(tmp("acc-refuse-store"))
     check "is written only by the publisher" in
-      refusal(discard publishTree(s, t, defaultOptions()))
+      refusal((discard publishTree(s, t, defaultOptions())))
     var opts = accepting(tree1)
     opts.acceptReceipt["generations"][0]["rootSha256"] = %rootDigest("other bytes")
     let s2 = newLocalObjectStore(tmp("acc-refuse-store-2"))
-    check "is not the digest of" in refusal(discard publishTree(s2, tree1, opts))
+    check "is not the digest of" in refusal((discard publishTree(s2, tree1, opts)))
     check readSyncState(s2, DemoChain).present == false   # nothing flipped
     # A receipt entry that names no rule set, one it does not know, one below the
     # floor, one whose version differs from the root's, and one without a version:
@@ -3396,7 +3445,7 @@ suite "the accepted-generations record on the store":
       if value.kind == JNull: o.acceptReceipt["generations"][0].delete(member)
       else: o.acceptReceipt["generations"][0][member] = value
       let s3 = newLocalObjectStore(tmp("acc-refuse-store-r" & $i))
-      let msg = refusal(discard publishTree(s3, tree1, o))
+      let msg = refusal((discard publishTree(s3, tree1, o)))
       check phrase in msg
       if phrase notin msg: echo "  case ", i, ": ", msg
       check readSyncState(s3, DemoChain).present == false
@@ -3409,10 +3458,10 @@ suite "the accepted-generations record on the store":
     var older = rec
     older.entries.setLen(1)
     writeFile(d / acceptedPath(DemoChain), serialize(older))
-    check "cut back or replaced" in refusal(discard appendAccepted(s, rec))
+    check "cut back or replaced" in refusal((discard appendAccepted(s, rec)))
     # Removed while the pointer still records its head.
     removeFile(d / acceptedPath(DemoChain))
-    check "the record was removed" in refusal(discard appendAccepted(s, older))
+    check "the record was removed" in refusal((discard appendAccepted(s, older)))
     check not fileExists(d / acceptedPath(DemoChain))
 
   test "an acceptedHead the tree's own current.json carries is not passed through":

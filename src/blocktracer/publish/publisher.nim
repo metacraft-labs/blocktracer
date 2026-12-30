@@ -2550,8 +2550,14 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
         rootBytes = readFile(treeDir / rootKey)
         haveRoot = true
       else:
-        let (d, ok) = store.get(rootKey)
-        if ok: (rootBytes, haveRoot) = (d, true)
+        let (d, outcome) = store.fetch(rootKey)
+        case outcome
+        of foFound: (rootBytes, haveRoot) = (d, true)
+        of foAbsent: discard
+        of foUnreadable:
+          raise newException(PublishError, "cannot read " & rootKey & ": the store did " &
+            "not answer, so the validation receipt cannot be compared with it; refusing " &
+            "to flip " & chain & " to generation '" & gen & "'")
       if haveRoot and rootDigest(rootBytes) != r{"rootSha256"}.getStr:
         raise newException(PublishError, "the validation receipt's root digest for " &
           chain & " generation '" & gen & "' is not the digest of " & rootKey &
@@ -2573,11 +2579,13 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
         if why.len > 0:
           raise newException(PublishError, "the validation receipt's entry for " &
             chain & " " & why & "; refusing to accept it")
-      let (_, present, _) = storedAccepted(store, chain)
+      let (stored, present, _) = storedAccepted(store, chain)
       if not haveRoot:
         # A tree rendered over a generation that is neither in the tree nor in this
         # store (a dry run into an empty local store): there is no root to bind the
-        # receipt to, so nothing is appended. Accepting less is the safe direction.
+        # receipt to, so nothing is appended. Accepting less is the safe direction. A
+        # record that exists keeps its head on the pointer.
+        if present: acceptedHeadNow = stored.head
         if opts.progress:
           stderr.writeLine "  " & chain & ": " & rootKey & " is neither in the tree " &
             "nor in the store; generation '" & gen & "' is not appended"
