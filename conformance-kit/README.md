@@ -35,8 +35,10 @@ three checks are chained rather than described:
 blocktracer-conformance --snapshot path/to/my-snapshot
 ```
 
-It exits `0` when all three are clean, `1` when any refuses, and `2` when there is
-no snapshot tree at the path you gave — a run with no fixture is **not** a pass.
+It exits `0` when all three are clean, `1` when any refuses, `2` when there is
+no snapshot tree at the path you gave — a run with no fixture is **not** a pass —
+and `3` when nothing refused but a check could not be run (NOT MEASURED), which is
+not a pass either.
 
 It reaches no network, needs no checkout and needs no Nim toolchain: the contract
 is compiled into the binary, and every file it opens is under the directory you
@@ -71,7 +73,11 @@ misbehaving:
   is to negotiate or to decompress. If `brotli` is not on your `PATH` the kit
   still verifies the object at rest exactly — by length and hash — and reports the
   raw-container figures as **NOT MEASURED** with the reason, which is never
-  counted as a pass.
+  counted as a pass: `blocktracer-conformance` and `blocktracer-validate` exit
+  `3` in that case (`0` conforms with every check run, `1` conformance errors,
+  `2` a usage error), so a script that acts only on success does not act on it.
+  A `brotli` that is on your `PATH` and refuses the bytes is a conformance error
+  naming the object, not a gap.
 
 ### Where the decompressor is, and why that is not an implementation detail
 

@@ -3,9 +3,17 @@
 ## Usage:
 ##   blocktracer-validate PATH [--pointer-targets DIR]
 ##
-## Exits 0 when the tree conforms to the supported contract version, 1 with a
-## list of conformance errors otherwise, and 2 on a usage error. Both the demo
-## generator (M5c) and the real pipeline (M7 + M10) run this in CI.
+## Exit status (`validator.ExitConforms` and its siblings):
+##
+## * 0 — the tree conforms to the supported contract version and every check ran;
+## * 1 — conformance errors, listed on stderr;
+## * 2 — a usage error;
+## * 3 — no conformance error, and at least one check could NOT be run (NOT
+##   MEASURED, listed on stderr), so the tree is not reported as conforming.
+##
+## Any non-zero status refuses the tree: the deploy paths run this over the tree
+## they are about to upload and upload only on 0. Both the demo generator (M5c)
+## and the real pipeline (M7 + M10) run this in CI.
 ##
 ## `--pointer-targets DIR` names a second, read-only tree that the data plane
 ## (`d/`, `idx/`, `t/`, `src/`) may be resolved against when PATH does not carry
@@ -33,21 +41,21 @@ proc main() =
     if a == "--pointer-targets":
       if i == paramCount() or pointerTargets.len > 0:
         stderr.writeLine Usage
-        quit 2
+        quit ExitUsage
       pointerTargets = paramStr(i + 1)
       if pointerTargets.len == 0 or not dirExists(pointerTargets):
         stderr.writeLine "--pointer-targets: not a directory: " & pointerTargets
-        quit 2
+        quit ExitUsage
       i += 2
     elif a.startsWith("-") or root.len > 0:
       stderr.writeLine Usage
-      quit 2
+      quit ExitUsage
     else:
       root = a
       i += 1
   if root.len == 0:
     stderr.writeLine Usage
-    quit 2
+    quit ExitUsage
   if pointerTargets.len > 0:
     echo "pointer targets: data-plane objects absent from " & root &
       " are read from " & pointerTargets
@@ -59,22 +67,30 @@ proc main() =
     formatFloat(epochTime() - started, ffDecimal, 1) & " s"
   # ── WHAT WAS NOT LOOKED AT IS PRINTED AS LOUDLY AS WHAT WAS (CCP-6) ────────
   #
-  # Printed BEFORE the verdict and on both paths, because a gap reported after an
-  # "OK" is a gap nobody reads. It is not an error: its occupant today is the raw
-  # container figures behind a pre-compressed object with no `brotli` on PATH, and
-  # the remedy is to supply a decoder or to fetch with negotiation — never to
-  # change the tree. The object AT REST was still verified exactly.
+  # Printed BEFORE the verdict and on both paths. It is not a finding about the
+  # tree: its occupant today is the raw container figures behind a pre-compressed
+  # object that could not be decoded (no `brotli` on PATH, or `brotli` refusing the
+  # bytes), and the object AT REST was still verified exactly. But it is not a pass
+  # either, so with no finding the command exits `ExitNotMeasured` rather than 0
+  # (FAIL CLOSED): a caller that uploads on success must not upload a tree with a
+  # check outstanding.
   if rep.notMeasured.len > 0:
     stderr.writeLine "NOT MEASURED: " & $rep.notMeasured.len &
       " check(s) could not be run. They are not counted as passed:"
     for f in rep.notMeasured:
       stderr.writeLine "  ? " & f.errorLine
-  if rep.findings.len == 0:
+  let code = validateExitCode(rep.findings, rep.notMeasured)
+  case code
+  of ExitConforms:
     echo "OK: tree at " & root & " conforms to contract version " & $ContractVersion
-    quit 0
-  stderr.writeLine "FAIL: " & $rep.findings.len & " conformance error(s):"
-  for f in rep.findings:
-    stderr.writeLine "  - " & f.errorLine
-  quit 1
+  of ExitNotMeasured:
+    stderr.writeLine "NOT VERIFIED: tree at " & root & " has no conformance error, " &
+      "and " & $rep.notMeasured.len & " check(s) above could not be run. Supply " &
+      "what each one names and run the validator again."
+  else:
+    stderr.writeLine "FAIL: " & $rep.findings.len & " conformance error(s):"
+    for f in rep.findings:
+      stderr.writeLine "  - " & f.errorLine
+  quit code
 
 main()

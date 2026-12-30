@@ -18,7 +18,7 @@
 ## It performs no cryptographic provenance check — v1 has none
 ## (Trace-Artifacts.md §8) — and it recomputes container hashes only structurally.
 
-import std/[json, os, strutils, sets, tables]
+import std/[algorithm, json, os, strutils, sets, tables]
 import ./contract/[model, version, ids, searchidx, entrypage, chain_profile, trace_record]
 import ./publish/encoding
 import ./chain/refusal_reasons
@@ -722,7 +722,16 @@ proc checkContainerAndManifest(v: var Validator, tid, txHash, chain,
         else:
           # ── AND THE RAW FIGURES, WHEN A DECODER IS IN REACH ───────────────
           let dec = decodeContainer(stored, parsed.enc)
-          if not dec.ok:
+          if not dec.ok and dec.why != brotliAbsentReason():
+            # CRR-3's second row: the decoder is PRESENT and REFUSES the bytes. That is
+            # a statement about the object, not about the host, so it is a finding,
+            # and it names the object. Only an ABSENT decoder (below) leaves the
+            # check unrun.
+            v.err(mrel, "the object at " & crel & " declares Content-Encoding '" &
+                  $parsed.enc & "' and the decoder refused it (" & dec.why &
+                  "), so what is stored is not a '" & $parsed.enc & "' stream of a " &
+                  "container")
+          elif not dec.ok:
             # THE DIAGNOSIS FIRST, THE MISSING TOOL SECOND. The shared sentence says what
             # the bytes ARE, which is the half a reader has to have before the half about
             # a decoder means anything — and it ends with the remedy, so putting the tool
@@ -1515,6 +1524,131 @@ proc checkGeneration(v: var Validator, chain, gen: string) =
   v.checkRenderLayer(chain, root)
   v.checkSearchIndices(chain, root)
 
+# ── THE TREE'S OWN FILES, AS AN UPLOADER SEES THEM ──────────────────────────
+#
+# The uploaders upload every regular file under the tree (`publisher.enumerateTree`
+# walks regular files and does not follow a link), so one walk over the tree under
+# test, in the same terms, finds what the checks below hold to the contract:
+#
+# * a SYMBOLIC LINK is refused. The publisher skips one, so the bytes behind it are
+#   not uploaded while a check that followed it would have read them; and a link to
+#   a directory can make a walk that follows it endless. The walk does not follow
+#   one, and the finding names it;
+# * every `index.html` is an entry page, checked as before (`checkEntryPage`);
+# * any other HTML file is refused, except `404.html` at the root, the site's
+#   not-found page, which carries no island (`checkNotFoundPage`);
+# * a static host's control file at the root is refused, except `_headers`, which
+#   must be the Content-Encoding rules the local object store writes for files the
+#   tree holds (`checkHeadersFile`).
+#
+# The scope of the verdict is stated in `docs/data-contract.md` ("Scope"): every
+# file of an uploaded tree is to be judged before it is uploaded.
+
+const
+  NotFoundPage = "404.html"
+    ## The not-found page `static_export` writes at the root (SEO-And-Crawl-Budget.md
+    ## §5, class G0).
+  HostControlFiles = ["_headers", "_redirects", "_routes.json", "_worker.js"]
+    ## The names a static host reads at the root of an uploaded directory as its own
+    ## configuration rather than serving them (Cloudflare Pages:
+    ## https://developers.cloudflare.com/pages/configuration/headers/,
+    ## …/redirects/, …/functions/routing/, …/functions/advanced-mode/).
+
+proc isHtmlName(name: string): bool =
+  let ext = name.splitFile.ext.toLowerAscii
+  ext in [".html", ".htm"]
+
+proc checkHeadersFile(v: var Validator, rel: string) =
+  ## A `_headers` file at the root: Cloudflare Pages' format, a path at column zero
+  ## followed by indented `Name: value` lines
+  ## (https://developers.cloudflare.com/pages/configuration/headers/). The one
+  ## producer of this file (`LocalObjectStore.putMany`) writes a `Content-Encoding`
+  ## rule per pre-compressed object, so that is all one may hold: each path names a
+  ## regular file the tree carries, with no placeholder or splat, and each header is
+  ## `Content-Encoding` with an encoding this build implements. It checks the rules'
+  ## shape and targets, not that each rule's encoding is the one the file is stored in.
+  let (body, ok) = v.loadBytes(rel)
+  if not ok: return
+  var path = ""
+  var n = 0
+  for line in body.splitLines:
+    inc n
+    let at = rel & ":" & $n
+    if line.strip.len == 0 or line.strip.startsWith("#"): continue
+    if line[0] notin {' ', '\t'}:
+      path = line.strip
+      let target = path.strip(leading = true, trailing = false, chars = {'/'})
+      # A path that leaves the tree (`..`, a second leading slash, a backslash) or
+      # walks a link is refused before any lookup, so the check never reads outside
+      # the tree to decide that a rule names "a file in it".
+      var badSeg = false
+      for seg in target.split('/'):
+        if seg.len == 0 or seg == "." or seg == "..": badSeg = true
+      if not path.startsWith("/") or '*' in path or ':' in path or '\\' in path or
+         target.len == 0 or target.startsWith("/") or
+         badSeg or
+         not fileExists(v.root / target) or symlinkExists(v.root / target):
+        v.err(at, "the rule's path '" & path & "' names no file in the tree")
+      continue
+    if path.len == 0:
+      v.err(at, "a header line with no path before it")
+      continue
+    let colon = line.find(':')
+    let name = (if colon < 0: line.strip else: line[0 ..< colon].strip)
+    let value = (if colon < 0: "" else: line[colon + 1 .. ^1].strip)
+    if name.toLowerAscii != "content-encoding":
+      v.err(at, "sets '" & name & "'; a _headers rule here sets Content-Encoding only")
+      continue
+    let enc = parseContainerEncoding(value)
+    if not enc.ok or value.len == 0:
+      v.err(at, "Content-Encoding '" & value & "' is not an encoding this build " &
+            "implements")
+
+proc checkNotFoundPage(v: var Validator, rel: string) =
+  ## The root `404.html`. It is no entity's page, so it inlines no data: the island's
+  ## id may not occur in it at all (`islandTokenAt`, the reserved-word reading).
+  let (html, ok) = v.loadBytes(rel)
+  if not ok: return
+  if islandTokenAt(html) >= 0:
+    v.err(rel, "carries the #bt-data island's id, and the not-found page inlines no data")
+
+proc treePages(v: var Validator): seq[string] =
+  ## One walk over the tree under test, in the uploader's terms (see above). Returns
+  ## the `index.html` pages, sorted; records every other finding on the way. The
+  ## pages themselves are checked where their entities are walked (`checkEntryPage`).
+  if not dirExists(v.root): return
+  var workerReported = false
+  for rel0 in walkDirRec(v.root, yieldFilter = {pcFile, pcLinkToFile, pcLinkToDir},
+                         followFilter = {pcDir}, relative = true):
+    let rel = rel0.replace('\\', '/')
+    let parts = rel.split('/')
+    if symlinkExists(v.root / rel):
+      v.err(rel, "is a symbolic link; the tree is uploaded as regular files and a " &
+            "link is not one, so it is refused rather than followed")
+      continue
+    if parts[0] == "_worker.js":
+      if not workerReported:
+        workerReported = true
+        v.err("_worker.js", "is a static host's control file, not content; the tree " &
+              "carries no control file but _headers")
+      continue
+    if parts.len == 1 and parts[0] in HostControlFiles:
+      if parts[0] == "_headers": v.checkHeadersFile(rel)
+      else:
+        v.err(rel, "is a static host's control file, not content; the tree carries " &
+              "no control file but _headers")
+      continue
+    let name = parts[^1]
+    if name == "index.html":
+      result.add rel
+    elif rel == NotFoundPage:
+      v.checkNotFoundPage(rel)
+    elif isHtmlName(name):
+      v.err(rel, "is an HTML file and not a page: the explorer's pages are " &
+            "index.html at a route's path and 404.html at the root")
+  result.sort()
+
+
 proc runValidation(root: string, pointerTargets = "", progressEvery = 0): Validator =
   ## THE ONE WALK. Everything public below is this, read differently — which is
   ## the property `validateTree`'s own doc comment asks for ("ONE walk and one
@@ -1555,6 +1689,9 @@ proc runValidation(root: string, pointerTargets = "", progressEvery = 0): Valida
   # Every published source bundle, after every generation, so each chain's synthetic
   # declaration is known (`checkEveryPublishedBundle`).
   result.checkEveryPublishedBundle()
+  # The tree's own files, as an uploader sees them: a link, a stray HTML file or a
+  # host control file is a finding (`treePages`).
+  discard result.treePages()
 
 proc validateTreeFindings*(root: string, pointerTargets = ""): seq[ValidationFinding] =
   ## Validate a published tree rooted at `root`. Returns the findings — empty
@@ -1591,6 +1728,33 @@ proc validateTreeReport*(root: string, pointerTargets = ""):
   ## that silently became optional.
   let v = runValidation(root, pointerTargets)
   (v.findings, v.notMeasured)
+
+const
+  ExitConforms* = 0
+    ## `blocktracer-validate`'s exit status when the tree conforms and every check ran.
+  ExitFindings* = 1
+    ## ... when the tree has at least one conformance finding.
+  ExitUsage* = 2
+    ## ... on a usage error: no tree was read.
+  ExitNotMeasured* = 3
+    ## ... when the tree has no finding and at least one check could not be run
+    ## (`Validator.notMeasured`: today, a pre-compressed object with no decoder on
+    ## PATH; a decoder that is present and refuses the bytes is a finding). Such a tree is not reported as conforming: a
+    ## check that did not run is not a check that passed, and every caller that
+    ## gates an upload on this command reads any non-zero status as a refusal.
+
+func verdictExitCode*(failed: bool, notMeasured: int): int =
+  ## THE ONE EXIT-STATUS SCHEME for a conformance verdict, shared by
+  ## `blocktracer-validate` and `blocktracer-conformance`. A failure outranks a
+  ## check that could not be run: the tree is refused either way, and a failure is
+  ## the stronger statement about it.
+  if failed: ExitFindings
+  elif notMeasured > 0: ExitNotMeasured
+  else: ExitConforms
+
+func validateExitCode*(findings, notMeasured: openArray[ValidationFinding]): int =
+  ## `verdictExitCode` for one validator run.
+  verdictExitCode(findings.len > 0, notMeasured.len)
 
 proc validateTreeRun*(root: string, pointerTargets = "", progressEvery = 0):
     tuple[findings, notMeasured: seq[ValidationFinding], objects: int] =

@@ -1745,18 +1745,23 @@ demo-gen out="demo-site" seed="blocktracer-demo-0": prepare-recordings
     nim c -r --hints:off src/blocktracer_demo_gen.nim --out:{{out}} --seed:{{seed}}
 
 # Validate a static tree against the contract. ARGS go to the validator, e.g.
-# `--pointer-targets DIR` (read src/blocktracer_validate.nim's header).
-validate dir="demo-site" *args: (_validate "" dir args)
+# `--pointer-targets DIR` (read src/blocktracer_validate.nim's header). Each
+# argument reaches it as one word, whatever spaces it holds (`positional-arguments`,
+# `"$@"`): `{{args}}` would be re-split by the shell.
+[positional-arguments]
+validate dir="demo-site" *args:
+    nim c -r --hints:off src/blocktracer_validate.nim "$@"
 
 # The same check, with the validator built `-d:release`: the deploy workflows run it
-# over a whole site tree before uploading it. Both recipes are `_validate`, so they
-# run the identical check set over the identical arguments and differ only in the
-# compiler flag.
-validate-release dir *args: (_validate "-d:release" dir args)
-
-[private]
-_validate nimflags dir *args:
-    nim c -r --hints:off {{nimflags}} src/blocktracer_validate.nim {{dir}} {{args}}
+# over the site directory before uploading it. It judges the data plane reached from
+# each chain pointer and the tree's own files (links, stray HTML, host control
+# files); its scope is stated in docs/data-contract.md. Any non-zero exit
+# refuses the tree: 1 conformance errors, 2 usage, 3 a check that could not be run
+# (NOT MEASURED). It runs the same program over the same arguments as `validate`
+# and differs only in the compiler flag.
+[positional-arguments]
+validate-release dir *args:
+    nim c -r --hints:off -d:release src/blocktracer_validate.nim "$@"
 
 # Generate a demo tree and validate it (the M5c end-to-end check).
 demo: (demo-gen) (validate)

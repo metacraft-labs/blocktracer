@@ -2504,3 +2504,110 @@ suite "pointer targets: a path in both trees is judged from the tree under test"
     check split.findings.len == 0
     check whole.objects > 0
     check split.objects == whole.objects
+
+suite "the tree's own files: links, stray HTML, host control files":
+  # What the uploaders upload is every regular file under the tree. The checks here
+  # hold the tree to that: a symbolic link is refused (the publisher skips one, so
+  # the validated tree and the uploaded tree would differ), an HTML file that is not
+  # a page shape the explorer serves is refused, a static host's control file is
+  # refused unless it is a well-formed `_headers`.
+  let filesBase = tmp("files-base")
+  let seed = "files"
+  discard generate(DemoConfig(outDir: filesBase, seed: seed, traceFixturePath: fixture,
+                              traceSourcesDir: sourcesDir))
+  let txHash = synthHash(seed, "tx", 0)
+
+  proc filesTree(name: string): string =
+    result = tmp(name)
+    copyDir(filesBase, result)
+
+  proc txPage(d: string): string = d / DemoChain / "tx" / txHash / "index.html"
+
+  test "control: the demo tree validates":
+    check validateTree(filesTree("files-control")).len == 0
+
+  test "a symbolic link to a file is refused, not followed":
+    let d = filesTree("files-link-file")
+    let target = tmp("files-link-target") / "index.html"
+    copyFile(txPage(filesBase), target)
+    createDir(d / DemoChain / "tx" / "linked")
+    createSymlink(target, d / DemoChain / "tx" / "linked" / "index.html")
+    check validateTree(d).anyIt("symbolic link" in it)
+
+  test "a symbolic link to a directory is refused, and a loop ends the walk":
+    let d = filesTree("files-link-loop")
+    createSymlink("..", d / "d" / DemoChain / "loop")
+    let errs = validateTree(d)
+    check errs.anyIt("d/" & DemoChain & "/loop" in it and "symbolic link" in it)
+    # The loop is reported once, not walked: no page is found under it.
+    check not errs.anyIt("/loop/" in it)
+
+  test "an HTML file that is not a page shape is refused":
+    for (name, rel) in [("files-html-stray", "about.html"),
+                        ("files-html-deep", DemoChain / "tx" / "page.html"),
+                        ("files-html-404-deep", DemoChain / "404.html"),
+                        ("files-html-upper", "chains" / "INDEX.HTML")]:
+      let d = filesTree(name)
+      createDir(parentDir(d / rel))
+      writeFile(d / rel, "<!doctype html><html><head></head><body></body></html>")
+      let errs = validateTree(d)
+      if not errs.anyIt("not a page" in it): echo "  not refused: ", rel
+      check errs.anyIt("not a page" in it)
+
+  test "a 404.html at the root is accepted, and carries no island":
+    let d = filesTree("files-404")
+    writeFile(d / "404.html", "<!doctype html><html><head>" &
+      "<meta name=\"robots\" content=\"noindex,nofollow\"></head><body></body></html>")
+    let errs = validateTree(d)
+    for e in errs: echo "  ERR ", e
+    check errs.len == 0
+    writeFile(d / "404.html", "<!doctype html><html><head></head><body>" &
+      dataScriptOpen & "{}" & dataScriptClose & "</body></html>")
+    check validateTree(d).anyIt("404.html" in it and "#bt-data" in it)
+
+  test "a static host's control file other than _headers is refused":
+    for f in ["_redirects", "_routes.json", "_worker.js"]:
+      let d = filesTree("files-ctl-" & f.replace(".", "-"))
+      writeFile(d / f, "/* /index.html 200\n")
+      let errs = validateTree(d)
+      if not errs.anyIt(f in it and "control file" in it): echo "  not refused: ", f
+      check errs.anyIt(f in it and "control file" in it)
+    let d = filesTree("files-ctl-worker-dir")
+    createDir(d / "_worker.js")
+    writeFile(d / "_worker.js" / "index.js", "export default {}\n")
+    check validateTree(d).anyIt("_worker.js" in it and "control file" in it)
+
+  test "a _headers file is accepted only as Content-Encoding rules for files it holds":
+    var container = ""
+    for p in walkDirRec(filesBase / "t"):
+      if p.endsWith(".ct"): container = p.relativePath(filesBase); break
+    doAssert container.len > 0, "the demo tree publishes no container"
+    let good = filesTree("files-headers-good")
+    writeFile(good / "_headers", "/" & container & "\n  Content-Encoding: br\n")
+    let errs = validateTree(good)
+    for e in errs: echo "  ERR ", e
+    check errs.len == 0
+    for (name, body, why) in [
+        ("files-headers-other", "/" & container & "\n  Access-Control-Allow-Origin: *\n",
+         "Content-Encoding"),
+        ("files-headers-glob", "/*\n  Content-Encoding: br\n", "names no file"),
+        ("files-headers-missing", "/t/none.ct\n  Content-Encoding: br\n", "names no file"),
+        ("files-headers-enc", "/" & container & "\n  Content-Encoding: gzip\n", "gzip"),
+        ("files-headers-orphan", "  Content-Encoding: br\n", "no path"),
+        # A path that climbs out of the tree, or reaches its file the long way round,
+        # names no file in it even when the file it lands on exists.
+        ("files-headers-up", "/t/../" & container & "\n  Content-Encoding: br\n",
+         "names no file"),
+        ("files-headers-double", "//" & container & "\n  Content-Encoding: br\n",
+         "names no file"),
+        ("files-headers-outside", "/../outside.txt\n  Content-Encoding: br\n",
+         "names no file")]:
+      let d = filesTree(name)
+      writeFile(d / "_headers", body)
+      # The file the escaping path lands on exists, so only the path rule refuses it.
+      if name == "files-headers-outside": writeFile(d.parentDir / "outside.txt", "x")
+      let errs = validateTree(d)
+      if not errs.anyIt("_headers" in it and why in it):
+        echo "  not refused: ", name
+        for e in errs: echo "    ERR ", e
+      check errs.anyIt("_headers" in it and why in it)

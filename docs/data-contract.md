@@ -68,11 +68,27 @@ direction, one source) is the additive way to add it without a second truth.
   (§4, §2.1);
 - **walkability** — every reference reachable from `current.json` resolves; a
   dangling reference is an error.
+- **the tree's files as an uploader sees them**: a symbolic link anywhere in the tree
+  is refused (the publisher uploads regular files and skips a link, so the walk does
+  not follow one); an HTML file other than an `index.html` page and the root
+  `404.html` is refused, and `404.html` carries no island; of a static host's control
+  files at the root (`_headers`, `_redirects`, `_routes.json`, `_worker.js`), only
+  `_headers` is accepted, and only as `Content-Encoding` rules, each naming a file the
+  tree holds and an encoding this build implements;
 - the **optional render + `/idx/**` layers** the generation root enumerates: when
   `root.render` is present, every walked entity has an HTML entry page whose inlined
   `#bt-data` matches the `/d` data plane and whose robots policy is correct; when
   `root.idx` is present, every walked hash resolves in the global hash index and the
   name shards decode, place their terms correctly and carry provenance (§ D4–D6).
+
+**Scope.** The validator's verdict covers exactly the checks listed above: the data
+plane reached from each chain's `current.json`, every published `/src` bundle, the
+entry pages those checks name, and the tree's files as listed. It does not judge a
+data-plane object that nothing it walks reaches, nor the content of a non-HTML asset
+(a script, a style sheet, an image) beyond the file rules above. Data read from
+`--pointer-targets` is judged as it stood when it was staged, not as it is served
+later. A claim that a deploy path validated its upload states it in these terms, as
+the checks above, and not as "every file".
 
 The `traceArtifactId` is *derived* (not stored in the overlay), exactly as the
 browser derives it: `H(executionInputId ‖ recorder ‖ profile ‖ traceSchema ‖
