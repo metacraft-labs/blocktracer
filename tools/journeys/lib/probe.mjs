@@ -730,13 +730,24 @@ export async function visitWithoutScript(browser, origin, path, { timeoutMs = 45
   const context = await browser.newContext({ javaScriptEnabled: false });
   const page = await context.newPage();
   await page.goto(origin + path, { waitUntil: "load", timeout: timeoutMs });
-  // `autofocus` scrolls before the first paint, but the READING is a round trip
-  // and must see the settled layout rather than race it. Waited for as a
-  // layout that reads the same three times running, rather than a fixed
-  // 400 ms: nothing on this page will change once laid out (no script runs),
-  // so the predicate is met as soon as the fonts and the autofocus scroll
-  // have landed, and a slow runner gets the time it needs.
+  // The READING is a round trip and must see the settled layout rather than race it.
+  // So: the fonts, then the autofocus scroll, then a layout that reads the same three
+  // times running. Nothing on this page changes after that (no script runs).
   await page.evaluate(() => document.fonts.ready.then(() => true));
+  // Three equal readings can all come BEFORE the autofocus scroll on a busy host, and
+  // then a page that opens at its position reads as standing at the top. So the scroll
+  // is waited for by what causes it: the element has the focus. Not asked of a hidden
+  // element, nor of a URL with a fragment target; the browser autofocuses neither.
+  const focusBy = Date.now() + 10000;
+  const focusLanded = () =>
+    page.evaluate(() => {
+      const el = document.querySelector("[autofocus]");
+      if (!el || !el.checkVisibility() || document.querySelector(":target")) return true;
+      return document.activeElement === el;
+    });
+  while (!(await focusLanded()) && Date.now() < focusBy) {
+    await page.waitForTimeout(100);
+  }
   const { value: facts } = await waitForStable(page, readFacts, {
     samples: 3,
     intervalMs: 100,

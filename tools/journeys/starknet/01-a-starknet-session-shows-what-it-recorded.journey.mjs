@@ -45,6 +45,8 @@ import {
   POSITION_ANSWERED,
   tickOf,
   waitForFacts,
+  SHARED_CALLTRACE,
+  waitForShown,
 } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
@@ -252,6 +254,8 @@ export async function run({ browser, site, j }) {
       // 3. The call tree, and the session with the longest execution.
       const steps = Number(facts.totalSteps ?? 0);
       if (steps > deepest.steps) deepest = { steps, path: t.debugPath };
+      // Mounted a moment after `ready` (`SHARED_VIEW_MOUNT_MS`).
+      await waitForShown(page, SHARED_CALLTRACE);
       calltraces.push({ at: t.hash.slice(0, 10), ...(await readCalltrace(page)) });
 
       // 4. A failed call. A Starknet entry point that fails inside a
