@@ -37,6 +37,7 @@ import ../src/blocktracer/contract/model as contractModel
 import ../src/blocktracer/contract/ids as contractIds
 import ../src/blocktracer/validator
 import ../src/blocktracer/demo/generator
+import ./runtmp
 
 const
   Chain = "demo"
@@ -47,7 +48,7 @@ const
   SourcesDir = FixtureDir / "sources"
 
 proc tmp(name: string): string =
-  result = getTempDir() / "blocktracer-clientsdk-test" / name
+  result = testRunDir("blocktracer-clientsdk-test-") / name
   removeDir result
   createDir result
 

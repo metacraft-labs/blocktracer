@@ -40,6 +40,7 @@ import ../src/blocktracer/rehearse/corpus
 import ../src/blocktracer/rehearse/coverage
 import ../src/blocktracer/rehearse/drill
 import ../src/blocktracer/rehearse/register
+import ./runtmp
 
 # ---------------------------------------------------------------------------
 # A synthetic corpus: small, and carrying at least one object of every class
@@ -173,7 +174,7 @@ proc buildJudgedTree(dir, chain: string) =
   doAssert chainJudgedBySourceDisplay(dir, chain)
 
 proc scratch(name: string): string =
-  result = getTempDir() / "bt-trehearse" / name
+  result = testRunDir("bt-trehearse-") / name
   removeDir result
   createDir result
 

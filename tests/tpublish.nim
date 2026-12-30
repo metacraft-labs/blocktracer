@@ -54,6 +54,7 @@ proc publishChain(store: ObjectStore, treeDir, chain: string,
   var o = opts
   if o.containerScanVerdict.len == 0: o.containerScanVerdict = unscannedVerdictFor(treeDir)
   publisher.publishChain(store, treeDir, chain, o)
+import ./runtmp
 
 # The synthetic demo tree's slug. It is no longer `aztec`: that slug is the Aztec
 # MAINNET's, served at blocktracer.org/aztec, and the fixture moved off it.
@@ -70,7 +71,7 @@ proc synthHash(seed, kind: string, n: int): string =
   "0x" & toLowerAscii($secureHash(seed & "|" & kind & "|" & $n))[0 .. 39]
 
 proc tmp(name: string): string =
-  result = getTempDir() / "blocktracer-publish-test" / name
+  result = testRunDir("blocktracer-publish-test-") / name
   removeDir result
   createDir result
 

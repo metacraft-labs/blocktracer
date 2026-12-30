@@ -50,6 +50,7 @@ import codetracer_embed
 import viewmodel
 import blocktracer/contract/model as contractModel
 import blocktracer/contract/ids as contractIds
+import ./runtmp
 
 const
   Chain = "eth"
@@ -60,7 +61,7 @@ const
   SourcesDir = FixtureDir / "sources"
 
 proc tmpDir(name: string): string =
-  result = getTempDir() / "blocktracer-m12-seam-test" / name
+  result = testRunDir("blocktracer-m12-seam-test-") / name
   removeDir result
   createDir result
 

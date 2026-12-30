@@ -15,6 +15,7 @@ import ../src/blocktracer/validator
 import ../src/blocktracer/demo/generator
 import ../src/blocktracer/contract/container_encoding
 import ../src/blocktracer/publish/encoding
+import ./runtmp
 
 # The synthetic demo tree's slug. It is no longer `aztec`: that slug is the Aztec
 # MAINNET's, served at blocktracer.org/aztec, and the fixture moved off it.
@@ -33,7 +34,7 @@ const fixture = fixtureDir / "zk_shields.ct"
 const sourcesDir = fixtureDir / "sources"
 
 proc tmp(name: string): string =
-  result = getTempDir() / "blocktracer-test" / name
+  result = testRunDir("blocktracer-test-") / name
   removeDir result
   createDir result
 
