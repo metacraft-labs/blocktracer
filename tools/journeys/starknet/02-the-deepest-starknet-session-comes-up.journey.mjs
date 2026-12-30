@@ -13,7 +13,7 @@
 // a regression in that cost turns this journey red without hiding the other
 // Starknet claims, which `01-a-starknet-session-shows-what-it-recorded` makes.
 
-import { comeUp } from "../lib/probe.mjs";
+import { comeUp, SHARED_CALLTRACE, waitForShown } from "../lib/probe.mjs";
 import { transactions, landingOf } from "../lib/corpus.mjs";
 
 export const id = "the-deepest-starknet-session-comes-up";
@@ -46,6 +46,14 @@ export async function run({ browser, site, j }) {
       "the deepest Starknet session comes up live inside the product's engine deadline",
       `${live.why} · phase=${live.facts.phase} · ${live.facts.totalSteps} steps · ${deepest.debugPath}`,
     );
+    // The shared call trace mounts a moment after `ready`; until then the served rows
+    // are on screen and this selector matches nothing. A tree that never mounts is
+    // still red below: the wait returns and the count is zero.
+    if (live.outcome === "live") {
+      const t0 = Date.now();
+      const shown = await waitForShown(page, SHARED_CALLTRACE);
+      j.note(`the shared call trace ${shown ? "mounted" : "had not mounted"} ${Date.now() - t0} ms after ready was read`);
+    }
     const ct = await page.evaluate(() => {
       const shown = (e) =>
         !!e &&
