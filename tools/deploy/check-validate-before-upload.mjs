@@ -23,7 +23,13 @@
 //       sets `receipt`), every such command ends with
 //       `--receipt "$RUNNER_TEMP/validation-receipt.json"`;
 //   V3  it is unconditional: no `if:` and no `continue-on-error:`, so a failing
-//       validation fails the job; where the entry sets `maxTimeoutMinutes`
+//       validation fails the job, and no upload step carries either, so none runs
+//       after a failed validation. The validate step sets no `shell:`, an upload step
+//       none but `bash`, neither a `working-directory:`, and the workflow no
+//       `defaults:`, so both run as written, in the same directory. A step key this
+//       parser cannot read (quoted, or with a space before its colon) is refused, and
+//       so is `BASH_ENV` anywhere in the workflow. Where the entry sets
+//       `maxTimeoutMinutes`
 //       (publish-r2.yml, whose tree can be a whole live history), the step
 //       carries its own `timeout-minutes:` of at most that value, and a timeout
 //       fails the job like any other failure;
@@ -31,7 +37,8 @@
 //       (`blocktracer-publish --tree <dir>`, `wrangler pages deploy <dir>`) is
 //       the directory the validate step names;
 //   V5  every step in the job that LOOKS like an upload (the same command
-//       shapes, plus `aws s3 cp|sync|mv` from a local path into `s3://`) is a
+//       shapes, `wrangler@<version>` too, plus `aws s3 cp|sync|mv` from a local
+//       path into `s3://`, options before the path included) is a
 //       declared upload step, so an upload added later is not missed;
 //   V6  the validate step comes before every upload step;
 //   V7  every step between the validate step and the last upload step is an
@@ -47,7 +54,9 @@
 //       exception: in a workflow whose entry sets `selfOrigin` (the Pages deploy,
 //       which replaces everything that origin serves), check-served-trees.mjs may
 //       take the uploaded directory itself, and only when `--site`, `--origin` and
-//       `--pointer-targets` are each given once and all name it. On any other
+//       `--pointer-targets` are each given once and all name it. Its `--cache`,
+//       where given, is a path under `$RUNNER_TEMP`, outside the tree, and it takes no
+//       other option there. On any other
 //       command line (an uploader, a script, another node tool), or where it is
 //       not a command's argument at all, it is refused. Comment lines are
 //       skipped, and a command continued over lines with `\` is read as one.
@@ -85,6 +94,21 @@
 //   m7  the debug recipe used instead of the release one;
 //   m8  (publish-r2.yml) the branch's condition bound to another input;
 //   m9  (publish-r2.yml) the step's `timeout-minutes:` removed;
+//   m10 a `shell:` of its own on the validate step;
+//   m11 a `working-directory:` on the validate step;
+//   m12 `if: always()` on the upload step;
+//   m13 a `working-directory:` on the upload step;
+//   m14 a `shell:` other than bash on the upload step;
+//   m15 a workflow-wide `defaults:` that sets the shell;
+//   m16 `npx wrangler@4 pages deploy` of another directory in the upload step;
+//   m17 `aws s3 cp --recursive` of another directory in the upload step;
+//   m18 `continue-on-error: true` on the upload step;
+//   m19 a `defaults:` on the job;
+//   m20 a quoted `"if": always()` on the upload step;
+//   m21 `shell : echo {0}`, a space before the colon, on the validate step;
+//   m22 a `BASH_ENV` in the workflow's `env:`;
+//   m23 `npx wrangler --config x pages deploy` of another directory in the upload step;
+//   m24 `npx wrangler --cwd other-site pages deploy` in the upload step;
 //   r1  (receipt entries) the validate step writes no receipt;
 //   r2  (receipt entries) the publisher reads no receipt;
 //   r3  (receipt entries) the publisher reads a different receipt path;
@@ -247,10 +271,15 @@ export function parseSteps(text, job) {
 
 function parseStepBody(body) {
   const keys = {};
+  const unread = []; // lines where a step key stands that the pattern below does not read
   let k = 0;
   while (k < body.length) {
     const m = body[k].match(/^ {8}([A-Za-z0-9_-]+):(?:\s(.*))?$/);
-    if (!m) { k++; continue; }
+    if (!m) {
+      if (/^ {8}[^\s#]/.test(body[k])) unread.push(body[k].trim());
+      k++;
+      continue;
+    }
     const key = m[1];
     const raw = (m[2] ?? "").trim();
     const nested = [];
@@ -272,7 +301,7 @@ function parseStepBody(body) {
     }
     k = j;
   }
-  return { name: keys.name !== undefined ? unquote(keys.name) : undefined, keys };
+  return { name: keys.name !== undefined ? unquote(keys.name) : undefined, keys, unread };
 }
 
 // ── what an upload looks like ───────────────────────────────────────────────
@@ -294,14 +323,26 @@ export function uploadDirs(step) {
     if (ts.length === 0) dirs.push("<no --tree>");
     for (const t of ts) dirs.push(t[2]);
   }
-  for (const m of run.matchAll(/wrangler\s+pages\s+deploy\s+("?)([^\s"]+)\1/g)) {
+  for (const m of run.matchAll(/wrangler(?:@[^\s"]+)?\s+(?:-[^\n;|&]*?\s)?pages\s+(?:deploy|publish)\s+("?)([^\s"]+)\1/g)) {
     found = true;
     dirs.push(m[2]);
   }
-  for (const m of run.matchAll(/aws\s+s3\s+(?:cp|sync|mv)\s+("?)([^\s"]+)\1\s+"?s3:\/\//g)) {
-    if (m[2].startsWith("s3://")) continue;
+  // wrangler reads its directory argument from there, so what it uploads is not the
+  // directory its argument names here.
+  if (/wrangler\b[^\n;|&]*\s--cwd\b/.test(run)) {
     found = true;
-    dirs.push(m[2]);
+    dirs.push("<wrangler --cwd>");
+  }
+  // The word before the first `s3://` is the local source, unless only options come
+  // before it, which is a copy out of a bucket.
+  for (const m of run.matchAll(/\baws\s+(?:--?\S+\s+(?:[^\s-]\S*\s+)?)*?s3\s+(?:cp|sync|mv)\s+([^\n;|&]*)/g)) {
+    const words = m[1].replace(/["']/g, "").trim().split(/\s+/);
+    const at = words.findIndex((w) => w.startsWith("s3://"));
+    const before = words.slice(0, Math.max(at, 0))
+      .filter((w, i, all) => !w.startsWith("-") && !/^--(?:endpoint-url|region|profile)$/.test(all[i - 1] ?? ""));
+    if (before.length === 0) continue;
+    found = true;
+    dirs.push(before.at(-1));
   }
   if (/\brclone\s+(?:copy|sync|move)\b/.test(run)) {
     found = true;
@@ -437,7 +478,12 @@ function simpleCommands(line) {
 
 /** Whether `w`, a check-served-trees.mjs command line, judges the directory `dir`
  *  against itself: `--site`, `--origin` and `--pointer-targets` each once, each `dir`. */
-const judgesItself = (w, dir) => ["--site", "--origin", POINTER_FLAG].every((flag) => {
+const CACHE_VALUE = /^"\$(?:RUNNER_TEMP|\{RUNNER_TEMP:\?\})\/[A-Za-z0-9_-]+"$/;
+const SELF_OPTIONS = ["--site", "--origin", POINTER_FLAG, "--cache"];
+const optionsKnown = (w) => w.slice(2).every((x, i, all) => (i % 2 === 0
+  ? SELF_OPTIONS.includes(x)
+  : all[i - 1] !== "--cache" || CACHE_VALUE.test(x)));
+const judgesItself = (w, dir) => optionsKnown(w) && ["--site", "--origin", POINTER_FLAG].every((flag) => {
   const at = w.flatMap((x, i) => (x === flag || x.startsWith(`${flag}=`) ? [i] : []));
   return at.length === 1 && w[at[0]] === flag && w[at[0] + 1] === dir;
 });
@@ -535,6 +581,26 @@ export function checkWorkflow(text, spec) {
 
   for (const k of ["if", "continue-on-error"]) {
     if (k in vstep.keys) problems.push(`${where}: V3 the validate step carries '${k}: ${vstep.keys[k]}'; it must be unconditional and fail the job`);
+  }
+  for (const k of ["shell", "working-directory"]) {
+    if (k in vstep.keys) problems.push(`${where}: V3 the validate step carries '${k}: ${vstep.keys[k]}'; it must run as written, in the job's own directory`);
+  }
+  for (const s of steps.filter((x) => spec.uploads.includes(x.name))) {
+    for (const k of ["if", "continue-on-error", "working-directory"]) {
+      if (k in s.keys) problems.push(`${where}: V3 the upload step '${s.name}' carries '${k}: ${s.keys[k]}'; it must run only after a passed validation, in the same directory`);
+    }
+    if ("shell" in s.keys && s.keys.shell !== "bash") {
+      problems.push(`${where}: V3 the upload step '${s.name}' carries 'shell: ${s.keys.shell}'; only bash is read here`);
+    }
+  }
+  for (const s of steps) {
+    for (const l of s.unread) problems.push(`${where}: V3 step '${s.name ?? "unnamed"}' has a line this check cannot read as a key: ${JSON.stringify(l)}`);
+  }
+  if (text.includes("BASH_ENV")) {
+    problems.push(`${where}: V3 the workflow names BASH_ENV, which runs a file before each bash step`);
+  }
+  if (/^(?: {4})?["']?defaults["']?\s*:/m.test(text)) {
+    problems.push(`${where}: V3 the workflow or a job sets 'defaults:', which can change how the validate step runs`);
   }
   if (spec.maxTimeoutMinutes !== undefined) {
     const t = vstep.keys["timeout-minutes"];
@@ -701,6 +767,44 @@ export const RECEIPT_MUTATIONS = {
   },
 };
 
+// One key set on a step (in place of its own, where it has one), or one command added
+// to the end of an upload step's script.
+const withKey = (name, line) => (text, spec) => {
+  const s = findStep(text, spec, name(spec));
+  if (!s) return null;
+  const key = line.slice(0, line.indexOf(":") + 1);
+  return withLines(text, (l) => {
+    for (let i = s.end - 1; i > s.start; i--) if (l[i].startsWith(`        ${key}`)) l.splice(i, 1);
+    l.splice(s.start + 1, 0, `        ${line}`);
+  });
+};
+const withCommand = (command) => (text, spec) => {
+  const u = lastUploadStep(text, spec);
+  return u ? withLines(text, (l) => l.splice(u.end, 0, `          ${command}`)) : null;
+};
+const validateStep = () => VALIDATE_STEP;
+const uploadStep = (spec) => spec.uploads.at(-1);
+Object.assign(MUTATIONS, {
+  "m10 a shell of its own on the validate step": withKey(validateStep, "shell: echo {0}"),
+  "m11 a working-directory on the validate step": withKey(validateStep, "working-directory: other-site"),
+  "m12 the upload step runs after a failure": withKey(uploadStep, "if: always()"),
+  "m13 a working-directory on the upload step": withKey(uploadStep, "working-directory: other-site"),
+  "m14 another shell on the upload step": withKey(uploadStep, "shell: python {0}"),
+  "m15 a workflow-wide default shell": (text) =>
+    text.replace(/^jobs:$/m, "defaults:\n  run:\n    shell: echo {0}\n\njobs:"),
+  "m16 a versioned wrangler uploads another directory": withCommand("npx wrangler@4 pages deploy other-site"),
+  "m17 aws s3 with an option first uploads another directory": withCommand("aws s3 cp --recursive other-site s3://b"),
+  "m18 a failing upload is ignored": withKey(uploadStep, "continue-on-error: true"),
+  "m19 a job's default working directory": (text, spec) =>
+    text.replace(new RegExp(`^  ${spec.job}:$`, "m"), `  ${spec.job}:\n    defaults:\n      run:\n        working-directory: other-site`),
+  "m20 a quoted condition on the upload step": withKey(uploadStep, '"if": always()'),
+  "m21 a shell with a space before its colon on the validate step": withKey(validateStep, "shell : echo {0}"),
+  "m22 BASH_ENV in the workflow": (text) => text.replace(/^jobs:$/m, "env:\n  BASH_ENV: ./other.sh\n\njobs:"),
+  "m23 wrangler with an option first uploads another directory": withCommand("npx wrangler --config x pages deploy other-site"),
+  "m24 wrangler runs in another directory": (text, spec) =>
+    withCommand(`npx wrangler --cwd other-site pages deploy ${spec.dir}`)(text, spec),
+});
+
 // Applied only to publish-r2.yml's entry (pointer targets and its own timeout).
 export const POINTER_MUTATIONS = {
   "m8 render-over-live condition bound to another input": (text, spec) => {
@@ -724,6 +828,8 @@ export const POINTER_MUTATIONS = {
 // The rule each mutation breaks: its arm holds only on a finding of that rule.
 const MUTATION_RULE = {
   m1: "V1", m2: "V6", m3: "V2", m4: "V7", m5: "V3", m6: "V2", m7: "V2", m8: "V2", m9: "V3",
+  m10: "V3", m11: "V3", m12: "V3", m13: "V3", m14: "V3", m15: "V3", m16: "V4", m17: "V4", m18: "V3",
+  m19: "V3", m20: "V3", m21: "V3", m22: "V3", m23: "V4", m24: "V4",
   r1: "V2", r2: "V9", r3: "V9", r4: "V4",
 };
 
@@ -794,6 +900,22 @@ export const V8_CASES = [
     file: PAGES,
     text: step(SERVED_TREES_CHECK,
       `${SERVED_TREES_CMD} --site site --origin site ${POINTER_FLAG} site ${POINTER_FLAG} other-site`),
+  },
+  {
+    label: "refuse: the Pages deploy's check writing its verdict into the tree",
+    expect: "refuse",
+    why: 'has the value "site"',
+    file: PAGES,
+    text: step(SERVED_TREES_CHECK,
+      `${SERVED_TREES_CMD} --site site --origin site ${POINTER_FLAG} site --verdict-out site/v.json`),
+  },
+  {
+    label: "refuse: the Pages deploy's check keeping its cache in the tree",
+    expect: "refuse",
+    why: 'has the value "site"',
+    file: PAGES,
+    text: step(SERVED_TREES_CHECK,
+      `${SERVED_TREES_CMD} --site site --origin site ${POINTER_FLAG} site --cache site/c`),
   },
   {
     label: "refuse: the Pages deploy's validator given its own directory",
