@@ -21,11 +21,12 @@
 import std/[algorithm, json, os, sequtils, strutils, sets, tables]
 import ./contract/[model, version, ids, searchidx, entrypage, chain_profile, trace_record,
                    accepted]
-import ./publish/encoding
+import ./publish/[cache_policy, encoding]
 import ./chain/refusal_reasons
 import ./chain/contract_rules
 import ./chain/source_display
 import ./chain/display_decision
+from ./chain/rebuild_records import insideTreePath
 
 type
   ValidationFinding* = object
@@ -231,11 +232,16 @@ proc treeReader(v: Validator): PublishedRead =
   ## Its answers are `display_decision.fileReader`'s, over the same lookup.
   let root = v.root
   let pointerTargets = v.pointerTargets
-  result = proc (rel: string): tuple[found: bool, node: JsonNode, error: string] =
+  result = proc (rel: string): tuple[found: bool, node: JsonNode,
+                                     error: string, data: string] =
+    if not insideTreePath(rel): return (true, nil, "'" & rel & "' is not a path below the tree", "")
     let p = resolvePath(root, pointerTargets, rel)
-    if not fileExists(p): return (false, nil, "")
-    try: return (true, parseJson(readFile(p)), "")
-    except CatchableError as e: return (true, nil, p & ": " & e.msg)
+    if not fileExists(p): return (false, nil, "", "")
+    var data = ""
+    try:
+      data = readFile(p)
+      return (true, parseJson(data), "", data)
+    except CatchableError as e: return (true, nil, p & ": " & e.msg, data)
 
 proc countObject(v: var Validator) =
   ## One more object read. The only cost per object is the counter; a line is
@@ -370,7 +376,7 @@ proc classWhyNot(v: var Validator, chain, codeHash: string): string =
   let key = chain & "/" & codeHash
   if key in v.classWhyNotCache: return v.classWhyNotCache[key]
   let a = admissionOf(chain, codeHash, true, chain in v.syntheticChains,
-                      fileReader([v.root]))
+                      v.treeReader())
   result = (if a.admitted: "" elif a.error.len > 0: a.error else: a.why)
   v.classWhyNotCache[key] = result
 
@@ -1599,15 +1605,16 @@ proc checkGeneration(v: var Validator, chain, gen: string) =
 #   not uploaded while a check that followed it would have read them; and a link to
 #   a directory can make a walk that follows it endless. The walk does not follow
 #   one, and the finding names it;
-# * every `index.html` is an entry page, checked as before (`checkEntryPage`);
+# * an `index.html` is an entry page: the page of an entity the walk reaches is checked
+#   there (`checkEntryPage`), and one at any other path is not judged;
 # * any other HTML file is refused, except `404.html` at the root, the site's
 #   not-found page, which carries no island (`checkNotFoundPage`);
 # * a static host's control file at the root is refused, except `_headers`, which
-#   must be the Content-Encoding rules the local object store writes for files the
-#   tree holds (`checkHeadersFile`).
+#   must be the Content-Encoding and Cache-Control rules the local object store
+#   writes for files the tree holds (`checkHeadersFile`).
 #
-# The scope of the verdict is stated in `docs/data-contract.md` ("Scope"): every
-# file of an uploaded tree is to be judged before it is uploaded.
+# The scope of the verdict, and what it leaves out, is stated in
+# `docs/data-contract.md` ("Scope").
 
 const
   NotFoundPage = "404.html"
@@ -1627,14 +1634,26 @@ proc checkHeadersFile(v: var Validator, rel: string) =
   ## A `_headers` file at the root: Cloudflare Pages' format, a path at column zero
   ## followed by indented `Name: value` lines
   ## (https://developers.cloudflare.com/pages/configuration/headers/). The one
-  ## producer of this file (`LocalObjectStore.putMany`) writes a `Content-Encoding`
-  ## rule per pre-compressed object, so that is all one may hold: each path names a
-  ## regular file the tree carries, with no placeholder or splat, and each header is
-  ## `Content-Encoding` with an encoding this build implements. It checks the rules'
-  ## shape and targets, not that each rule's encoding is the one the file is stored in.
+  ## producer of this file (`LocalObjectStore.noteHeaders`) writes the encoding of a
+  ## pre-compressed object and the `cacheControlFor` its key, so that is all one may
+  ## hold: each path names a regular file the tree carries, with no placeholder or
+  ## splat, and each header is `Content-Encoding` with an encoding this build
+  ## implements, or `Cache-Control` with exactly the policy's value for that key. It
+  ## does not check that a rule's encoding is the one the file is stored in.
+  ##
+  ## The file holds printable ASCII and line feeds, and a path the characters of the
+  ## tree's own names (`HeaderPathChars`). A static host decodes and normalises a rule's
+  ## path, and a file lookup stops at a NUL, so with any other character the file looked
+  ## up here and the one the host applies the rule to could differ.
+  const HeaderPathChars = {'A'..'Z', 'a'..'z', '0'..'9', '/', '.', '_', '-', '~', '+', '@', '='}
   let (body, ok) = v.loadBytes(rel)
   if not ok: return
-  var path = ""
+  for i, c in body:
+    if c != '\n' and c notin {' ' .. '~'}:
+      v.err(rel, "holds the byte 0x" & toHex(ord(c), 2) & " at offset " & $i &
+            "; a _headers file here is printable ASCII and line feeds")
+      return
+  var path, target = ""
   var n = 0
   for line in body.splitLines:
     inc n
@@ -1642,14 +1661,14 @@ proc checkHeadersFile(v: var Validator, rel: string) =
     if line.strip.len == 0 or line.strip.startsWith("#"): continue
     if line[0] notin {' ', '\t'}:
       path = line.strip
-      let target = path.strip(leading = true, trailing = false, chars = {'/'})
+      target = (if path.startsWith("/"): path[1 .. ^1] else: path)
       # A path that leaves the tree (`..`, a second leading slash, a backslash) or
       # walks a link is refused before any lookup, so the check never reads outside
       # the tree to decide that a rule names "a file in it".
       var badSeg = false
       for seg in target.split('/'):
         if seg.len == 0 or seg == "." or seg == "..": badSeg = true
-      if not path.startsWith("/") or '*' in path or ':' in path or '\\' in path or
+      if not path.startsWith("/") or not allCharsInSet(path, HeaderPathChars) or
          target.len == 0 or target.startsWith("/") or
          badSeg or
          not fileExists(v.root / target) or symlinkExists(v.root / target):
@@ -1661,8 +1680,15 @@ proc checkHeadersFile(v: var Validator, rel: string) =
     let colon = line.find(':')
     let name = (if colon < 0: line.strip else: line[0 ..< colon].strip)
     let value = (if colon < 0: "" else: line[colon + 1 .. ^1].strip)
+    if name.toLowerAscii == "cache-control":
+      let want = cacheControlFor(target)
+      if value != want or value.len == 0:
+        v.err(at, "Cache-Control '" & value & "' is not the cache policy's value for '" &
+              path & "'" & (if want.len > 0: ", '" & want & "'" else: ": it has none"))
+      continue
     if name.toLowerAscii != "content-encoding":
-      v.err(at, "sets '" & name & "'; a _headers rule here sets Content-Encoding only")
+      v.err(at, "sets '" & name & "'; a _headers rule here sets Content-Encoding and " &
+            "Cache-Control only")
       continue
     let enc = parseContainerEncoding(value)
     if not enc.ok or value.len == 0:

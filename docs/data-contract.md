@@ -70,11 +70,12 @@ direction, one source) is the additive way to add it without a second truth.
   dangling reference is an error.
 - **the tree's files as an uploader sees them**: a symbolic link anywhere in the tree
   is refused (the publisher uploads regular files and skips a link, so the walk does
-  not follow one); an HTML file other than an `index.html` page and the root
+  not follow one); an HTML file other than an `index.html` and the root
   `404.html` is refused, and `404.html` carries no island; of a static host's control
   files at the root (`_headers`, `_redirects`, `_routes.json`, `_worker.js`), only
-  `_headers` is accepted, and only as `Content-Encoding` rules, each naming a file the
-  tree holds and an encoding this build implements;
+  `_headers` is accepted, and only as rules that name a file the tree
+  holds, in printable ASCII with no encoded character, and set `Content-Encoding` to an encoding this build implements, or
+  `Cache-Control` to exactly the value the cache policy gives that key;
 - the **optional render + `/idx/**` layers** the generation root enumerates: when
   `root.render` is present, every walked entity has an HTML entry page whose inlined
   `#bt-data` matches the `/d` data plane and whose robots policy is correct; when
@@ -84,7 +85,8 @@ direction, one source) is the additive way to add it without a second truth.
 **Scope.** The validator's verdict covers exactly the checks listed above: the data
 plane reached from each chain's `current.json`, every published `/src` bundle, the
 entry pages those checks name, and the tree's files as listed. It does not judge a
-data-plane object that nothing it walks reaches, nor the content of a non-HTML asset
+data-plane object that nothing it walks reaches, nor an `index.html` at a path no walked
+entity has, nor the content of a non-HTML asset
 (a script, a style sheet, an image) beyond the file rules above. Data read from
 `--pointer-targets` is judged as it stood when it was staged, not as it is served
 later. A claim that a deploy path validated its upload states it in these terms, as

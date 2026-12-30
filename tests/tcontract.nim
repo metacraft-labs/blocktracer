@@ -15,7 +15,7 @@ import ../client/src/viewmodel/search_shapes
 import ../src/blocktracer/validator
 import ../src/blocktracer/demo/generator
 import ../src/blocktracer/contract/container_encoding
-import ../src/blocktracer/publish/encoding
+import ../src/blocktracer/publish/[cache_policy, encoding]
 import ./runtmp
 
 # The synthetic demo tree's slug. It is no longer `aztec`: that slug is the Aztec
@@ -2720,19 +2720,49 @@ suite "the tree's own files: links, stray HTML, host control files":
     writeFile(d / "_worker.js" / "index.js", "export default {}\n")
     check validateTree(d).anyIt("_worker.js" in it and "control file" in it)
 
-  test "a _headers file is accepted only as Content-Encoding rules for files it holds":
+  test "a _headers file is accepted only as the store's own rules for files it holds":
     var container = ""
     for p in walkDirRec(filesBase / "t"):
       if p.endsWith(".ct"): container = p.relativePath(filesBase); break
     doAssert container.len > 0, "the demo tree publishes no container"
     let good = filesTree("files-headers-good")
-    writeFile(good / "_headers", "/" & container & "\n  Content-Encoding: br\n")
+    let pointer = "d" / DemoChain / "current.json"
+    doAssert fileExists(good / pointer), "the demo tree publishes no pointer"
+    let immutableYear = "public, max-age=31536000, immutable"
+    # A key may hold `=`, as a padded base64 identifier does.
+    let padded = "aGFzaA==/index.html"
+    createDir(good / "aGFzaA==")
+    writeFile(good / padded, "<!doctype html>")
+    writeFile(good / "_headers", "/" & container & "\n  Content-Encoding: br\n" &
+      "/" & pointer & "\n  Cache-Control: " & cacheControlFor(pointer) & "\n" &
+      "/" & padded & "\n  Cache-Control: " & cacheControlFor(padded) & "\n")
     let errs = validateTree(good)
     for e in errs: echo "  ERR ", e
     check errs.len == 0
     for (name, body, why) in [
         ("files-headers-other", "/" & container & "\n  Access-Control-Allow-Origin: *\n",
          "Content-Encoding"),
+        # A pointer kept for a year, and a key the policy gives no header: both refused.
+        ("files-headers-cache", "/" & pointer & "\n  Cache-Control: " & immutableYear & "\n",
+         "cache policy"),
+        ("files-headers-cache-none", "/" & container & "\n  Cache-Control: " &
+         immutableYear & "\n", "it has none"),
+        ("files-headers-cache-empty", "/" & container & "\n  Cache-Control:\n",
+         "it has none"),
+        ("files-headers-cache-orphan", "  Cache-Control: no-store\n", "no path"),
+        # A path the file lookup and the host would read differently: cut at a NUL, or
+        # decoded, or cut at a query. Each starts with a name the tree holds.
+        ("files-headers-nul", "/" & container & "\0/%2e%2e/index.html\n" &
+         "  Content-Encoding: br\n", "printable ASCII"),
+        ("files-headers-percent", "/%64/" & DemoChain & "/current.json\n" &
+         "  Content-Encoding: br\n", "names no file"),
+        ("files-headers-percent-name", "/odd%2ejson\n  Content-Encoding: br\n",
+         "names no file"),
+        ("files-headers-query-name", "/odd?x\n  Content-Encoding: br\n", "names no file"),
+        ("files-headers-cr", "/" & container & "\r\n  Content-Encoding: br\n",
+         "printable ASCII"),
+        ("files-headers-non-ascii", "/" & container & "\n  Content-Encoding: br\n# \xc3\xa9\n",
+         "printable ASCII"),
         ("files-headers-glob", "/*\n  Content-Encoding: br\n", "names no file"),
         ("files-headers-missing", "/t/none.ct\n  Content-Encoding: br\n", "names no file"),
         ("files-headers-enc", "/" & container & "\n  Content-Encoding: gzip\n", "gzip"),
@@ -2749,6 +2779,9 @@ suite "the tree's own files: links, stray HTML, host control files":
       writeFile(d / "_headers", body)
       # The file the escaping path lands on exists, so only the path rule refuses it.
       if name == "files-headers-outside": writeFile(d.parentDir / "outside.txt", "x")
+      # A file whose name holds the character exists too, for the same reason.
+      if name == "files-headers-percent-name": writeFile(d / "odd%2ejson", "{}")
+      if name == "files-headers-query-name": writeFile(d / "odd?x", "{}")
       let errs = validateTree(d)
       if not errs.anyIt("_headers" in it and why in it):
         echo "  not refused: ", name
