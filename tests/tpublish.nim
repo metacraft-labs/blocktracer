@@ -3499,7 +3499,7 @@ suite "the accepted-generations record on the store":
       msg = e.msg
     check "has no registry/chains.v1.json" in msg
     check snapshotOf(d) == before
-    check validateTree(d).anyIt("registry" in it)
+    check validateTree(d).anyIt("carries no chain registry" in it)
 
   test "the bootstrap refuses by name a tree whose chain pointer is missing or unreadable":
     # No chain pointer at all: there is nothing to plan, which is a refusal and not

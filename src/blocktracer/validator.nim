@@ -187,6 +187,10 @@ proc findingFile*(f: ValidationFinding): string =
   if '/' in f.context: return f.context
   ""
 
+const RegistryRel = "registry/chains.v" & $ContractVersion & ".json"
+  ## The chain registry every chain's recorder pin, profile and identifier
+  ## encoding are read from. Always the tree's own (`PointerTargetPrefixes`).
+
 const PointerTargetPrefixes = ["d", "idx", "t", "src"]
   ## The data-plane prefixes `Validator.pointerTargets` may stand in for. Pages,
   ## assets and the registry are the tree's own and are always read from `root`.
@@ -259,6 +263,33 @@ proc need(v: var Validator, n: JsonNode, ctx, field: string): bool =
     v.err(ctx, "missing required field '" & field & "'")
     return false
   true
+
+proc kindPhrase(k: JsonNodeKind): string =
+  case k
+  of JObject: "a JSON object"
+  of JArray: "a JSON array"
+  of JString: "a JSON string"
+  of JInt, JFloat: "a JSON number"
+  of JBool: "a JSON boolean"
+  of JNull: "JSON null"
+
+proc shapeIs(v: var Validator, n: JsonNode, ctx, what: string,
+             want: JsonNodeKind): bool =
+  ## Whether a published object, or one member of it, is of the JSON kind the
+  ## contract gives it. When it is not, a finding names `ctx` and the shape found,
+  ## and the caller reads nothing further from it.
+  ##
+  ## THE WALK READS NO MEMBER OF A NODE WHOSE KIND IT HAS NOT ESTABLISHED. std/json's
+  ## `in`, `hasKey`, `[]` and `items` assert the node's kind, so an object of the wrong
+  ## shape stopped the walk with an AssertionDefect instead of becoming one line of the
+  ## list this validator exists to produce. `{}`, `getElems` and `getStr` are the
+  ## kind-tolerant readers and need no guard.
+  if n != nil and n.kind == want: return true
+  let wanted = (if want == JObject: "an object" elif want == JArray: "an array"
+                else: kindPhrase(want))
+  v.err(ctx, what & " is " & (if n == nil: "absent" else: kindPhrase(n.kind)) &
+        ", not " & wanted & ", so none of its members can be read")
+  false
 
 proc mustBeOneOf(v: var Validator, n: JsonNode, ctx, field: string,
                  allowed: openArray[string]) =
@@ -596,6 +627,7 @@ proc checkContainerAndManifest(v: var Validator, tid, txHash, chain,
   let mrel = dir / "manifest.json"
   let m = v.loadJson(mrel)
   if m == nil: return
+  if not v.shapeIs(m, mrel, "the trace manifest", JObject): return
   # ── AN UNSUPPORTED VERSION IS A REFUSAL, NOT A FINDING ALONGSIDE OTHERS ─────
   #
   # Data-Contract.md §3.1 rule 1: an unknown version token is refused BY NAME and
@@ -802,9 +834,15 @@ proc checkContainerAndManifest(v: var Validator, tid, txHash, chain,
 
 proc registryFor(v: var Validator, chain: string): JsonNode =
   if chain in v.registry: return v.registry[chain]
-  let reg = v.loadJson("registry" / "chains.v" & $ContractVersion & ".json")
+  let reg = v.loadJson(RegistryRel)
   if reg == nil: return nil
   let chains = reg{"chains"}
+  if chains != nil and chains.kind != JObject:
+    # Reported once per chain: the failure is cached as nil, so the walk's many
+    # reads of this chain's row do not repeat it.
+    discard v.shapeIs(chains, RegistryRel & ".chains", "the registry's 'chains'", JObject)
+    v.registry[chain] = nil
+    return nil
   if chains == nil or chain notin chains:
     v.err("registry", "no recorder pin for chain '" & chain & "'")
     return nil
@@ -958,6 +996,7 @@ const ValidationReceiptFormat* = "blocktracer/validation-receipt/v1"
 
 proc checkExecTrace(v: var Validator, ctx: string, t: JsonNode,
                     chain, txHash: string, execIds: Table[string, string]) =
+  if not v.shapeIs(t, ctx, "the overlay execution row", JObject): return
   v.mustBeOneOf(t, ctx, "availability", availabilities)
   let avail = t{"availability"}.getStr
   # §2.3a: a structurally-unobservable execution is `absent` WITH a reason,
@@ -1012,7 +1051,9 @@ proc checkExecTrace(v: var Validator, ctx: string, t: JsonNode,
     # the pin unconditionally here would make the validator green on precisely
     # the tree the client cannot open — a chain whose containers came from two
     # recorders — which is the one shape this check exists to grade.
-    let rec = if t.hasKey("recorder"): t["recorder"] else: reg{"recorder"}
+    # `{}` rather than `hasKey`: a row of another JSON kind names no recorder, and
+    # is reported as a row by `checkExecTrace` rather than aborting the walk here.
+    let rec = if t{"recorder"} != nil: t{"recorder"} else: reg{"recorder"}
     let prof = reg{"profile"}
     if rec == nil or rec{"id"}.getStr.len == 0 or rec{"build"}.getStr.len == 0:
       v.err(ctx, "no recorder to derive this trace's address from: the overlay " &
@@ -1120,7 +1161,10 @@ proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
   let sh = shardKeyFor(v.encodingFor(chain), KindTransaction, txHash)
   # --- immutable TransactionFacts (§2.3) ---
   let frel = "d" / chain / "tx" / sh / txHash & ".json"
-  let f = v.loadJson(frel)
+  var f = v.loadJson(frel)
+  # Facts of another JSON kind are reported and then read as absent: every member
+  # read below assumes an object.
+  if f != nil and not v.shapeIs(f, frel, "the transaction facts", JObject): f = nil
   # ── THE TWO FORMS, CHECKED ON THE REFERENCE AND ON THE BODY ────────────────
   #
   # OUTSIDE the `f != nil` guard on purpose. `txHash` is the identifier a
@@ -1179,7 +1223,8 @@ proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
       if forbidden in f:
         v.err(frel, "immutable facts must not carry mutable field '" &
               forbidden & "' (four-layer split, §2.3b)")
-    if "executions" in f:
+    if "executions" in f and v.shapeIs(f["executions"], frel & ".executions",
+                                       "the facts' 'executions'", JArray):
       for e in f["executions"]:
         let sel = e{"selector"}.getStr("")
         let eid = e{"executionInputId"}.getStr
@@ -1251,10 +1296,12 @@ proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
       let cls = e{"codeHash"}.getStr
       if ad.len > 0 and cls.len > 0: v.currentClassOf[ad] = cls
       if cls.len > 0 and cls notin v.currentCodeHashes: v.currentCodeHashes.add cls
-  if ov != nil:
+  if ov != nil and v.shapeIs(ov, orel, "the trace-selection overlay", JObject):
     if "executions" in ov:
-      for t in ov["executions"]:
-        v.checkExecTrace(orel & ".executions[]", t, chain, txHash, execIds)
+      if v.shapeIs(ov["executions"], orel & ".executions", "the overlay's 'executions'",
+                   JArray):
+        for t in ov["executions"]:
+          v.checkExecTrace(orel & ".executions[]", t, chain, txHash, execIds)
     elif "trace" in ov:
       v.checkExecTrace(orel & ".trace", ov["trace"], chain, txHash, execIds)
     else:
@@ -1320,7 +1367,8 @@ proc checkRenderLayer(v: var Validator, chain: string, root: JsonNode) =
   if home != nil:
     var listed = false
     let chains = home{"chains"}
-    if chains != nil:
+    if chains != nil and v.shapeIs(chains, homeRel & " #bt-data.chains",
+                                   "the home page island's 'chains'", JArray):
       for c in chains:
         if c.getStr == chain: listed = true
     if not listed:
@@ -1533,6 +1581,7 @@ proc checkGeneration(v: var Validator, chain, gen: string) =
                            p.getStr.splitFile.name,
                            (if al != nil: al{"address"}.getStr else: ""))
     if al == nil: continue
+    if not v.shapeIs(al, p.getStr, "the address list", JObject): continue
     if "address" in al:
       v.walkedAddr.add al{"address"}.getStr
     for sp in al{"segments"}.getElems: discard v.loadJson(sp.getStr)
@@ -1762,6 +1811,22 @@ proc runValidation(root: string, pointerTargets = "", progressEvery = 0,
     result.findings.add ValidationFinding(
       context: root / "d", message: "no /d data plane found under " & root)
     return
+  # ── A TREE THAT PUBLISHES CHAINS CARRIES THEIR REGISTRY, CHECKED UP FRONT ─────
+  #
+  # Every chain's recorder pin, profile and identifier encoding are read from the
+  # registry, so without it no trace address and no shard path in the tree can be
+  # derived. Its absence used to be reported only when some later check happened to
+  # read a registry row, so whether it was named at all depended on what else the
+  # tree held. It is the tree's own file (`PointerTargetPrefixes`), so it is looked
+  # for in `root` alone.
+  var publishesChains = false
+  for chainDir in walkDir(root / crel):
+    if chainDir.kind == pcDir: publishesChains = true; break
+  if publishesChains and not fileExists(root / RegistryRel):
+    result.err(RegistryRel, "the tree publishes chains under d/ and carries no chain " &
+               "registry; every chain's recorder pin, profile and identifier encoding " &
+               "are read from it, so none of its trace addresses or shard paths can be " &
+               "derived")
   for chainDir in walkDir(root / crel):
     if chainDir.kind != pcDir: continue
     let chain = extractFilename(chainDir.path)

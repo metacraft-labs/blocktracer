@@ -1371,6 +1371,147 @@ suite "M5b — malformed trees fail conformance":
     check errs.anyIt("has empty content" in it)
     check not errs.anyIt("not to its sourceBundleId" in it)
 
+  # --- a data-plane object of the wrong JSON shape is a NAMED finding ----------
+  #
+  # Each arm below replaces one published object, or one member of it, with a
+  # value of another JSON kind. The validator must report it as a finding that
+  # names the object and the shape it has, and must go on producing its list:
+  # an object of the wrong kind is a defect of the tree, never a reason for the
+  # validator itself to stop. An abort is caught here and turned into a failing
+  # line, so a red arm says which object stopped the walk.
+  proc findingsOrAbort(d: string): seq[string] =
+    try:
+      result = validateTree(d)
+    except AssertionDefect as e:
+      result = @["ABORTED: AssertionDefect: " & e.msg]
+    for f in result:
+      if f.startsWith("ABORTED"): checkpoint f
+
+  proc rel(d, p: string): string = p.relativePath(d).replace('\\', '/')
+
+  # Overlays carrying an `executions` member, sorted for the reason
+  # `firstOverlayAdvertisingBytes` gives.
+  proc overlaysWithExecutions(dir: string): seq[string] =
+    for p in walkDirRec(dir / "d" / DemoChain / "ts"):
+      let n = parseFile(p)
+      if n{"executions"} != nil and n{"executions"}.kind == JArray and
+         n{"executions"}.len > 0:
+        result.add p
+    sort(result)
+
+  proc firstManifestPath(dir: string): string =
+    var all: seq[string]
+    for p in walkDirRec(dir / "t"):
+      if p.endsWith("manifest.json"): all.add p
+    sort(all)
+    if all.len > 0: all[0] else: ""
+
+  test "an overlay whose `executions` is not an array is a named finding":
+    let d = freshDemo("shape-executions")
+    let ovs = overlaysWithExecutions(d)
+    check ovs.len > 0
+    let op = ovs[0]
+    var n = parseFile(op)
+    n["executions"] = %*{"selector": "public", "availability": "ready"}
+    writeFile(op, n.pretty & "\n")
+    let errs = findingsOrAbort(d)
+    check errs.anyIt(it.startsWith(rel(d, op)) and "executions" in it and
+                     "not an array" in it)
+    check not errs.anyIt(it.startsWith("ABORTED"))
+
+  test "transaction facts whose `executions` is not an array are a named finding":
+    let d = freshDemo("shape-facts-executions")
+    let fp = firstTxFactsPath(d)
+    check fp.len > 0
+    var n = parseFile(fp)
+    n["executions"] = %"not a list"
+    writeFile(fp, n.pretty & "\n")
+    let errs = findingsOrAbort(d)
+    check errs.anyIt(it.startsWith(rel(d, fp)) and "executions" in it and
+                     "not an array" in it)
+    check not errs.anyIt(it.startsWith("ABORTED"))
+
+  test "a manifest that is not a JSON object is a named finding":
+    let d = freshDemo("shape-manifest")
+    let mp = firstManifestPath(d)
+    check mp.len > 0
+    writeFile(mp, "[1, 2, 3]\n")
+    let errs = findingsOrAbort(d)
+    check errs.anyIt(it.startsWith(rel(d, mp)) and "not an object" in it)
+    check not errs.anyIt(it.startsWith("ABORTED"))
+
+  test "transaction facts that are not a JSON object are a named finding":
+    let d = freshDemo("shape-facts")
+    let fp = firstTxFactsPath(d)
+    check fp.len > 0
+    writeFile(fp, "[\"not\", \"facts\"]\n")
+    let errs = findingsOrAbort(d)
+    check errs.anyIt(it.startsWith(rel(d, fp)) and "not an object" in it)
+    check not errs.anyIt(it.startsWith("ABORTED"))
+
+  test "an overlay that is not a JSON object is a named finding":
+    let d = freshDemo("shape-overlay")
+    let ovs = overlaysWithExecutions(d)
+    check ovs.len > 0
+    let op = ovs[0]
+    writeFile(op, "[]\n")
+    let errs = findingsOrAbort(d)
+    check errs.anyIt(it.startsWith(rel(d, op)) and "not an object" in it)
+    check not errs.anyIt(it.startsWith("ABORTED"))
+
+  test "an overlay execution row that is not an object is a named finding":
+    let d = freshDemo("shape-exec-row")
+    let ovs = overlaysWithExecutions(d)
+    check ovs.len > 0
+    let op = ovs[0]
+    var n = parseFile(op)
+    n["executions"] = %*["ready", 7]
+    writeFile(op, n.pretty & "\n")
+    let errs = findingsOrAbort(d)
+    check errs.anyIt(it.startsWith(rel(d, op) & ".executions[") and
+                     "not an object" in it)
+    check not errs.anyIt(it.startsWith("ABORTED"))
+
+  test "an address list that is not a JSON object is a named finding":
+    let d = freshDemo("shape-addr-list")
+    # The address lists the generation root references, which are the ones the
+    # walk reads.
+    let root = parseFile(d / "d" / DemoChain / "g" / "1" / "root.json")
+    var all: seq[string]
+    for p in root{"maps"}{"addr"}.getElems: all.add d / p.getStr
+    sort(all)
+    check all.len > 0
+    check fileExists(all[0])
+    let ap = all[0]
+    writeFile(ap, "[\"segment\"]\n")
+    let errs = findingsOrAbort(d)
+    check errs.anyIt(it.startsWith(rel(d, ap)) and "not an object" in it)
+    check not errs.anyIt(it.startsWith("ABORTED"))
+
+  test "a registry whose `chains` is not an object is a named finding":
+    let d = freshDemo("shape-registry-chains")
+    let rp = d / "registry" / ("chains.v" & $ContractVersion & ".json")
+    check fileExists(rp)
+    var n = parseFile(rp)
+    n["chains"] = %*[DemoChain]
+    writeFile(rp, n.pretty & "\n")
+    let errs = findingsOrAbort(d)
+    check errs.anyIt(it.startsWith("registry") and "chains" in it and
+                     "not an object" in it)
+    check not errs.anyIt(it.startsWith("ABORTED"))
+
+  test "a tree that publishes under d/ with no chain registry is named up front":
+    let d = freshDemo("shape-no-registry")
+    let rr = "registry/chains.v" & $ContractVersion & ".json"
+    check fileExists(d / rr)
+    removeFile(d / rr)
+    let errs = findingsOrAbort(d)
+    # FIRST, and by its own sentence: whether a later check happens to read the
+    # registry must not decide whether its absence is reported.
+    check errs.len > 0
+    check errs.len > 0 and errs[0].startsWith(rr) and "carries no chain registry" in errs[0]
+    check not errs.anyIt(it.startsWith("ABORTED"))
+
 suite "contract version wiring":
   test "the artifact-schema constant is in lock-step with version.nim":
     check ArtifactSchemaVersion == 3
