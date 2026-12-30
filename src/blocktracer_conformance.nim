@@ -54,8 +54,10 @@
 ## it is where the DISTINCT diagnosis for an un-negotiated read is exercised. The default
 ## is identity, for §1c's rollout reason: reader support ships before any writer emits it.
 ##
-## Exits 0 when all three checks are clean, 1 when any refuses, 2 on a usage error
-## or a missing snapshot tree.
+## Exits 0 when all three checks are clean and every check ran, 1 when any refuses, 2
+## on a usage error or a missing snapshot tree, and 3 when nothing refused and at least
+## one check could not be run (NOT MEASURED). The codes are `validator`'s
+## (`verdictExitCode`), so this command and `blocktracer-validate` read alike.
 ##
 ## It reaches no network and needs no checkout: the contract is compiled into this
 ## binary (`contract_rules` reads the census with `staticRead`), and every path it
@@ -180,17 +182,17 @@ proc main() =
       else:
         if key notin valueFlags:
           stderr.writeLine "error: unknown flag " & a
-          quit 2
+          quit ExitUsage
         if val.len > 0: assign(key, val) else: pending = key
     else:
       if pending.len > 0: assign(pending, a); pending = ""
       else:
         stderr.writeLine "error: unexpected argument " & a
-        quit 2
+        quit ExitUsage
     inc i
 
   if snapshotDir.len == 0:
-    usage(); quit 2
+    usage(); quit ExitUsage
 
   # ── THE ENCODING IS PARSED BEFORE ANYTHING IS PUBLISHED ────────────────────
   #
@@ -201,7 +203,7 @@ proc main() =
   let encParsed = parseContainerEncoding(encodingFlag)
   if not encParsed.ok:
     stderr.writeLine "error: " & encParsed.why
-    quit 2
+    quit ExitUsage
   let containerEncoding = encParsed.enc
 
   # ── THE SUBJECT IS NORMALISED AT PARSE, AND THAT IS A DEFECT REPAIR ─────────
@@ -230,12 +232,12 @@ proc main() =
   if not dirExists(snapshotDir):
     stderr.writeLine "error: no snapshot tree at " & snapshotDir &
       " — a conformance run with no fixture is not a pass"
-    quit 2
+    quit ExitUsage
   if not fileExists(snapshotDir / "snapshot.json"):
     stderr.writeLine "error: " & snapshotDir & " holds no snapshot.json" &
       " — Data-Contract.md §5.1: that one file is read by name, and a directory" &
       " without it is not a snapshot tree"
-    quit 2
+    quit ExitUsage
 
   # ── WHERE THE PUBLISHED TREE GOES ───────────────────────────────────────────
   #
@@ -260,7 +262,7 @@ proc main() =
         " whatever is in it, so this run would judge somebody else's tree as well" &
         " as yours. Name an empty or absent directory, or omit --out and a" &
         " temporary one is used."
-      quit 2
+      quit ExitUsage
   createDir published
 
   echo "snapshot:  " & snapshotDir
@@ -297,6 +299,7 @@ proc main() =
   echo ""
 
   var failed = false
+  var unmeasured = 0   # checks reported NOT MEASURED, by either side
 
   # ── 1. snapshot -> verdict ──────────────────────────────────────────────────
   var ing: IngestResult
@@ -325,6 +328,7 @@ proc main() =
     # SDK's boundary bans `osproc`). Neither is a finding about the tree, and
     # neither may be rendered as a pass. Printed between the two verdicts it
     # belongs to, not folded into either.
+    unmeasured += rep.notMeasured.len
     for f in rep.notMeasured:
       echo "[2/3] producer   NOT MEASURED  " & f.errorLine
     if errs.len == 0:
@@ -359,6 +363,7 @@ proc main() =
     # `localTree` and nothing else: the wrapper only acts on an object whose own
     # manifest declares a scheme.
     let r = consumerConformance(negotiatingLocalTree(published))
+    unmeasured += r.notMeasured.len
     for m in r.notMeasured:
       echo "[3/3] consumer   NOT MEASURED  " & m
     if r.ok:
@@ -373,11 +378,22 @@ proc main() =
 
   if temporary and not keep: removeDir published
 
+  # ── THE VERDICT FAILS CLOSED, ON THE VALIDATOR'S SCHEME (`verdictExitCode`) ──
+  #
+  # A check that could not be run (the NOT MEASURED lines above) is not a pass, so
+  # a run with one outstanding and nothing refused does not print the conforming
+  # verdict and exits `ExitNotMeasured`, the status `blocktracer-validate` uses.
   echo ""
-  if failed:
+  let code = verdictExitCode(failed, unmeasured)
+  case code
+  of ExitConforms:
+    echo "VERDICT: this tree conforms — it ingests, it validates, and a consumer can read it."
+  of ExitNotMeasured:
+    echo "VERDICT: NOT VERIFIED — nothing was refused, and " & $unmeasured &
+      " check(s) marked NOT MEASURED above could not be run. Supply what each one " &
+      "names and run this again."
+  else:
     echo "VERDICT: this tree does NOT conform."
-    quit 1
-  echo "VERDICT: this tree conforms — it ingests, it validates, and a consumer can read it."
-  quit 0
+  quit code
 
 main()

@@ -3,6 +3,11 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    # Node.js, brotli and the tools that carry them (curl, git, wrangler) ONLY, so those
+    # can be raised without moving the Nim, Rust and browser versions every output is
+    # built with. The capture harness (tools/capture) keeps the Node of `nixpkgs`: its pin
+    # is part of the baselines.
+    nixpkgs-node.url = "github:NixOS/nixpkgs/dc6ea0273c338051f4e9a3cbfc6f6525e1a04aa0";
     flake-utils.url = "github:numtide/flake-utils";
 
     # isonim framework + nim-everywhere as pinned, source-only flake inputs, so a
@@ -242,7 +247,7 @@
     # ancestor of abd5aade, so the move is linear.
     #
     # MOVED 2026-11-26 TO 6c28eb93 (the merge of aztec-avm-runtime#25), FOR THE
-    # FOLLOWER. On node 22.21.1 and later, which includes `followerNodejs`'s 22.23.2,
+    # FOLLOWER. On node 22.21.1 and later, which includes `followerNodejs`'s 22.24.0,
     # avm.wasm's `fd_write` goes through node:wasi's V8 fast API callback. uvwasi's
     # allocation in that callback can start a full GC, and the GC's stack walk
     # segfaults (exit 139, no output). That was the 104 unnamed refusals in
@@ -489,7 +494,7 @@
     # removed rather than either set being re-pinned.)
   };
 
-  outputs = { self, nixpkgs, flake-utils, isonim, nim-everywhere, isonim-tui, codetracer-design-system, metacraft-github-actions
+  outputs = { self, nixpkgs, nixpkgs-node, flake-utils, isonim, nim-everywhere, isonim-tui, codetracer-design-system, metacraft-github-actions
             , aztec-avm-runtime, aztec-avm-runtime-historical
             , codetracer-trace-format, aztec-trace-format-nim, noir-fixture-recorder
             , codetracer-evm-recorder, evm-trace-format, codetracer-trace-format-nim
@@ -512,7 +517,15 @@
     }
     // flake-utils.lib.eachDefaultSystem (system:
       let
-        pkgs = import nixpkgs { inherit system; };
+        # Replaced as attributes and not by an overlay: an overlay's brotli would rebuild
+        # everything that links it. curl and git link brotli, wrangler carries a Node, and
+        # curl's dev output puts the brotli it was built with on a shell's PATH. What
+        # `callPackage` fills in by itself still comes from `nixpkgs`, so a package that
+        # needs one of these at run time is handed it by name.
+        nodePkgs = import nixpkgs-node { inherit system; };
+        pkgs = import nixpkgs { inherit system; } // {
+          inherit (nodePkgs) nodejs_22 nodejs_24 brotli curl git wrangler;
+        };
 
         fixtureRecorder = import "${noir-fixture-recorder}/nix/fixture-recorder.nix" { inherit pkgs; };
         fixtureContainerTools = import ./tools/fixtures/compact-container.nix {
@@ -853,6 +866,8 @@
 
         chain = pkgs.callPackage ./tools/chain/nix {
           nodejs = followerNodejs;
+          # The follower ships this git, whose curl unpacks brotli answers: the same raise.
+          inherit (pkgs) git;
           blocktracerSrc = ./.;
           avmRuntimeSrc = aztec-avm-runtime;
           avmRuntimeRev = aztec-avm-runtime.rev;
@@ -1305,7 +1320,9 @@
         # `chain-runtime` cannot do this itself, by design: it is a source tree with no embedded
         # pin, so its `classRecomputers()` refuses.
         packages.aztec-recomputer-runtime =
-          pkgs.callPackage "${aztec-avm-runtime}/nix/replay-recomputer-runtime.nix" { };
+          pkgs.callPackage "${aztec-avm-runtime}/nix/replay-recomputer-runtime.nix" {
+            inherit (pkgs) nodejs_24;
+          };
         packages.aztec-ct-writer-wasm = chain.ctWriterWasm;
         packages.chain-follower = chain.follower;
         packages.chain-follower-nodejs = chain.nodePackage;

@@ -54,6 +54,9 @@ proc publishChain(store: ObjectStore, treeDir, chain: string,
   var o = opts
   if o.containerScanVerdict.len == 0: o.containerScanVerdict = unscannedVerdictFor(treeDir)
   publisher.publishChain(store, treeDir, chain, o)
+import ./runtmp
+import ../src/blocktracer/publish/accept_bootstrap
+import ../src/blocktracer/contract/accepted
 
 # The synthetic demo tree's slug. It is no longer `aztec`: that slug is the Aztec
 # MAINNET's, served at blocktracer.org/aztec, and the fixture moved off it.
@@ -70,7 +73,7 @@ proc synthHash(seed, kind: string, n: int): string =
   "0x" & toLowerAscii($secureHash(seed & "|" & kind & "|" & $n))[0 .. 39]
 
 proc tmp(name: string): string =
-  result = getTempDir() / "blocktracer-publish-test" / name
+  result = testRunDir("blocktracer-publish-test-") / name
   removeDir result
   createDir result
 
@@ -88,6 +91,16 @@ proc findTraceCt(storeDir: string): string =
   ""
 
 const seed = "publish-seed"
+
+proc accepting(tree: string, base = defaultOptions()): PublishOptions =
+  ## `base` with the validator's receipt for `tree`: the path on which the publisher
+  ## appends the tree's generation to the accepted-generations record before its flip
+  ## (Rendering-And-Delivery §4.2b).
+  result = base
+  let r = validateTreeRunWithReceipt(tree)
+  doAssert r.receipt != nil, "the validator issued no receipt for " & tree & ": " &
+    $r.findings.len & " finding(s)"
+  result.acceptReceipt = r.receipt
 
 # ---------------------------------------------------------------------------
 
@@ -163,8 +176,8 @@ suite "M8 — incremental delta: generation 2 uploads only the new block":
   genGen1(tree1, seed)
   genGen2(tree2, seed)
   let store = newLocalObjectStore(dest)
-  let g1 = publishTree(store, tree1, defaultOptions())[0]
-  let g2 = publishTree(store, tree2, defaultOptions())[0]
+  let g1 = publishTree(store, tree1, accepting(tree1))[0]
+  let g2 = publishTree(store, tree2, accepting(tree2))[0]
 
   test "generation 2 resumes from generation 1 and flips the pointer forward":
     check g2.resumedFrom.present
@@ -215,10 +228,10 @@ suite "M8 — resumability: killed before the pointer flip":
   genGen1(tree1, seed)
   genGen2(tree2, seed)
   let store = newLocalObjectStore(dest)
-  discard publishTree(store, tree1, defaultOptions())
+  discard publishTree(store, tree1, accepting(tree1))
 
   test "a run halted before the flip leaves content in place but not yet visible":
-    var opts = defaultOptions()
+    var opts = accepting(tree2)
     opts.haltBeforePointer = true
     let halted = publishTree(store, tree2, opts)[0]
     check halted.haltedBeforePointer
@@ -231,7 +244,7 @@ suite "M8 — resumability: killed before the pointer flip":
 
   test "the restarted run reconstructs state and completes with zero content re-upload":
     # A brand-new publisher process (no in-memory state) resumes purely from the store.
-    let resumed = publishTree(store, tree2, defaultOptions())[0]
+    let resumed = publishTree(store, tree2, accepting(tree2))[0]
     check resumed.resumedFrom.generation == "1"   # read from the store, not memory
     check resumed.contentUploaded.len == 0         # no double-upload
     check resumed.pointerFlipped
@@ -258,7 +271,7 @@ suite "M8 — resumability: killed mid-content, no gap or double-count":
   genGen1(tree1, seed)
   genGen2(tree2, seed)
   let store = newLocalObjectStore(dest)
-  discard publishTree(store, tree1, defaultOptions())
+  discard publishTree(store, tree1, accepting(tree1))
 
   test "a mid-content crash uploads a bounded prefix and does not flip the pointer":
     var opts = defaultOptions()
@@ -277,13 +290,13 @@ suite "M8 — resumability: killed mid-content, no gap or double-count":
     let full = publishTree(refStore, tree2, defaultOptions())[0]
 
     # The mid-crash store already holds 3 of them; the restart uploads the rest.
-    var opts = defaultOptions()
+    var opts = accepting(tree2)
     opts.maxContentUploads = 3
     let d2 = tmp("mid-store-2")
     let s2 = newLocalObjectStore(d2)
-    discard publishTree(s2, tree1, defaultOptions())
+    discard publishTree(s2, tree1, accepting(tree1))
     let crash = publishTree(s2, tree2, opts)[0]
-    let rest = publishTree(s2, tree2, defaultOptions())[0]
+    let rest = publishTree(s2, tree2, accepting(tree2))[0]
 
     let union = toHashSet(crash.contentUploaded & rest.contentUploaded)
     check crash.contentUploaded.len == 3
@@ -3250,3 +3263,358 @@ suite "issue 149 — the pre-flip confirmation prints what it compared":
     check "object(s) were uploaded in bulk and the store does not confirm all of them" in said
     check store.shortKey & " (size " in said
     check not fileExists(dest / "d" / DemoChain / "current.json")
+
+# ---------------------------------------------------------------------------
+# THE ACCEPTED-GENERATIONS RECORD ON THE STORE.
+#
+# The publisher appends a generation to `d/<chain>/accepted.json` only on the
+# validator's receipt for exactly that root's bytes, before its flip, and the flip
+# records the record's head. The record is never content: a tree that carries one is
+# refused. No mocks: the real generator, publisher, local object store and validator.
+# ---------------------------------------------------------------------------
+
+type UnreadableRootStore = ref object of LocalObjectStore
+  ## A store that does not answer for one key, through either read.
+  silent: string
+
+method fetch(s: UnreadableRootStore, key: string): tuple[data: string, outcome: FetchOutcome] =
+  if key == s.silent: ("", foUnreadable) else: procCall fetch(LocalObjectStore(s), key)
+
+method get(s: UnreadableRootStore, key: string): tuple[data: string, ok: bool] =
+  if key == s.silent: ("", false) else: procCall get(LocalObjectStore(s), key)
+
+suite "the accepted-generations record on the store":
+  let tree1 = tmp("acc-tree1")
+  let tree2 = tmp("acc-tree2")
+  genGen1(tree1, seed)
+  genGen2(tree2, seed)
+
+  proc storeWith(name: string, receipt1, receipt2: bool): (string, ObjectStore) =
+    let d = tmp(name)
+    let s = newLocalObjectStore(d)
+    discard publishTree(s, tree1, (if receipt1: accepting(tree1) else: defaultOptions()))
+    discard publishTree(s, tree2, (if receipt2: accepting(tree2) else: defaultOptions()))
+    (d, ObjectStore(s))
+
+  proc snapshotOf(dir: string): seq[(string, string)] =
+    for p in walkDirRec(dir): result.add (p.relativePath(dir), $secureHash(readFile(p)))
+    result.sort()
+
+  proc digestOf(d, gen: string): string = rootDigest(readFile(d / rootPath(DemoChain, gen)))
+
+  template refusal(body: untyped): string =
+    ## The message of the `PublishError` `body` raises, or "" when it raises none:
+    ## an arm asserts WHICH refusal it got, not only that there was one.
+    var msg = ""
+    try:
+      body
+    except PublishError as e:
+      msg = e.msg
+    msg
+
+  test "control: both generations accepted, the pointer names the head":
+    let (d, s) = storeWith("acc-both", true, true)
+    let (rec, present, _) = storedAccepted(s, DemoChain)
+    check present
+    check rec.entries.mapIt(it.generation) == @["1", "2"]
+    check rec.entries.allIt(it.validatedUnder == ValidationRules)
+    check verifyChain(rec).error.len == 0
+    check parseFile(d / "d" / DemoChain / "current.json"){"acceptedHead"}.getStr == rec.head
+    let errs = validateTree(d)
+    for e in errs: echo "  ERR ", e
+    check errs.len == 0
+
+  test "a receipt into a chain published before the record: nothing appended, bootstrap":
+    let d = tmp("acc-deferred")
+    let s = newLocalObjectStore(d)
+    discard publishTree(s, tree1, defaultOptions())
+    let res = publishTree(s, tree2, accepting(tree2))
+    check res[0].pointerFlipped and res[0].acceptDeferredToBootstrap
+    check not fileExists(d / acceptedPath(DemoChain))
+    check parseFile(d / "d" / DemoChain / "current.json"){"acceptedHead"} == nil
+
+  test "a root only the store holds: read there, and refused when the store is silent":
+    # A tree rendered over a generation the store already holds carries no root of it.
+    let (d, _) = storeWith("acc-store-root", true, true)
+    let over = tmp("acc-tree-over")
+    copyDir(tree2, over)
+    let rootKey = rootPath(DemoChain, "2")
+    removeFile(over / rootKey)
+    # The source-display rule's own gate needs the root in the tree, so the chain is
+    # published here under a recorder that rule does not judge.
+    for t in [d, over]:
+      let reg = t / "registry" / "chains.v1.json"
+      var doc = parseFile(reg)
+      doc["chains"][DemoChain]["recorder"]["id"] = %"a-recorder-the-rule-does-not-judge"
+      writeFile(reg, doc.pretty & "\n")
+    check not chainJudgedBySourceDisplay(over, DemoChain)
+    let pointer = d / "d" / DemoChain / "current.json"
+    let before = readFile(pointer)
+    let head = parseJson(before){"acceptedHead"}.getStr
+    check head.len > 0
+    let silent = UnreadableRootStore(root: d, silent: rootKey)
+    let msg = refusal((discard publishTree(silent, over, accepting(tree2))))
+    check "the validation receipt cannot be compared with it" in msg
+    if "cannot be compared" notin msg: echo "  got: ", msg
+    check readFile(pointer) == before
+    # Control: the same tree over the store that answers publishes and keeps the head.
+    discard publishTree(newLocalObjectStore(d), over, accepting(tree2))
+    check parseFile(pointer){"acceptedHead"}.getStr == head
+    # A root neither the tree nor the store holds: nothing is appended, and the head of
+    # the record the store has stays on the pointer.
+    let (d1, _) = storeWith("acc-no-root", true, false)
+    removeFile(d1 / rootKey)
+    copyFile(d / "registry" / "chains.v1.json", d1 / "registry" / "chains.v1.json")
+    let recordKey = acceptedPath(DemoChain)
+    let record = readFile(d1 / recordKey)
+    let headOne = storedAccepted(newLocalObjectStore(d1), DemoChain).record.head
+    discard publishTree(newLocalObjectStore(d1), over, accepting(tree2))
+    check readFile(d1 / recordKey) == record
+    check parseFile(d1 / "d" / DemoChain / "current.json"){"acceptedHead"}.getStr == headOne
+
+  test "an accepted root that was changed afterwards fails":
+    let (d, _) = storeWith("acc-tampered-root", true, true)
+    var root = parseFile(d / rootPath(DemoChain, "1"))
+    root["probe"] = %1
+    writeFile(d / rootPath(DemoChain, "1"), root.pretty & "\n")
+    check validateTree(d).anyIt("root changed after it was accepted" in it)
+
+  test "an entry below the schema floor is not accepted":
+    let d = tmp("acc-schema")
+    let s = newLocalObjectStore(d)
+    discard publishTree(s, tree1, defaultOptions())
+    # The writer refuses such an entry itself, so it is written as bytes here, the
+    # way a hand edit of the bucket would.
+    var bad = AcceptedRecord(chain: DemoChain)
+    bad.entries.add bad.nextEntry("1", MinArtifactSchemaVersion - 1, digestOf(d, "1"),
+                                  ValidationRules)
+    check "below the schema floor" in refusal((discard appendAccepted(s, bad)))
+    writeFile(d / acceptedPath(DemoChain), serialize(bad))
+    discard publishTree(s, tree2, accepting(tree2))
+    check validateTree(d).anyIt("entries[1]" in it and "below the schema floor" in it)
+
+  test "the writer refuses a rewrite, a reorder and a shortening, and re-accepting is a no-op":
+    let (_, s) = storeWith("acc-writer", true, true)
+    let (rec, _, _) = storedAccepted(s, DemoChain)
+    var rewritten = rec
+    rewritten.entries[0].rootSha256 = rootDigest("x")
+    expect PublishError: discard appendAccepted(s, rewritten)
+    var reordered = rec
+    reordered.entries = @[rec.entries[1], rec.entries[0]]
+    expect PublishError: discard appendAccepted(s, reordered)
+    var shortened = rec
+    shortened.entries.setLen(1)
+    expect PublishError: discard appendAccepted(s, shortened)
+    # The same generation with the same digest, schema and rule set: nothing changes.
+    let asv = rec.entries[1].artifactSchemaVersion
+    let again = acceptGeneration(s, DemoChain, "2", rec.entries[1].rootSha256, asv,
+                                 ValidationRules)
+    check again.entries == rec.entries
+    # With another digest, or under another rule set: refused.
+    expect PublishError:
+      discard acceptGeneration(s, DemoChain, "2", rootDigest("y"), asv, ValidationRules)
+    expect PublishError:
+      discard acceptGeneration(s, DemoChain, "2", rec.entries[1].rootSha256, asv,
+                               "blocktracer/validation-rules/other")
+    check storedAccepted(s, DemoChain).record.entries == rec.entries
+
+  test "the publisher refuses a tree that carries a record, and a receipt for other bytes":
+    let t = tmp("acc-tree-with-record")
+    copyDir(tree1, t)
+    writeFile(t / acceptedPath(DemoChain), "{}")
+    let s = newLocalObjectStore(tmp("acc-refuse-store"))
+    check "is written only by the publisher" in
+      refusal((discard publishTree(s, t, defaultOptions())))
+    var opts = accepting(tree1)
+    opts.acceptReceipt["generations"][0]["rootSha256"] = %rootDigest("other bytes")
+    let s2 = newLocalObjectStore(tmp("acc-refuse-store-2"))
+    check "is not the digest of" in refusal((discard publishTree(s2, tree1, opts)))
+    check readSyncState(s2, DemoChain).present == false   # nothing flipped
+    # A receipt entry that names no rule set, one it does not know, one below the
+    # floor, one whose version differs from the root's, and one without a version:
+    # each refused by the rule the validator applies, before anything is appended.
+    let cases = [
+      ("validatedUnder", newJNull(), "lacks an integer artifactSchemaVersion"),
+      ("validatedUnder", %"blocktracer/validation-rules/later",
+       "a rule set this validator does not know"),
+      ("artifactSchemaVersion", %(MinArtifactSchemaVersion - 1), "below the schema floor"),
+      ("artifactSchemaVersion", %(MinArtifactSchemaVersion + 1), "and its root declares"),
+      ("artifactSchemaVersion", newJNull(), "lacks an integer artifactSchemaVersion")]
+    for i, (member, value, phrase) in cases:
+      var o = accepting(tree1)
+      if value.kind == JNull: o.acceptReceipt["generations"][0].delete(member)
+      else: o.acceptReceipt["generations"][0][member] = value
+      let s3 = newLocalObjectStore(tmp("acc-refuse-store-r" & $i))
+      let msg = refusal((discard publishTree(s3, tree1, o)))
+      check phrase in msg
+      if phrase notin msg: echo "  case ", i, ": ", msg
+      check readSyncState(s3, DemoChain).present == false
+
+  test "a record cut back or removed under the pointer's head is not extended":
+    # Truncated to an older prefix: it verifies on its own, and the pointer's head is
+    # not among its hashes.
+    let (d, s) = storeWith("acc-cut-back", true, true)
+    let (rec, _, _) = storedAccepted(s, DemoChain)
+    var older = rec
+    older.entries.setLen(1)
+    writeFile(d / acceptedPath(DemoChain), serialize(older))
+    check "cut back or replaced" in refusal((discard appendAccepted(s, rec)))
+    # Removed while the pointer still records its head.
+    removeFile(d / acceptedPath(DemoChain))
+    check "the record was removed" in refusal((discard appendAccepted(s, older)))
+    check not fileExists(d / acceptedPath(DemoChain))
+
+  test "an acceptedHead the tree's own current.json carries is not passed through":
+    let t = tmp("acc-tree-own-head")
+    copyDir(tree1, t)
+    var c = parseFile(t / "d" / DemoChain / "current.json")
+    c["acceptedHead"] = %rootDigest("a head from nowhere")
+    writeFile(t / "d" / DemoChain / "current.json", c.pretty & "\n")
+    let d = tmp("acc-own-head-store")
+    let s = newLocalObjectStore(d)
+    let res = publishTree(s, t, defaultOptions())
+    check res[0].pointerFlipped
+    check parseFile(d / "d" / DemoChain / "current.json"){"acceptedHead"} == nil
+
+  test "the bootstrap plans the current generation only; --apply writes it; a mismatch is refused":
+    let (d, s) = storeWith("acc-boot", false, false)
+    let before = snapshotOf(d)
+    let plan = planBootstrap(d)
+    check snapshotOf(d) == before                          # the plan wrote nothing
+    check plan.chains.len == 1
+    let cp = plan.chains[0]
+    check cp.rows.mapIt(it.generation) == @["2"]           # the current one only
+    check cp.rows.allIt(it.passed and it.current)
+    check cp.record.entries.len == 1
+    check cp.record.entries[0].validatedUnder == ValidationRules
+    let lines = render(plan)
+    check lines.anyIt("would write entry 0" in it and ValidationRules in it)
+    check lines.anyIt("acceptedHead would be: " & cp.head in it)
+    var log: seq[string]
+    applyBootstrap(s, plan, log)
+    check storedAccepted(s, DemoChain).record.entries == cp.record.entries
+    check parseFile(d / "d" / DemoChain / "current.json"){"acceptedHead"}.getStr == cp.head
+    let errs = validateTree(d)
+    for e in errs: echo "  ERR ", e
+    check errs.len == 0
+    # Applying the same plan again: the record equals it, nothing changes.
+    var log2: seq[string]
+    applyBootstrap(s, plan, log2)
+    check log2.anyIt("already equals the plan" in it)
+    # A store whose record differs from the plan is refused: a record holding
+    # generation 1 alone, written through the one writer.
+    let (d3, s3) = storeWith("acc-boot-mismatch", false, false)
+    discard acceptGeneration(s3, DemoChain, "1", digestOf(d3, "1"),
+                             MinArtifactSchemaVersion, ValidationRules)
+    let plan3 = planBootstrap(d3)
+    var log3: seq[string]
+    check "differs from the plan" in refusal(applyBootstrap(s3, plan3, log3))
+
+  test "the bootstrap checks the pointer before it writes anything":
+    # The pointer moved after the plan: refused, and no record is written.
+    block:
+      let (d, s) = storeWith("acc-boot-moved", false, false)
+      let plan = planBootstrap(d)
+      var c = parseFile(d / "d" / DemoChain / "current.json")
+      c["generation"] = %"1"
+      writeFile(d / "d" / DemoChain / "current.json", c.pretty & "\n")
+      var log: seq[string]
+      check "re-plan" in refusal(applyBootstrap(s, plan, log))
+      check not fileExists(d / acceptedPath(DemoChain))
+    # The pointer records a head of a record that was lost: refused, nothing written.
+    block:
+      let (d, s) = storeWith("acc-boot-lost", false, false)
+      let plan = planBootstrap(d)
+      var c = parseFile(d / "d" / DemoChain / "current.json")
+      c["acceptedHead"] = %rootDigest("the head of a lost record")
+      writeFile(d / "d" / DemoChain / "current.json", c.pretty & "\n")
+      var log: seq[string]
+      check "restore it rather than bootstrap anew" in refusal(applyBootstrap(s, plan, log))
+      check not fileExists(d / acceptedPath(DemoChain))
+
+  test "the bootstrap refuses by name a tree with no registry, and the validator names it":
+    # A snapshot of the data plane without `registry/` cannot be planned: every
+    # generation is judged against the chain's registry row. The plan is a named
+    # refusal, never a crash, and writes nothing; the validator reports the missing
+    # registry as a finding.
+    let (d, _) = storeWith("acc-boot-noregistry", false, false)
+    removeDir(d / "registry")
+    check not dirExists(d / "registry")
+    let before = snapshotOf(d)
+    var msg = ""
+    try:
+      discard planBootstrap(d)
+    except PublishError as e:
+      msg = e.msg
+    check "has no registry/chains.v1.json" in msg
+    check snapshotOf(d) == before
+    check validateTree(d).anyIt("carries no chain registry" in it)
+
+  test "the bootstrap refuses by name a tree whose chain pointer is missing or unreadable":
+    # No chain pointer at all: there is nothing to plan, which is a refusal and not
+    # an empty plan.
+    let (d, _) = storeWith("acc-boot-nopointer", false, false)
+    removeFile(d / "d" / DemoChain / "current.json")
+    var msg = ""
+    try:
+      discard planBootstrap(d)
+    except PublishError as e:
+      msg = e.msg
+    check "current.json" in msg
+    # A pointer that is not JSON, or names no generation, is named, not skipped.
+    for bad in ["not json", "{}", "[]", "{\"generation\": 7}"]:
+      let (d2, _) = storeWith("acc-boot-badpointer", false, false)
+      writeFile(d2 / "d" / DemoChain / "current.json", bad)
+      var msg2 = ""
+      try:
+        discard planBootstrap(d2)
+      except PublishError as e:
+        msg2 = e.msg
+      check ("d/" & DemoChain & "/current.json") in msg2
+    # A store with no data plane at all is refused by name too.
+    let empty = tmp("acc-boot-nodataplane")
+    var msg3 = ""
+    try:
+      discard planBootstrap(empty)
+    except PublishError as e:
+      msg3 = e.msg
+    check "d/" in msg3
+
+  test "an accepted-generations record with an incomplete entry is a finding, not a crash":
+    # Every member of an entry is required; one that is absent is reported by the
+    # validator against the record, and the plan over the same tree completes.
+    let (d, _) = storeWith("acc-incomplete-entry", true, true)
+    let rec = parseFile(d / acceptedPath(DemoChain))
+    for member in ["prev", "validatedUnder"]:
+      var r = rec.copy
+      r["entries"][0].delete(member)
+      writeFile(d / acceptedPath(DemoChain), r.pretty & "\n")
+      check validateTree(d).anyIt(acceptedPath(DemoChain) in it and
+                                  "is not an accepted-generations record" in it)
+    let plan = planBootstrap(d)
+    check plan.chains.len == 1
+
+  test "a generation root that declares no artifactSchemaVersion is refused by the plan and the receipt":
+    # The client derives trace addresses under one schema version, and the walk
+    # refuses a trace of a generation whose root states another, none included. The
+    # plan names such a root and writes no entry for it; the receipt is not issued.
+    # Neither may crash on the absent member.
+    let (d, _) = storeWith("acc-boot-nofield", false, false)
+    var root = parseFile(d / rootPath(DemoChain, "2"))
+    root.delete("artifactSchemaVersion")
+    writeFile(d / rootPath(DemoChain, "2"), root.pretty & "\n")
+    let plan = planBootstrap(d)
+    check plan.chains.len == 1
+    check plan.chains[0].rows.mapIt(it.generation) == @["2"]
+    check not plan.chains[0].rows[0].passed
+    check plan.chains[0].rows[0].findings.anyIt("declares no artifactSchemaVersion" in it)
+    check plan.chains[0].rows[0].rootSha256.len > 0
+    check plan.chains[0].record.entries.len == 0
+    let t = tmp("acc-receipt-nofield")
+    copyDir(tree2, t)
+    var root2 = parseFile(t / rootPath(DemoChain, "2"))
+    root2.delete("artifactSchemaVersion")
+    writeFile(t / rootPath(DemoChain, "2"), root2.pretty & "\n")
+    let r = validateTreeRunWithReceipt(t)
+    check r.receipt == nil
+    check r.findings.anyIt("no artifactSchemaVersion" in it.message)

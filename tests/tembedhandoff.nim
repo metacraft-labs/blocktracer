@@ -26,6 +26,7 @@ import std/[unittest, os, json, strutils, sha1]
 
 import ../src/blocktracer_client_embed
 import ../src/blocktracer/demo/generator
+import ./runtmp
 
 const
   Chain = "demo"
@@ -39,7 +40,7 @@ const
 proc synthHash(seed, kind: string, n: int): string =
   "0x" & toLowerAscii($secureHash(seed & "|" & kind & "|" & $n))[0 .. 39]
 
-let dir = getTempDir() / "blocktracer-embed-handoff-test"
+let dir = testRunDir("blocktracer-embed-handoff-test-") / "tree"
 removeDir dir
 createDir dir
 discard generate(DemoConfig(outDir: dir, seed: "handoff",

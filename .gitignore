@@ -25,6 +25,7 @@ nimcache/
 /src/blocktracer_demo_gen
 /src/blocktracer_validate
 /src/blocktracer_publish
+/src/blocktracer_accept_generations
 # The conformance kit's two commands, built the same way by `just conformance`
 # and `just client-conformance`.
 /src/blocktracer_client_conformance

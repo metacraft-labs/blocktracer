@@ -354,7 +354,9 @@ test-runquota-bridge:
 # `tools/chain/*-selftest.{mjs,sh}` must be either in that registry or in its
 # short, commented list of suites deliberately run elsewhere — so a suite that is
 # never registered, or one dropped from both the registry and this body, is a red
-# rather than a test that quietly stopped running.
+# rather than a test that quietly stopped running. The same suite also sweeps
+# every suite-shaped file under `tools/**` and fails on one that no workflow
+# step and no recipe runs, unless it is listed as an exception with a reason.
 #
 # `yield-method-selftest` IS THE ONE WHOSE SUBJECT IS A COMMITTED READING, and it
 # was added because the two readings in `tools/chain/measurements/` were read by
@@ -449,6 +451,26 @@ test-runquota-bridge:
 # workflow whose assembly is moved back below the branch it refuses by name.
 check-publish-flags *ARGS:
     node tools/deploy/check-publish-flags.mjs {{ARGS}}
+
+# Does every workflow that uploads a site tree run `validate` over that tree first?
+#
+# Reads publish-r2-site.yml, deploy-cloudflare-pages.yml, r2-staging.yml and
+# publish-r2.yml and asserts, per upload job: one step named "Validate the tree about
+# to be uploaded (blocktracer_validate)" runs `just validate-release <dir>` over the
+# directory the upload step reads, unconditionally, before every upload step, with
+# nothing between it and the upload except steps on a read-only allow-list; the
+# validate step passes `--pointer-targets` only in publish-r2.yml's render-over-live
+# branch; and, in every workflow, `--pointer-targets "$LIVE_ORIGIN"` is an argument
+# of the validator's own command line or of check-served-trees.mjs and of no other
+# command (the Pages deploy may give the latter its own directory instead); and,
+# where the publisher uploads (publish-r2-site.yml, r2-staging.yml, publish-r2.yml),
+# the validate step writes the validation receipt and every publisher command reads
+# that same receipt. Each workflow is then mutated in memory, and every mutation must
+# be refused by the rule it breaks; publish-r2.yml's validate step must also carry its
+# own timeout of at most 180 minutes. It checks where the validator runs, not what it
+# judges. CI runs it in `deploy-gates`.
+check-validate-before-upload:
+    node tools/deploy/check-validate-before-upload.mjs
 
 # Nothing the site points at is missing — the gate INCREMENTAL-PUBLISH.md §5 names as
 # the prerequisite for the first incremental publish, "not after".
@@ -1742,9 +1764,30 @@ noir-engine-dap-test: prepare-recordings
 demo-gen out="demo-site" seed="blocktracer-demo-0": prepare-recordings
     nim c -r --hints:off src/blocktracer_demo_gen.nim --out:{{out}} --seed:{{seed}}
 
-# Validate a static tree against the contract.
-validate dir="demo-site":
-    nim c -r --hints:off src/blocktracer_validate.nim {{dir}}
+# Validate a static tree against the contract. ARGS go to the validator, e.g.
+# `--pointer-targets DIR` (read src/blocktracer_validate.nim's header). Each
+# argument reaches it as one word, whatever spaces it holds (`positional-arguments`,
+# `"$@"`): `{{args}}` would be re-split by the shell.
+[positional-arguments]
+validate dir="demo-site" *args:
+    nim c -r --hints:off src/blocktracer_validate.nim "$@"
+
+# The same check, with the validator built `-d:release`: the deploy workflows run it
+# over the site directory before uploading it. It judges the data plane reached from
+# each chain pointer and the tree's own files (links, stray HTML, host control
+# files); its scope is stated in docs/data-contract.md. Any non-zero exit
+# refuses the tree: 1 conformance errors, 2 usage, 3 a check that could not be run
+# (NOT MEASURED). It runs the same program over the same arguments as `validate`
+# and differs only in the compiler flag.
+[positional-arguments]
+validate-release dir *args:
+    nim c -r --hints:off -d:release src/blocktracer_validate.nim "$@"
+
+# The one-time accepted-generations bootstrap (docs/data-contract.md, "Bootstrapping the
+# accepted-generations record"). With only `--tree <snapshot>` it PLANS and writes
+# nothing; `--apply --log FILE --backend …` writes through the publisher's writer.
+accept-generations *args:
+    nim c -r --hints:off -d:release src/blocktracer_accept_generations.nim {{args}}
 
 # Generate a demo tree and validate it (the M5c end-to-end check).
 demo: (demo-gen) (validate)
@@ -2619,8 +2662,10 @@ journeys-selftest-verdict:
 journeys-selftest-diagnosis:
     node tools/journeys/selftest-diagnosis-test.mjs
 
-# All four VD.0 verifications, end to end.
+# All four VD.0 verifications, end to end. The settle suite is named here so
+# a missed load wait is checked even when the capture regeneration never starts.
 capture-selftest:
+    node tools/capture/settle-selftest.mjs
     node tools/capture/selftest.mjs
 
 # ── Review brief and the quality gate (VD.1) ────────────────────────────────
@@ -3008,8 +3053,11 @@ eth-follower-proof *ARGS:
 
 # Prepare the complete historical fixture population with pinned real producers.
 # The index check catches old recordings an additions-only hook cannot see.
+# The canary needs the same pinned NARGO and CT_COMPACT_CONTAINER as preparation;
+# `packages.fixture-recordings` already runs it before recording.
 prepare-recordings:
     node tools/fixtures/check-recordings-policy.mjs
+    node tools/fixtures/recorder-env-canary-selftest.mjs
     node tools/fixtures/prepare-recordings.mjs
 
 recordings-test:
@@ -3017,6 +3065,11 @@ recordings-test:
     node tools/fixtures/prepare-recordings-selftest.mjs
     node tools/fixtures/check-recordings-wiring.mjs --selftest
     node tools/fixtures/check-recordings-wiring.mjs
+
+# The stored-encoding answer comes from the manifest beside a container.
+# Offline and node only.
+stored-encoding-selftest:
+    node tools/lib/stored-encoding-selftest.mjs
 
 prepare-template:
     node tools/fixtures/template-placeholders.mjs

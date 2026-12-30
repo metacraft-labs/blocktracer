@@ -1164,6 +1164,31 @@ jobs:
           nix develop .#ci --command node tools/deploy/check-recordings-named.mjs \
             --dir site --live-origin "$LIVE_ORIGIN"
 
+      - name: Validate the tree about to be uploaded (blocktracer_validate)
+        # Runs over `site/`, the tree `Publish` hands to `blocktracer-publish --tree site`,
+        # after its last change (the pinned pointers and the vendored replay engine above)
+        # and before anything writes to the bucket. It runs on a dry run too. A conformance
+        # error fails the job here, before any upload.
+        #
+        # With render-over-live, the chain pointers in `site/` name generations that are
+        # in the bucket already, and the staging step's copy of the bucket's data plane is
+        # where they are read from: those objects are validated there, in full, and a
+        # pointer target found in neither tree fails. In every other mode the whole data
+        # plane must be in `site/`.
+        #
+        # Bounded on its own, well inside the job's ceiling. A step that times out
+        # fails the job, so the publish below does not run.
+        timeout-minutes: 180
+        env:
+          RENDER_OVER_LIVE: ${{ inputs.render-over-live }}
+        run: |
+          set -euo pipefail
+          if [ "$RENDER_OVER_LIVE" = "true" ]; then
+            nix develop .#ci --command just validate-release site --pointer-targets "$LIVE_ORIGIN" --receipt "$RUNNER_TEMP/validation-receipt.json"
+          else
+            nix develop .#ci --command just validate-release site --receipt "$RUNNER_TEMP/validation-receipt.json"
+          fi
+
       - name: Publish
         env:
           AWS_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
@@ -1306,7 +1331,7 @@ jobs:
             # classification, the lease and the pointer order without a
             # credential and without touching the bucket.
             ./blocktracer-publish --tree site --backend local --dest "$RUNNER_TEMP/dry" \
-              "${REFRESH[@]}" "${CHAIN_ARG[@]}"
+              "${REFRESH[@]}" "${CHAIN_ARG[@]}" --accept-receipt "$RUNNER_TEMP/validation-receipt.json"
             echo "dry run: $(find "$RUNNER_TEMP/dry" -type f | wc -l) objects would be written" \
                  "under the SAME flags the real run would use (${REFRESH[*]:-no --refresh}," \
                  "${CHAIN_ARG[*]:-every chain})"
@@ -1370,7 +1395,7 @@ jobs:
             --backend s3 \
             --bucket "$BUCKET" \
             --endpoint "$ENDPOINT" \
-            "${REFRESH[@]}" "${CHAIN_ARG[@]}" "${BREAK[@]}"
+            "${REFRESH[@]}" "${CHAIN_ARG[@]}" "${BREAK[@]}" --accept-receipt "$RUNNER_TEMP/validation-receipt.json"
 
       # A green publish is a claim about a process; the objects being served
       # is a claim about the bucket. This project has been bitten by that

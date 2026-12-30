@@ -338,6 +338,11 @@ jobs:
       - name: Generate the conformance template placeholders
         run: node tools/fixtures/template-placeholders.mjs
 
+      - name: Does a stored container's Content-Encoding come from its manifest?
+        # Offline and node only. The suite was named by no workflow step and no
+        # recipe, so nothing ran it.
+        run: node tools/lib/stored-encoding-selftest.mjs
+
       - name: Does the asset gate bite? (existence — every reference resolves)
         # Eleven arms, each a single mutation of a synthetic publish tree, each
         # asserting that the check WRITTEN for it is the one that goes red.
@@ -354,6 +359,24 @@ jobs:
         # costs a whole publish to discover. Demonstrated red against a copy of
         # the workflow with the assembly moved back below the branch.
         run: node tools/deploy/check-publish-flags.mjs
+
+      # Every workflow that uploads a site tree validates that tree first: the step
+      # exists, runs the release recipe over the uploaded directory, is unconditional,
+      # comes before every upload step, and nothing outside a read-only allow-list
+      # runs between it and the upload. In every workflow, `--pointer-targets
+      # "$LIVE_ORIGIN"` is an argument only of the validator's own command line or
+      # of check-served-trees.mjs (V8); only the Pages deploy, which replaces all that
+      # its origin serves, may name its own directory there, and only for the latter.
+      # Where the publisher uploads, the validate step writes the validation receipt and
+      # the publisher reads that same receipt (V9).
+      # It then mutates each workflow in memory (step removed, moved after the
+      # upload, aimed elsewhere, an unknown step inserted, allowed to fail, the flag
+      # passed elsewhere, the debug recipe, the condition rebound, its timeout
+      # removed, the receipt dropped or mismatched, a second tree handed to the
+      # publisher) and requires every mutation to be refused by the rule it breaks,
+      # and runs V8's accept and refuse cases. 60 arms.
+      - name: Is every uploaded site tree validated before the upload?
+        run: node tools/deploy/check-validate-before-upload.mjs
 
       - name: Does the stale-neighbour gate bite? (nothing the site points at is missing)
         # Thirty-seven arms over synthetic published trees, fifteen of them over a
@@ -681,7 +704,7 @@ jobs:
         run: node tools/chain/aztec-network-config-selftest.mjs
 
       - name: Is every untraced transaction explained, and is the set closed?
-        # ING-3, 321 assertions plus one per suite in `refusal-selftest.mjs`'s
+        # ING-3, 347 assertions plus one per suite in `refusal-selftest.mjs`'s
         # chain-selftest registry (that registry arm reads one count per suite),
         # so registering a suite does not edit this line. The reason it is
         # offline is the reason it exists. A 400-block mainnet backfill exited 0
@@ -1380,7 +1403,9 @@ jobs:
         # here and no line in `just chain-selftest`'s body — and that registry was a
         # hard-coded list rather than a directory sweep, so no gate could notice.
         # `refusal-selftest.mjs` now also sweeps `tools/chain/` and fails on a
-        # selftest file that is neither registered nor listed as run elsewhere.
+        # selftest file that is neither registered nor listed as run elsewhere,
+        # and sweeps `tools/**` for a suite that no workflow step and no recipe
+        # runs.
         #
         # WHAT IS WORTH TESTING IS THE REFUSALS, not the happy path: the happy path is
         # assembly, and `blocktracer-chain-ingest` validates every assembled member
@@ -1783,6 +1808,63 @@ jobs:
           nix develop .#ci --command bash -c '
             nim c -r --hints:off src/blocktracer_demo_gen.nim --out:demo-site &&
             nim c -r --hints:off src/blocktracer_validate.nim demo-site'
+
+      - name: The validator refuses a broken copy of the demo tree
+        # The step above is the control: the intact demo-site validates. This
+        # breaks two copies of it in ways the validator checks, and runs the same
+        # `just validate` recipe the upload workflows run before uploading, which
+        # must refuse each one with a verdict that names the defect:
+        #
+        #   * a chain pointer (`d/<chain>/current.json`) that is not JSON, which
+        #     the walk always reads ("invalid JSON");
+        #   * every trace container (`*.ct`) removed while the manifests still
+        #     name them ("container file missing").
+        #
+        # A non-zero exit alone is not enough, since a compile failure exits
+        # non-zero too, so each arm also requires the `FAIL:` verdict and the
+        # finding's own words.
+        run: |
+          set -uo pipefail
+          expect_refused() {
+            local dir="$1" phrase="$2" out rc
+            out="$(nix develop .#ci --command just validate "$dir" 2>&1)"
+            rc=$?
+            printf '%s\n' "$out" | tail -n 15
+            if [ "$rc" -eq 0 ]; then
+              echo "::error::the validator accepted $dir"; return 1
+            fi
+            if ! printf '%s\n' "$out" | grep -q '^FAIL: '; then
+              echo "::error::the validator reached no verdict on $dir (exit $rc)"; return 1
+            fi
+            if ! printf '%s\n' "$out" | grep -qF -- "$phrase"; then
+              echo "::error::the validator refused $dir without reporting: $phrase"; return 1
+            fi
+            echo "refused as expected: $dir ($phrase)"
+          }
+          fail=0
+
+          rm -rf demo-site-bad-pointer
+          cp -r demo-site demo-site-bad-pointer
+          chain_dir="$(find demo-site-bad-pointer/d -mindepth 1 -maxdepth 1 -type d | sort | awk 'NR == 1')"
+          if [ -z "$chain_dir" ] || [ ! -f "$chain_dir/current.json" ]; then
+            echo "::error::the demo tree has no d/<chain>/current.json to break"; fail=1
+          else
+            printf '{' >"$chain_dir/current.json"
+            expect_refused demo-site-bad-pointer "invalid JSON" || fail=1
+          fi
+
+          rm -rf demo-site-no-container
+          cp -r demo-site demo-site-no-container
+          removed="$(find demo-site-no-container -name '*.ct' -type f -print -delete | wc -l)"
+          echo "removed $removed container(s)"
+          if [ "$removed" -eq 0 ]; then
+            echo "::error::the demo tree has no .ct container to remove"; fail=1
+          else
+            expect_refused demo-site-no-container "container file missing" || fail=1
+          fi
+
+          rm -rf demo-site-bad-pointer demo-site-no-container
+          exit "$fail"
 
       - name: Publisher releases its lease on SIGTERM
         # Publishing-And-Caching §2.5: a stopped or timed-out publish must not
@@ -2319,6 +2401,14 @@ jobs:
         env:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
         run: nix develop .#capture --command npm --prefix tools/capture ci --no-audit --no-fund
+
+      - name: Does a missed load wait say what the page was doing?
+        # Needs Playwright, which the step above installs. `selftest.mjs`
+        # invokes the same suite, but only after a full capture regeneration
+        # succeeds, so a capture failure skipped it. Running it here, before
+        # the capture, names it on a command line and keeps the missed-wait
+        # check independent of the screenshot set.
+        run: nix run .#capture-env -- node tools/capture/settle-selftest.mjs
 
       - name: The pinned-environment detector's negative controls
         # Every way of CLAIMING the environment without being in it: a bare

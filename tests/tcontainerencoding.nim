@@ -60,7 +60,7 @@
 ## pass or to a false finding. The only honest way to drive it is to take the decoder off
 ## `PATH` for the duration of one arm, which those arms do and restore afterwards.
 
-import std/[unittest, os, json, strutils]
+import std/[unittest, os, osproc, json, strutils]
 
 import ../src/blocktracer/chain/ingest
 import ../src/blocktracer/chain/contract_rules
@@ -604,8 +604,153 @@ suite "the object store: a local directory carries its encoding in `_headers`":
     ck got.data == "hello"
     ck not fileExists(d / "store" / "_headers")
 
+suite "the command-line validator fails closed on a check it could not run":
+  # `blocktracer-validate` is what every deploy path runs over the tree it is about
+  # to upload, and the upload goes ahead on its exit status alone. A NOT MEASURED
+  # check is not a pass, so the command must not exit 0 with one outstanding: it
+  # exits `ExitNotMeasured` (3), distinct from findings (1) and a usage error (2),
+  # and prints no `OK:` verdict.
+  #
+  # The binary is BUILT here and run as a subprocess, because the exit status is
+  # the contract under test and nothing in-process returns it.
+  setup:
+    let snap = makeSnapshotTree("cli")
+    let brTree = publish(snap, ceBrotli)
+
+  proc corruptContainer(tree: string) =
+    ## Replace the stored container with bytes that are neither a CTFS container
+    ## nor a brotli stream, and keep `storedBytes`/`storedHash` describing them, so
+    ## the object AT REST is consistent and only the decode can fail.
+    let junk = "not brotli, not a container: " & "x".repeat(64)
+    for p in walkDirRec(tree):
+      if p.endsWith("trace.ct"): writeFile(p, junk)
+    for q in walkDirRec(tree):
+      if q.endsWith("manifest.json"):
+        var m = parseJson(readFile(q))
+        m["container"]["storedBytes"] = %junk.len
+        m["container"]["storedHash"] = %contentHashSha1(junk)
+        writeFile(q, m.pretty & "\n")
+
+  let repoRoot = currentSourcePath().parentDir.parentDir
+  let cliBin = tempDir("cli-bin") / "blocktracer-validate"
+  let build = execCmdEx("nim c --hints:off --verbosity:0 -o:" & quoteShell(cliBin) & " " &
+                        quoteShell(repoRoot / "src" / "blocktracer_validate.nim"))
+  doAssert build.exitCode == 0, "could not build blocktracer-validate: " & build.output
+
+  proc runCli(tree: string, path = getEnv("PATH")): tuple[output: string, exitCode: int] =
+    let saved = getEnv("PATH")
+    putEnv("PATH", path)
+    try:
+      result = execCmdEx(quoteShell(cliBin) & " " & quoteShell(tree))
+    finally:
+      putEnv("PATH", saved)
+
+  test "the exit status separates conforms, findings, usage and not measured":
+    let one = @[ValidationFinding(context: "x", message: "y")]
+    ck validateExitCode(@[], @[]) == ExitConforms
+    ck validateExitCode(one, @[]) == ExitFindings
+    ck validateExitCode(@[], one) == ExitNotMeasured
+    # A finding outranks a gap: the tree is refused whatever was not measured.
+    ck validateExitCode(one, one) == ExitFindings
+    ck [ExitConforms, ExitFindings, ExitUsage, ExitNotMeasured] == [0, 1, 2, 3]
+
+  test "CONTROL: the intact pre-compressed tree exits 0 with an OK verdict":
+    let r = runCli(brTree)
+    ck r.exitCode == 0
+    ck "OK: tree at" in r.output
+    ck "NOT MEASURED" notin r.output
+
+  test "a container a PRESENT brotli refuses is a FINDING naming the object: exit 1":
+    # CRR-3's second row: the tool is there and refuses, so the bytes are wrong, and
+    # that is a statement about the tree rather than about the host.
+    let bad = tempDir("cli-corrupt")
+    copyDir(brTree, bad)
+    corruptContainer(bad)
+    var crel = ""
+    for p in walkDirRec(bad):
+      if p.endsWith("trace.ct"): crel = p.relativePath(bad)
+    let rep = validateTreeReport(bad)
+    ck rep.notMeasured.len == 0
+    ck rep.findings.len == 1
+    ck crel.len > 0 and crel in rep.findings[0].message
+    ck "refused" in rep.findings[0].message
+    let r = runCli(bad)
+    ck r.exitCode == ExitFindings
+    ck "FAIL: 1 conformance error(s)" in r.output
+    ck crel in r.output
+    ck "NOT MEASURED" notin r.output
+    ck "OK: tree at" notin r.output
+
+  test "with NO brotli on PATH the same check is NOT MEASURED: exit 3":
+    let r = runCli(brTree, path = "")
+    ck r.exitCode == ExitNotMeasured
+    ck "not on PATH" in r.output
+    ck "NOT MEASURED: 1 check(s)" in r.output
+    ck "OK: tree at" notin r.output
+
+suite "blocktracer-conformance fails closed on a check it could not run":
+  # The kit's one command chains ingest, the producer-side validator and the
+  # consumer-side report, and exits with the scheme `blocktracer-validate` uses
+  # (`verdictExitCode`): a check that could not be run is not a pass.
+  #
+  # ONE STAND-IN, AND WHY. A conformance run publishes with the real `brotli` and
+  # then decodes with it, so a host either has the decoder for both or for
+  # neither, and "absent at check time" cannot be reached through the real tool
+  # alone. The stand-in is a two-line shell script on an otherwise empty PATH: it
+  # runs the REAL `brotli` with the arguments it was given, then deletes itself.
+  # So the one encode the publication makes is real, and every later decode finds
+  # no `brotli` on PATH, which is exactly the absent-decoder state the
+  # validator and the negotiating transport already handle.
+  let repoRoot = currentSourcePath().parentDir.parentDir
+  let confBin = tempDir("conf-bin") / "blocktracer-conformance"
+  let confBuild = execCmdEx("nim c --hints:off --verbosity:0 -o:" & quoteShell(confBin) &
+                            " " & quoteShell(repoRoot / "src" / "blocktracer_conformance.nim"))
+  doAssert confBuild.exitCode == 0, "could not build blocktracer-conformance: " &
+    confBuild.output
+
+  proc runConformance(snap: string, args = "", path = getEnv("PATH")):
+      tuple[output: string, exitCode: int] =
+    let saved = getEnv("PATH")
+    putEnv("PATH", path)
+    try:
+      result = execCmdEx(quoteShell(confBin) & " --snapshot " & quoteShell(snap) & " " & args)
+    finally:
+      putEnv("PATH", saved)
+
+  proc vanishingBrotli(): string =
+    ## A directory holding the self-deleting stand-in described above.
+    result = tempDir("vanishing-brotli")
+    let real = findExe("brotli")
+    let rm = findExe("rm", followSymlinks = false)
+    doAssert real.len > 0 and rm.len > 0, "brotli and rm must be on PATH for this arm"
+    writeFile(result / "brotli", "#!/bin/sh\n" & quoteShell(real) & " \"$@\"; rc=$?; " &
+              quoteShell(rm) & " -f \"$0\"; exit $rc\n")
+    setFilePermissions(result / "brotli", {fpUserRead, fpUserWrite, fpUserExec})
+
+  test "the shared scheme: verdictExitCode":
+    ck verdictExitCode(false, 0) == ExitConforms
+    ck verdictExitCode(true, 0) == ExitFindings
+    ck verdictExitCode(false, 2) == ExitNotMeasured
+    ck verdictExitCode(true, 2) == ExitFindings
+
+  test "CONTROL: a conforming snapshot exits 0 with the conforming verdict":
+    let r = runConformance(makeSnapshotTree("conf-ok"), "--container-encoding br")
+    ck r.exitCode == ExitConforms
+    ck "VERDICT: this tree conforms" in r.output
+    ck "NOT MEASURED" notin r.output
+
+  test "a decoder gone at check time is NOT MEASURED, and the command exits 3":
+    let dir = vanishingBrotli()
+    let r = runConformance(makeSnapshotTree("conf-gone"), "--container-encoding br",
+                           path = dir)
+    ck not fileExists(dir / "brotli")      # the stand-in ran, once
+    ck r.exitCode == ExitNotMeasured
+    ck "NOT MEASURED" in r.output
+    ck "this tree conforms" notin r.output
+
 suite "the suite counted itself":
   test "assertion count":
     # 141 → 142: the CONTROL above gained the absence of `_headers`; the arm it
-    # controls kept its four.
-    expectCount(142)
+    # controls kept its four. 142 → 174: the command-line validators' exit status
+    # (validate: five, three, nine and four; conformance: four, three and four).
+    expectCount(174)

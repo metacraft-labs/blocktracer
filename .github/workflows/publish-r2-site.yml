@@ -253,6 +253,10 @@ jobs:
           # environment, so NOTICE still reaches perl.
           NOTICE="$notice" nix develop .#ci --command perl -0pi -e 's/(<body\b[^>]*>)/$1$ENV{NOTICE}/ or die "no <body> in index.html\n"' site/index.html
           grep -c "data-preview-pr=\"$PR\"" site/index.html
+      - name: Validate the tree about to be uploaded (blocktracer_validate)
+        # Runs over `site/` after its last change (the preview notice above) and before
+        # `Publish` uploads it. A conformance error fails the job here, before any upload.
+        run: nix develop .#ci --command just validate-release site --receipt "$RUNNER_TEMP/validation-receipt.json"
       # The S3 credential is derived from the Cloudflare API token, as r2-staging.yml derives it
       # (R2's documented S3 view of an API token: access key = the token's id, secret = sha256 of
       # its value). R2_ACCESS_KEY_ID is scoped to the production bucket and is not used here.
@@ -292,7 +296,7 @@ jobs:
           # passed, so a run the scan refuses deletes nothing.
           nix develop .#ci --command ./blocktracer-publish \
             --tree site --backend s3 --bucket "$BUCKET" --endpoint "$ENDPOINT" --refresh \
-            --break-stale-leases
+            --accept-receipt "$RUNNER_TEMP/validation-receipt.json" --break-stale-leases
       - name: Read it back over HTTPS
         env:
           HOST: ${{ inputs.host }}

@@ -33,6 +33,7 @@ import ../src/blocktracer/demo/generator
 # The suite's store is scratch and its subject is the published-store audit, not the
 # container scan, so its one publish runs behind `scan_attestation`'s verdict.
 import ../src/blocktracer/rehearse/scan_attestation
+import ./runtmp
 
 const fixtureDir = currentSourcePath().parentDir.parentDir / "fixtures" / "trace" / "noir_space_ship"
 const fixture = fixtureDir / "zk_shields.ct"
@@ -40,7 +41,7 @@ const sourcesDir = fixtureDir / "sources"
 const DemoChain = "demo"
 
 proc tmp(name: string): string =
-  result = getTempDir() / "bt-verify-test" / name
+  result = testRunDir("bt-verify-test-") / name
   removeDir result
   createDir result
 

@@ -139,6 +139,11 @@ jobs:
           mkdir -p .deploy
           nix develop .#ci --command bash client/hydrate/fetch-engine.sh site/replay-engine "$ENGINE_BASE" \
             .deploy/engine-fetch.json
+      - name: Validate the tree about to be uploaded (blocktracer_validate)
+        # Runs over `site/` after its last change (the vendored replay engine above) and
+        # before `Publish to the staging bucket` uploads it. A conformance error fails the
+        # job here, before any upload.
+        run: nix develop .#ci --command just validate-release site --receipt "$RUNNER_TEMP/validation-receipt.json"
       # THE S3 KEY IS NOT THE PRODUCTION KEY. R2_ACCESS_KEY_ID is scoped to the production
       # bucket: run 40127030550's first write here, the publish lease, was AccessDenied. The
       # Cloudflare API token that created this bucket has account R2 write, and R2's documented
@@ -171,7 +176,7 @@ jobs:
           # passed, so a run the scan refuses deletes nothing.
           nix develop .#ci --command ./blocktracer-publish \
             --tree site --backend s3 --bucket "$STAGING_BUCKET" --endpoint "$ENDPOINT" --refresh \
-            --break-stale-leases
+            --accept-receipt "$RUNNER_TEMP/validation-receipt.json" --break-stale-leases
       - name: Read it back over HTTPS
         run: |
           set -uo pipefail
