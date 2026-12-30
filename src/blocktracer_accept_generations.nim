@@ -18,9 +18,11 @@
 ## already exists unless it equals the plan, and when the store's roots or pointer
 ## are not what the plan saw.
 ##
-## Exit status: 0 the plan was printed (and, with --apply, written); 1 a refusal; 2 a
-## usage error. A Nim command rather than a script because it runs the validator in
-## full and writes through the publisher's one writer, both of which are Nim.
+## Exit status: 0 the plan was printed (and, with --apply, written); 1 a refusal,
+## including a tree the plan cannot be made over (no `d/`, no registry, a chain
+## pointer that is missing or names no generation); 2 a usage error. A Nim command
+## rather than a script because it runs the validator in full and writes through the
+## publisher's one writer, both of which are Nim.
 
 import std/[os, strutils, times]
 import blocktracer/publish/objectstore
@@ -61,7 +63,13 @@ proc main() =
     # --plan never touches a store, so a store named with it is a mistake to refuse.
     stderr.writeLine "error: --backend and --log are for --apply; --plan reads only --tree"
     quit 2
-  let p = planBootstrap(tree)
+  # A tree the plan cannot be made over is a refusal, named, like every other one.
+  var p: BootstrapPlan
+  try:
+    p = planBootstrap(tree)
+  except PublishError as e:
+    stderr.writeLine "REFUSED: " & e.msg
+    quit 1
   let lines = render(p)
   for l in lines: echo l
   if not apply:

@@ -1908,15 +1908,3 @@ proc validateGenerationRun*(root, chain, generation: string, pointerTargets = ""
   let v = runValidation(root, pointerTargets, generationOverride = o,
                         recordCheck = false, onlyChain = chain)
   (v.findings, v.notMeasured)
-
-proc currentGenerations*(root: string): Table[string, string] =
-  ## Per chain under `root/d`, the generation its `current.json` names.
-  if not dirExists(root / "d"): return
-  for k in walkDir(root / "d"):
-    if k.kind != pcDir: continue
-    let p = k.path / "current.json"
-    if not fileExists(p): continue
-    try:
-      let g = parseJson(readFile(p)){"generation"}.getStr
-      if g.len > 0: result[extractFilename(k.path)] = g
-    except CatchableError: discard

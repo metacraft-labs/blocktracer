@@ -13,16 +13,20 @@
 ##   (`validateGenerationRun`), and returns its result, the record it would write,
 ##   with hashes, and the head `current.json` would get. Older generations are not
 ##   planned: nothing in this validator's rule set (`validator.ValidationRules`) says
-##   which of them a page still needs, so none is accepted by the bootstrap.
+##   which of them a page still needs, so none is accepted by the bootstrap. A tree it
+##   cannot plan (no `d/`, no registry, no chain, a chain whose `current.json` is
+##   missing or names no generation) is refused with a `PublishError` that names what
+##   is missing.
 ## * `applyBootstrap` writes that plan's entries, for the generations that passed,
 ##   through the publisher's ONE append-only writer (`publisher.appendAccepted`), then
 ##   `current.json`'s `acceptedHead` by compare-and-set. It refuses when a record
 ##   already exists unless it equals the plan exactly, when the store's roots are not
 ##   the bytes the plan judged, and when the store's pointer has moved.
 
-import std/[algorithm, json, os, sequtils, tables]
+import std/[algorithm, json, os, sequtils, strutils, tables]
 import ../validator
 import ../contract/accepted
+import ../contract/version
 import ./objectstore
 import ./publisher
 
@@ -44,9 +48,64 @@ type
   BootstrapPlan* = object
     chains*: seq[ChainPlan]
 
+proc declaredSchemaVersion(rootBytes: string): tuple[version: int, error: string] =
+  ## The `artifactSchemaVersion` a generation root declares, or -1 when it declares
+  ## none or not an integer. `error` is set when the bytes are not a JSON object.
+  result.version = -1
+  try:
+    let rn = parseJson(rootBytes)
+    if rn == nil or rn.kind != JObject:
+      result.error = "not a JSON object"
+      return
+    let asv = rn{"artifactSchemaVersion"}
+    if asv != nil and asv.kind == JInt: result.version = asv.getInt
+  except CatchableError as e:
+    result.error = "not JSON: " & e.msg
+
+proc plannablePointers(tree: string): Table[string, string] =
+  ## Per chain under `tree/d`, the generation its `current.json` names, after
+  ## checking that the tree can be planned at all. Raises `PublishError`, naming
+  ## the object, when it cannot: the plan judges every generation against the
+  ## tree's own registry and starts from each chain's pointer, so a tree without
+  ## either is refused rather than planned in part.
+  let registryRel = "registry/chains.v" & $ContractVersion & ".json"
+  if not dirExists(tree / "d"):
+    raise newException(PublishError, "the tree " & tree & " has no d/ data plane; " &
+      "there is nothing to plan")
+  if not fileExists(tree / registryRel):
+    raise newException(PublishError, "the tree " & tree & " has no " & registryRel &
+      ": every generation is judged against the chain's registry row, so a tree " &
+      "without the registry cannot be planned. Plan over a snapshot that carries it")
+  for k in walkDir(tree / "d"):
+    if k.kind != pcDir: continue
+    let chain = extractFilename(k.path)
+    let rel = "d/" & chain & "/current.json"
+    if not fileExists(tree / rel):
+      raise newException(PublishError, rel & " is missing: the chain's pointer names " &
+        "its current generation, and the plan starts from it")
+    var gen = ""
+    try:
+      let n = parseJson(readFile(tree / rel))
+      if n != nil and n.kind == JObject and n{"generation"} != nil and
+         n{"generation"}.kind == JString:
+        gen = n{"generation"}.getStr
+    except CatchableError as e:
+      raise newException(PublishError, rel & " is not JSON: " & e.msg)
+    # A generation id is one path segment and one line: it names a directory and
+    # enters the record's hash preimage.
+    if gen.len == 0 or gen in [".", ".."] or
+       gen.contains({'/', '\\', '\n', '\r', '\0'}):
+      raise newException(PublishError, rel & " names no generation: it must be a " &
+        "JSON object whose 'generation' is a non-empty generation id")
+    result[chain] = gen
+  if result.len == 0:
+    raise newException(PublishError, "the tree " & tree & " has no chain under d/; " &
+      "there is nothing to plan")
+
 proc planBootstrap*(tree: string): BootstrapPlan =
-  ## The plan over the local tree `tree`. Reads only.
-  let currents = currentGenerations(tree)
+  ## The plan over the local tree `tree`. Reads only. Raises `PublishError` with a
+  ## named reason when the tree cannot be planned (`plannablePointers`).
+  let currents = plannablePointers(tree)
   var chains: seq[string]
   for c in currents.keys: chains.add c
   chains.sort()
@@ -62,28 +121,31 @@ proc planBootstrap*(tree: string): BootstrapPlan =
     else:
       let bytes = readFile(rootFile)
       row.rootSha256 = rootDigest(bytes)
-      try:
-        let rn = parseJson(bytes)
-        if rn.kind == JObject and rn{"artifactSchemaVersion"} != nil and
-           rn{"artifactSchemaVersion"}.kind == JInt:
-          row.artifactSchemaVersion = rn["artifactSchemaVersion"].getInt
-      except CatchableError as e:
-        row.findings.add rootPath(chain, gen) & ": not JSON: " & e.msg
+      let declared = declaredSchemaVersion(bytes)
+      row.artifactSchemaVersion = declared.version
+      if declared.error.len > 0:
+        row.findings.add rootPath(chain, gen) & ": " & declared.error
       let rep = validateGenerationRun(tree, chain, gen)
       for f in rep.findings: row.findings.add f.errorLine
       for f in rep.notMeasured: row.findings.add "NOT MEASURED " & f.errorLine
-    if row.artifactSchemaVersion < MinArtifactSchemaVersion:
-      row.findings.add (if row.artifactSchemaVersion < 0:
+      if declared.error.len == 0 and row.artifactSchemaVersion < MinArtifactSchemaVersion:
+        row.findings.add (if row.artifactSchemaVersion < 0:
           "the root declares no artifactSchemaVersion"
         else: "artifactSchemaVersion " & $row.artifactSchemaVersion) &
-        ", and a generation is accepted only at the floor " & $MinArtifactSchemaVersion &
-        " or above"
+          ", and a generation is accepted only at the floor " &
+          $MinArtifactSchemaVersion & " or above"
     row.passed = row.findings.len == 0
-    if row.passed:
-      cp.record.entries.add cp.record.nextEntry(gen, row.artifactSchemaVersion,
-                                                row.rootSha256, ValidationRules)
+    # A chain or generation id that cannot enter the record's hash preimage is a
+    # refusal of the plan, named, not an escaping error.
+    try:
+      if row.passed:
+        cp.record.entries.add cp.record.nextEntry(gen, row.artifactSchemaVersion,
+                                                  row.rootSha256, ValidationRules)
+      cp.head = cp.record.head
+    except AcceptedError as e:
+      raise newException(PublishError, "chain '" & chain & "' generation '" & gen &
+        "' cannot be recorded: " & e.msg)
     cp.rows.add row
-    cp.head = cp.record.head
     result.chains.add cp
 
 proc render*(plan: BootstrapPlan): seq[string] =

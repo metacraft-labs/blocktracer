@@ -3482,3 +3482,90 @@ suite "the accepted-generations record on the store":
       var log: seq[string]
       check "restore it rather than bootstrap anew" in refusal(applyBootstrap(s, plan, log))
       check not fileExists(d / acceptedPath(DemoChain))
+
+  test "the bootstrap refuses by name a tree with no registry, and the validator names it":
+    # A snapshot of the data plane without `registry/` cannot be planned: every
+    # generation is judged against the chain's registry row. The plan is a named
+    # refusal, never a crash, and writes nothing; the validator reports the missing
+    # registry as a finding.
+    let (d, _) = storeWith("acc-boot-noregistry", false, false)
+    removeDir(d / "registry")
+    check not dirExists(d / "registry")
+    let before = snapshotOf(d)
+    var msg = ""
+    try:
+      discard planBootstrap(d)
+    except PublishError as e:
+      msg = e.msg
+    check "has no registry/chains.v1.json" in msg
+    check snapshotOf(d) == before
+    check validateTree(d).anyIt("registry" in it)
+
+  test "the bootstrap refuses by name a tree whose chain pointer is missing or unreadable":
+    # No chain pointer at all: there is nothing to plan, which is a refusal and not
+    # an empty plan.
+    let (d, _) = storeWith("acc-boot-nopointer", false, false)
+    removeFile(d / "d" / DemoChain / "current.json")
+    var msg = ""
+    try:
+      discard planBootstrap(d)
+    except PublishError as e:
+      msg = e.msg
+    check "current.json" in msg
+    # A pointer that is not JSON, or names no generation, is named, not skipped.
+    for bad in ["not json", "{}", "[]", "{\"generation\": 7}"]:
+      let (d2, _) = storeWith("acc-boot-badpointer", false, false)
+      writeFile(d2 / "d" / DemoChain / "current.json", bad)
+      var msg2 = ""
+      try:
+        discard planBootstrap(d2)
+      except PublishError as e:
+        msg2 = e.msg
+      check ("d/" & DemoChain & "/current.json") in msg2
+    # A store with no data plane at all is refused by name too.
+    let empty = tmp("acc-boot-nodataplane")
+    var msg3 = ""
+    try:
+      discard planBootstrap(empty)
+    except PublishError as e:
+      msg3 = e.msg
+    check "d/" in msg3
+
+  test "an accepted-generations record with an incomplete entry is a finding, not a crash":
+    # Every member of an entry is required; one that is absent is reported by the
+    # validator against the record, and the plan over the same tree completes.
+    let (d, _) = storeWith("acc-incomplete-entry", true, true)
+    let rec = parseFile(d / acceptedPath(DemoChain))
+    for member in ["prev", "validatedUnder"]:
+      var r = rec.copy
+      r["entries"][0].delete(member)
+      writeFile(d / acceptedPath(DemoChain), r.pretty & "\n")
+      check validateTree(d).anyIt(acceptedPath(DemoChain) in it and
+                                  "is not an accepted-generations record" in it)
+    let plan = planBootstrap(d)
+    check plan.chains.len == 1
+
+  test "a generation root that declares no artifactSchemaVersion is refused by the plan and the receipt":
+    # The client derives trace addresses under one schema version, and the walk
+    # refuses a trace of a generation whose root states another, none included. The
+    # plan names such a root and writes no entry for it; the receipt is not issued.
+    # Neither may crash on the absent member.
+    let (d, _) = storeWith("acc-boot-nofield", false, false)
+    var root = parseFile(d / rootPath(DemoChain, "2"))
+    root.delete("artifactSchemaVersion")
+    writeFile(d / rootPath(DemoChain, "2"), root.pretty & "\n")
+    let plan = planBootstrap(d)
+    check plan.chains.len == 1
+    check plan.chains[0].rows.mapIt(it.generation) == @["2"]
+    check not plan.chains[0].rows[0].passed
+    check plan.chains[0].rows[0].findings.anyIt("declares no artifactSchemaVersion" in it)
+    check plan.chains[0].rows[0].rootSha256.len > 0
+    check plan.chains[0].record.entries.len == 0
+    let t = tmp("acc-receipt-nofield")
+    copyDir(tree2, t)
+    var root2 = parseFile(t / rootPath(DemoChain, "2"))
+    root2.delete("artifactSchemaVersion")
+    writeFile(t / rootPath(DemoChain, "2"), root2.pretty & "\n")
+    let r = validateTreeRunWithReceipt(t)
+    check r.receipt == nil
+    check r.findings.anyIt("no artifactSchemaVersion" in it.message)
