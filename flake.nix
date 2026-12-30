@@ -1296,6 +1296,9 @@
             # container with and without `brotli` is tests/tcontainerencoding.nim's.
             grep -qF -- '${pkgs.brotli}/bin' $out/bin/blocktracer-validate \
               || { echo "blocktracer-validate is not wrapped with brotli on PATH"; exit 1; }
+            # A caller asks the publisher's usage text whether it takes the validator's receipt.
+            $out/bin/blocktracer-publish --help > publish-help.txt 2>&1
+            grep -q -- '--accept-receipt' publish-help.txt || { cat publish-help.txt; exit 1; }
             # It judges a tree the packaged ingest made: 0 and a receipt, and 1 and no receipt
             # once a block that the tree lists is gone.
             $out/bin/blocktracer-chain-ingest --out validate-tree --generation check --scope full \

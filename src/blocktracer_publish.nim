@@ -145,6 +145,7 @@ proc usage() =
                              the stored ones, each by compare-and-set
   --drops FILE               the reviewed drops allow-list the deploy-time drop check
                              reads (default: the committed tools/chain/source-display-drops.json)
+  --accept-receipt FILE
   --container-scan-verdict FILE
                              a container scan verdict for the generation(s) this publish
                              switches to (tools/chain/check-served-trees.mjs --verdict-out),
