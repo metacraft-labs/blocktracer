@@ -7320,7 +7320,7 @@ suite "a conflict that renames a file: no published position names a file the tr
       # …and B really lost the renamed file's steps: fewer positioned than A.
       check b.positioned < a.positioned
 
-  test "two different losing bundles of one class: each is judged on its own, whichever comes first":
+  test "two different losing bundles of one class: each is judged on its own, the covered one first":
     # Whether a losing bundle's files are all in the chosen one is decided once per
     # distinct bundle id and remembered. This case has two DIFFERENT losing bundles
     # for the class and the covered one comes first, so a verdict remembered under
@@ -7329,8 +7329,9 @@ suite "a conflict that renames a file: no published position names a file the tr
     # sources carry both bundles: X, all of whose files the chosen bundle has with
     # their text (A's files without the renamed one, corroborated, so it joins A), and
     # then B's own bundle with the old path, which the chosen bundle does not carry.
+    # `otherText` gives X one file with another text, for the control below.
     var renamed = ""
-    let r = ingestTwoTx("two-losers", proc (d: string) =
+    proc twoLosers(d: string, otherText: bool) =
       let pp = d / "positions" / (TwoTxA & ".json")
       var pos = parseJson(readFile(pp))
       var first = -1
@@ -7356,9 +7357,21 @@ suite "a conflict that renames a file: no published position names a file the tr
       doAssert own >= 0
       let x = doc["bundles"][own].copy
       x["files"].delete(old)
+      if otherText:
+        for path in toSeq(x["files"].keys):
+          x["files"][path] = %"another text\n"
+          break
       corroborate(x)
       doc["bundles"].elems.insert(x, own)
-      writeFile(sp, $doc), bcpReport)
+      writeFile(sp, $doc)
+    # CONTROL: X really is offered. With another text in one file it is a conflict of its
+    # own beside B's bundle; an X dropped on the way would leave one.
+    let c = ingestTwoTx("two-losers-control", proc (d: string) = twoLosers(d, true), bcpReport)
+    defer: removeDir c.outDir
+    if not c.ok: checkpoint(c.said)
+    check c.ok
+    check c.conflicts.len == 2
+    let r = ingestTwoTx("two-losers", proc (d: string) = twoLosers(d, false), bcpReport)
     defer: removeDir r.outDir
     if not r.ok: checkpoint(r.said)
     check r.ok
@@ -7600,13 +7613,21 @@ suite "the join and the refusal on their own":
     check chooseSourceBundle("cls", joinSourceBundles(offers)).conflicts.len == 0
     # An offer repeated under its own id (many transactions, one bundle) is compared
     # once and changes nothing: the same union, and every repeat gets it.
-    let repeated = @[offers[0], offers[0], offers[1], offers[1], offers[2]]
+    # Each repeat is another transaction's, as in a capture.
+    proc by(tx: string, o: BundleOffer): BundleOffer =
+      BundleOffer(txHash: tx, bundleId: o.bundleId, bundle: o.bundle)
+    let repeated = @[offers[0], by("0x04", offers[0]), offers[1],
+                     by("0x05", offers[1]), offers[2]]
     let jr = joinSourceBundles(repeated)
     check jr.len == 5 and jr.allIt(it.bundleId == joinSourceBundles(offers)[0].bundleId)
     # …and a clash is still found when its two sides are each repeated.
-    let clashRep = @[part("0x01", [("a", "A")]), part("0x01", [("a", "A")]),
-                     part("0x02", [("a", "X")]), part("0x02", [("a", "X")])]
+    let (sideA, sideX) = (part("0x01", [("a", "A")]), part("0x02", [("a", "X")]))
+    let clashRep = @[sideA, by("0x03", sideA), sideX, by("0x04", sideX)]
     check joinSourceBundles(clashRep).mapIt(it.bundleId).deduplicate.len == 2
+    # Two DIFFERENT bundles of one transaction are both compared: what is remembered is
+    # the bundle, never the transaction that offered it.
+    let oneTxJoin = joinSourceBundles(@[by("0x09", offers[0]), by("0x09", offers[1])])
+    check toSeq(oneTxJoin[0].bundle["sources"].keys) == @["a", "b", "c"]
     # A path with two texts: nothing joins, and the choice names the conflict.
     let clash = @[part("0x01", [("a", "A")]), part("0x02", [("a", "X"), ("c", "C")])]
     let jc = joinSourceBundles(clash)
