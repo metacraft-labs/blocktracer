@@ -1176,8 +1176,9 @@
 
         # THE CONTINUOUS SITE PUBLISHER'S BINARIES (Chain-Data-Ingestion §6.2 ③):
         # `blocktracer-chain-ingest` (the delta ingest), `static-export` (the
-        # render pack, `--routes-affected-by`) and `blocktracer-publish` (the
-        # guarded, merged, compare-and-set publish). Compiled with the SAME
+        # render pack, `--routes-affected-by`), `blocktracer-validate` (the
+        # conformance check of the tree about to be uploaded) and
+        # `blocktracer-publish` (the guarded, merged, compare-and-set publish). Compiled with the SAME
         # bundle defines `packages.default` renders with, and wrapped with the SAME
         # `packages.hydration-bundle`, so a pack's pages name the bundles the full
         # render published. `static-export` reads the design tokens at run time and
@@ -1203,6 +1204,7 @@
             export HOME=$TMPDIR
             nim c --hints:off -d:release -o:bin/blocktracer-publish src/blocktracer_publish.nim
             nim c --hints:off -d:release -o:bin/blocktracer-chain-ingest src/blocktracer_chain_ingest.nim
+            nim c --hints:off -d:release -o:bin/blocktracer-validate src/blocktracer_validate.nim
             (cd client && nim c --mm:orc -d:isServer -d:release --hints:off \
               -d:hydrationBundle=/assets/hydrate.js \
               -d:searchBundle=/assets/search.js \
@@ -1216,6 +1218,11 @@
             # PATH. Wrapped like the ingest, so the host's PATH is not what decides.
             install -m 0755 bin/blocktracer-publish $out/bin/.blocktracer-publish-unwrapped
             makeWrapper $out/bin/.blocktracer-publish-unwrapped $out/bin/blocktracer-publish \
+              --prefix PATH : ${pkgs.brotli}/bin
+            # THE VALIDATOR CARRIES ITS OWN `brotli` for the same reason: without one it cannot
+            # check a brotli-stored container, exits 3 and the tree is not uploaded.
+            install -m 0755 bin/blocktracer-validate $out/bin/.blocktracer-validate-unwrapped
+            makeWrapper $out/bin/.blocktracer-validate-unwrapped $out/bin/blocktracer-validate \
               --prefix PATH : ${pkgs.brotli}/bin
             install -m 0755 bin/blocktracer-chain-ingest $out/bin/.blocktracer-chain-ingest-unwrapped
             # THE RE-DERIVATION, OFFLINE, FROM THE PINNED RELEASES (SEC-962). A delta re-derives a
@@ -1262,6 +1269,8 @@
             # The publisher finds `brotli` through its wrapper on every platform.
             grep -qF -- '${pkgs.brotli}/bin' $out/bin/blocktracer-publish \
               || { echo "blocktracer-publish is not wrapped with brotli on PATH"; exit 1; }
+            grep -qF -- '${pkgs.brotli}/bin' $out/bin/blocktracer-validate \
+              || { echo "blocktracer-validate is not wrapped with brotli on PATH"; exit 1; }
             test -x ${pkgs.brotli}/bin/brotli
             ${staticExportBundleCheck}
             runHook postInstallCheck
@@ -1282,6 +1291,27 @@
             grep -qF -- '${pkgs.brotli}/bin' $out/bin/blocktracer-publish \
               || { echo "blocktracer-publish is not wrapped with brotli on PATH"; exit 1; }
             test -x ${pkgs.brotli}/bin/brotli
+            # And so does the validator. The tree below holds no container (the recorded ones are
+            # not in the source), so the wrapper is what is read here; what the program says of a
+            # container with and without `brotli` is tests/tcontainerencoding.nim's.
+            grep -qF -- '${pkgs.brotli}/bin' $out/bin/blocktracer-validate \
+              || { echo "blocktracer-validate is not wrapped with brotli on PATH"; exit 1; }
+            # It judges a tree the packaged ingest made: 0 and a receipt, and 1 and no receipt
+            # once a block that the tree lists is gone.
+            $out/bin/blocktracer-chain-ingest --out validate-tree --generation check --scope full \
+              --snapshot tests/fixtures/chain-snapshots/aztec-mainnet-live > validate-ingest.json \
+              || { cat validate-ingest.json; exit 1; }
+            validates() { # WANTED-EXIT RECEIPT
+              local rc=0
+              PATH=/nonexistent $out/bin/blocktracer-validate validate-tree --receipt "$2" > validate.txt 2>&1 || rc=$?
+              test "$rc" = "$1" || { cat validate.txt; echo "blocktracer-validate: exit $rc, not $1"; exit 1; }
+            }
+            validates 0 good.json
+            ${pkgs.jq}/bin/jq -e '.generations | length == 1' good.json > /dev/null
+            rm "$(find validate-tree/d/aztec-mainnet/block -name '*.json' | sort | head -n 1)"
+            validates 1 bad.json
+            grep -q 'dangling reference' validate.txt || { cat validate.txt; exit 1; }
+            test ! -e bad.json
             runHook postInstallCheck
           '';
         };
