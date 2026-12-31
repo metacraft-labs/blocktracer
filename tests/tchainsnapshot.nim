@@ -5172,10 +5172,11 @@ suite "transaction objects carry no display decision: re-ingest is byte-identica
 # ───────────────────────────────────────────────────────────────────────────
 # THE GENERATION STATES WHICH RULE WROTE ITS POINTERS (Static-Site-Architecture.md
 # §2.1a): `summary.json` carries `sourceDecision: "class-decision@1"` on a full
-# generation, and on a delta only when its base generation carries it, so the first
-# generation of a chain written under the rule is a full one. The real ingest over
-# the committed capture; a base without the marker is that same tree with the member
-# removed, which is what a tree written before the rule looks like.
+# generation, on a delta over a generation that carries it, and on a delta over one that
+# does not when the delta wrote every source pointer of the base again. The real ingest
+# over the committed capture, which writes pointers of its own; a base without the marker
+# is that same tree with the member removed, which is what a tree written before the rule
+# looks like. What such a delta publishes is `tests/tunmarkedbase.nim`'s.
 
 suite "summary.json states the source-decision rule, and a delta inherits it":
   asserted = 0
@@ -5186,11 +5187,12 @@ suite "summary.json states the source-decision rule, and a delta inherits it":
     ingestCaptureAt(framesCapture, outDir)
     ck summaryOf(outDir, ShownChain){"sourceDecision"}.getStr == SourceDecisionRule
 
-  test "a delta over a base that states it states it; over one that does not, omits it":
-    for baseStates in [true, false]:
-      let b0 = baseStates
-      let baseDir = tempOut("marker-base-" & $b0)
-      let outDir = tempOut("marker-delta-" & $b0)
+  test "a delta states it over a base that does, or whose pointers it all wrote again; else not":
+    # A class no row of the capture ran: the run writes no pointer for it.
+    let other = sourcePointerPath(ShownChain, "0x" & "5a".repeat(32))
+    for (b0, foreign) in [(true, false), (true, true), (false, false), (false, true)]:
+      let baseDir = tempOut("marker-base-" & $b0 & $foreign)
+      let outDir = tempOut("marker-delta-" & $b0 & $foreign)
       defer:
         removeDir baseDir
         removeDir outDir
@@ -5202,16 +5204,24 @@ suite "summary.json states the source-decision rule, and a delta inherits it":
         var sm = parseJson(readFile(sp))
         sm.delete("sourceDecision")
         writeFile(sp, sm.pretty & "\n")
+      if foreign:
+        createDir (baseDir / other).parentDir
+        writeFile(baseDir / other, withdrawalPointer(ShownChain, "0x" & "5a".repeat(32)).pretty & "\n")
       discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, baseDir: baseDir,
                                           snapshotDir: framesCapture,
                                           generation: "2", scope: isFull,
                                           containerEncoding: ceBrotli))
       let sm = summaryOf(outDir, ShownChain)
-      ck sm.hasKey("sourceDecision") == b0
-      if b0: ck sm{"sourceDecision"}.getStr == SourceDecisionRule
+      # Not vacuous: the base holds pointers of its own, which the run writes again.
+      var own = 0
+      for _, cls in walkDir(baseDir / "src" / ShownChain, relative = true):
+        if fileExists(outDir / sourcePointerPath(ShownChain, cls)): inc own
+      ck own > 0
+      ck not fileExists(outDir / other)
+      ck sm{"sourceDecision"}.getStr == (if b0 or not foreign: SourceDecisionRule else: "")
 
   test "assertion count":
-    expectCount(1 + 2 + 1)
+    expectCount(1 + 4 * 3)
 
 # ───────────────────────────────────────────────────────────────────────────
 # THE ROOT DECLARES THE ENTRY-PAGE LAYER IT IS RENDERED WITH (Rendering-And-Delivery.md

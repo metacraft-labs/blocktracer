@@ -92,7 +92,9 @@
 ## actually had. Both are answers about source that nobody measured, so neither
 ## is published.
 
-import std/[json, os, algorithm, sequtils, sha1, strutils, tables, times]
+import std/[json, os, algorithm, sequtils, sets, sha1, strutils, tables, times]
+when defined(posix):
+  from std/posix import nil
 import ../contract/[model, ids, version, identifier_encoding, chain_profile, trace_record]
 import ../publish/encoding
 import ./refusal_reasons
@@ -264,7 +266,9 @@ type
       ##   * a generation-scoped shard (height, block list, txstate, address index)
       ##     identical to the one the base generation's root lists is NOT written —
       ##     the new root lists the base's path for it, under whichever generation
-      ##     wrote it;
+      ##     wrote it. Over a base generation written before the class-decision rule
+      ##     (`baseStatesSourceDecision` is false) every shard is written instead, so
+      ##     the new root reads nothing of that generation;
       ##   * the root, the summary, the registry and `current.json` are always
       ##     written.
       ##
@@ -634,6 +638,49 @@ proc baseStatesSourceDecision*(cfg: IngestConfig, chain: string): bool =
   let summary = cfg.baseDir / "d" / chain / "g" / gen / "summary.json"
   if not fileExists(summary): return false
   parseJson(readFile(summary)){"sourceDecision"}.getStr == SourceDecisionRule
+
+proc entriesOf(dir: string): seq[string] =
+  ## The names in `dir`. Raises `OSError` when the listing fails, at its start or in the
+  ## middle.
+  when defined(posix):
+    let d = posix.opendir(dir)
+    if d == nil: raiseOSError(osLastError(), dir)
+    defer: discard posix.closedir(d)
+    while true:
+      posix.errno = 0
+      let entry = posix.readdir(d)
+      if entry == nil:
+        if posix.errno != 0: raiseOSError(OSErrorCode(posix.errno), dir)
+        break
+      let name = $cast[cstring](addr entry.d_name)
+      if name != "." and name != "..": result.add name
+  else:
+    for _, name in walkDir(dir, relative = true, checkDir = true): result.add name
+
+proc pointersAllWritten*(tree, chain: string, written: HashSet[string]): bool =
+  ## Whether `written` (the source pointers this run wrote, by tree path) holds every
+  ## source pointer `tree` has for `chain`. What a delta over a generation written before
+  ## the class-decision rule has to show, of its base and of the tree it writes, before it
+  ## states the rule (Static-Site-Architecture.md §2.1a): a pointer it leaves in place may
+  ## predate the rule. A tree without one leaves none.
+  ##
+  ## EVERY DOUBT IS A POINTER LEFT IN PLACE. "None" is only ever read from a listing that
+  ## worked: a folder that cannot be listed, a link, or a file where a folder belongs
+  ## answers false, and so does anything called `current.json`.
+  proc isFolder(path: string): bool = getFileInfo(path, followSymlink = false).kind == pcDir
+  var dir = tree
+  try:
+    for name in ["src", chain]:
+      if name notin entriesOf(dir): return true
+      dir = dir / name
+      if not isFolder(dir): return false
+    for cls in entriesOf(dir):
+      if not isFolder(dir / cls): return false
+      if "current.json" in entriesOf(dir / cls) and
+         "src/" & chain & "/" & cls & "/current.json" notin written: return false
+  except OSError:
+    return false
+  true
 
 proc writeGenShard(cfg: IngestConfig, listing: Table[string, string],
                    rel: string, node: JsonNode): string =
@@ -2523,7 +2570,12 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     withdrawnThisRun[cls] = true
   # Delta mode's view of what the base generation lists, and the per-epoch
   # transaction states the loop below collects (M1/M2; see `IngestConfig.baseDir`).
-  let baseShards = cfg.baseListing(chain)
+  let listedByBase = cfg.baseListing(chain)
+  # A generation's root reads no shard of a generation written before the class-decision
+  # rule, or it could not state the rule itself (Static-Site-Architecture.md §2.1a). So
+  # over such a base there is no shard to carry forward, and every one is written.
+  let baseMarked = baseStatesSourceDecision(cfg, chain)
+  let baseShards = (if baseMarked: listedByBase else: initTable[string, string]())
   var traceRecords: seq[tuple[tx: string, node: JsonNode, edges: seq[CodeEdge],
                               factsBlock, nowIn: string, trace: TraceAt]]   # written at the end
   var traceRecordAt: Table[string, int]
@@ -5271,7 +5323,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # ran it, and those pages are written again. No reader decides by it: they read the pointers.
   let tsv = cfg.baseTraceSelection(chain)
   let noClass = deriveDisplayDecisionId(newSeq[DisplayDecisionPair]())
-  let ownVersions = cfg.baseTraceVersions(baseShards)
+  let ownVersions = cfg.baseTraceVersions(listedByBase)
   var decisions = initTable[string, string]()
   var tracesKept: seq[KeptTrace]
   var ownInBase: Table[string, seq[string]]
@@ -5717,11 +5769,16 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # §2.1a) ──
   #
   # Every pointer this run wrote under `/src` was written under the class-decision
-  # rule, so a full generation says so. A delta carries the base's pointers forward
-  # unread, and those may predate the rule, so a delta says so only when its base
-  # generation does: the first generation of a chain written under the rule is a
-  # full one.
-  if cfg.baseDir.len == 0 or baseStatesSourceDecision(cfg, chain):
+  # rule, so a full generation says so, and so does a delta over a generation that
+  # does. Over one that does not, the base's pointers may predate the rule. The delta
+  # then says so only when it wrote every one of them again, which a base without any
+  # leaves nothing of; otherwise it stays silent and the publisher does not switch to it.
+  var pointersWritten = initHashSet[string]()
+  for classes in [admittedThisRun, withdrawnThisRun]:
+    for cls in classes.keys: pointersWritten.incl sourcePointerPath(chain, cls)
+  if cfg.baseDir.len == 0 or baseMarked or
+     (pointersAllWritten(cfg.baseDir, chain, pointersWritten) and
+      pointersAllWritten(cfg.outDir, chain, pointersWritten)):
     summaryNode["sourceDecision"] = %SourceDecisionRule
   cfg.writeJson(summaryRel, summaryNode)
 

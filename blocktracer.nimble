@@ -64,6 +64,7 @@ task test, "Run the conformance + publisher + Client SDK test suites":
   exec "nim js -r --hints:off tests/tblake3.nim"
   exec "nim c -r --hints:off tests/tislandescape.nim"
   exec "nim c -r --hints:off tests/tepochshards.nim"
+  exec "nim c -r --hints:off tests/tunmarkedbase.nim"
   exec "nim c -r --hints:off tests/tpublish.nim"
   # A publish stopped between its objects and its pointer, then a changed row: which bytes
   # the store serves afterwards. The real delta ingest over a base and the real publisher.

@@ -47,10 +47,9 @@
 //     UPLOAD (the upload carries its `summary.json`) or STATE THE MARKER
 //     (`summary.json` `sourceDecision: "class-decision@1"`). A generation carries
 //     the marker for real only when every generation its root reads shards from
-//     states it too: a delta inherits the marker only from a marked base. A
-//     generation rebuilt here counts only when its own summary states the marker,
-//     because a delta rebuilt over an unmarked base carries that base's pointers
-//     forward unread.
+//     states it too. A generation rebuilt here counts only when its own summary
+//     states the marker: a delta over an unmarked base states it only when it wrote
+//     every shard and every source pointer of that base again.
 //  3. THE TREES (`src/blocktracer_served_trees.nim`, built against the pinned
 //     trace-format library): the deploy-time pointer check over the origin as the
 //     upload leaves it, the drop rule against `tools/chain/source-display-drops.json`,
@@ -244,7 +243,7 @@ export async function servedGenerationFindings({ chain, site, read, generation =
     const s = readLocal(site, `d/${chain}/g/${gen}/summary.json`);
     if (s?.sourceDecision !== SOURCE_DECISION_RULE) {
       findings.push(`generation ${gen} of ${chain} is built by this upload and its summary.json `
-        + `does not state sourceDecision "${SOURCE_DECISION_RULE}" (a delta over an unmarked base)`);
+        + `does not state sourceDecision "${SOURCE_DECISION_RULE}" (a delta over an unmarked base that did not write all its pointers again)`);
     }
     return { generation: gen, rebuilt, findings };
   }
