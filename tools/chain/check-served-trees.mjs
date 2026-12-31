@@ -47,9 +47,11 @@
 //     UPLOAD (the upload carries its `summary.json`) or STATE THE MARKER
 //     (`summary.json` `sourceDecision: "class-decision@1"`). A generation carries
 //     the marker for real only when every generation its root reads shards from
-//     states it too. A generation rebuilt here counts only when its own summary
-//     states the marker: a delta over an unmarked base states it only when it wrote
-//     every shard and every source pointer of that base again.
+//     states it too. Both are read as they will be served: a root or summary that the
+//     origin holds already is kept, so it is judged before the upload's copy. A
+//     generation rebuilt here is judged by the upload's own copies as well. (A delta
+//     over an unmarked base states the marker only when it wrote every shard and every
+//     source pointer of that base again.)
 //  3. THE TREES (`src/blocktracer_served_trees.nim`, built against the pinned
 //     trace-format library): the deploy-time pointer check over the origin as the
 //     upload leaves it, the drop rule against `tools/chain/source-display-drops.json`,
@@ -232,44 +234,56 @@ export async function servedGenerationFindings({ chain, site, read, generation =
   if (cur.state === 'found' && (typeof cur.json?.generation !== 'string' || !cur.json.generation)) {
     findings.push(`the origin's d/${chain}/current.json names no generation`);
   }
-  const rebuilt = !!gen && existsSync(join(site, `d/${chain}/g/${gen}/summary.json`));
+  const dir = gen ? `d/${chain}/g/${gen}` : null;
+  const rebuilt = !!gen && ['summary.json', 'root.json'].some((f) => existsSync(join(site, dir, f)));
   if (!gen) {
     if (cur.state === 'absent') {
       findings.push(`the origin does not serve d/${chain}/current.json and this upload builds no generation of the chain`);
     }
     return { generation: null, rebuilt, findings };
   }
-  if (rebuilt) {
-    const s = readLocal(site, `d/${chain}/g/${gen}/summary.json`);
-    if (s?.sourceDecision !== SOURCE_DECISION_RULE) {
-      findings.push(`generation ${gen} of ${chain} is built by this upload and its summary.json `
-        + `does not state sourceDecision "${SOURCE_DECISION_RULE}" (a delta over an unmarked base that did not write all its pointers again)`);
-    }
-    return { generation: gen, rebuilt, findings };
-  }
-  if (cur.state === 'absent') {
+  if (cur.state === 'absent' && !rebuilt) {
     findings.push(`the origin does not serve d/${chain}/current.json and this upload does not build generation ${gen}`);
     return { generation: gen, rebuilt, findings };
   }
-  // Served, not rebuilt: the generation and every generation its root reads must be marked.
-  const rootRes = await read(`d/${chain}/g/${gen}/root.json`);
-  const chainGens = [gen];
-  if (rootRes.state !== 'found') {
-    findings.push(`d/${chain}/g/${gen}/root.json cannot be read from the origin`
-      + (rootRes.why ? `: ${rootRes.why}` : ''));
-  } else {
-    for (const g of generationsReadBy(rootRes.json, chain)) if (!chainGens.includes(g)) chainGens.push(g);
-  }
-  for (const g of chainGens) {
-    const s = await read(`d/${chain}/g/${g}/summary.json`);
-    if (s.state !== 'found') {
-      findings.push(`d/${chain}/g/${g}/summary.json cannot be read from the origin`
-        + (s.why ? `: ${s.why}` : ''));
-    } else if (s.json?.sourceDecision !== SOURCE_DECISION_RULE) {
-      findings.push(`the origin serves generation ${gen} of ${chain}`
-        + (g === gen ? '' : `, which reads generation ${g},`)
-        + ` and d/${chain}/g/${g}/summary.json does not state sourceDecision "${SOURCE_DECISION_RULE}";`
-        + ' re-render it under the rule before this client is deployed');
+  // The generation and every generation its root reads must be marked, as they WILL BE SERVED:
+  // an object below /g/ that the origin holds is kept, so it is read there first, and the
+  // upload's copy counts only where the origin has none. An upload that rebuilds the generation
+  // is held to the same by itself: a marked object the origin kept does not speak for it.
+  const upload = async (rel) => {
+    const json = readLocal(site, rel);
+    if (json === null) return { state: 'absent' };
+    return json === undefined ? { state: 'unreachable', why: `${rel}: not JSON` } : { state: 'found', json };
+  };
+  const either = (first, second) => async (rel) => {
+    const a = await first(rel);
+    return a.state === 'absent' ? second(rel) : a;
+  };
+  const views = [[either(read, upload), 'the origin serves', 'the origin']];
+  if (rebuilt) views.unshift([either(upload, read), 'this upload builds', 'the upload or the origin']);
+  for (const [at, does, where] of views) {
+    const root = await at(`${dir}/root.json`);
+    const gens = [gen];
+    if (root.state !== 'found') {
+      findings.push(`${dir}/root.json cannot be read from ${where}${root.why ? `: ${root.why}` : ''}`);
+    } else if (!root.json?.maps || typeof root.json.maps !== 'object') {
+      findings.push(`${dir}/root.json, from ${where}, has no maps, so the generations it reads are not known`);
+    } else {
+      for (const g of generationsReadBy(root.json, chain)) if (!gens.includes(g)) gens.push(g);
+    }
+    for (const g of gens) {
+      const rel = `d/${chain}/g/${g}/summary.json`;
+      const s = await at(rel);
+      if (s.state !== 'found') {
+        findings.push(`${rel} cannot be read from ${where}${s.why ? `: ${s.why}` : ''}`);
+      } else if (s.json?.sourceDecision !== SOURCE_DECISION_RULE) {
+        findings.push(`${does} generation ${gen} of ${chain}`
+          + (g === gen ? '' : `, which reads generation ${g},`)
+          + ` and ${rel} does not state sourceDecision "${SOURCE_DECISION_RULE}"`
+          + (does === 'this upload builds'
+            ? ' (a delta over an unmarked base that did not write all its shards and pointers again)'
+            : '; re-render it under the rule, as another generation, before this client is deployed'));
+      }
     }
   }
   return { generation: gen, rebuilt, findings };

@@ -239,6 +239,42 @@ console.log('the served generation: marked, rebuilt, or the deploy fails');
     servedMarked(t); generation(t.origin, '1', { marker: false }); generation(t.origin, '2', { reads: ['1'] });
   })), 'which reads generation 1'),
      'a marked delta that reads an unmarked base generation fails');
+  // The same two over a generation this upload rebuilds, and what an earlier upload of the
+  // same generation left at the origin: that is kept, so it is what a reader gets.
+  const over = (build) => run(scenario((t) => { servedMarked(t); generation(t.origin, '1', { marker: false }); build(t); }));
+  const mixed = await over((t) => generation(t.site, '2', { reads: ['1'] }));
+  ok(failsWith(mixed, 'this upload builds generation 2') && mixed.text.includes('which reads generation 1,'),
+     'a rebuilt generation that states the marker and reads an unmarked one fails');
+  const leftAt = (f, opts) => over((t) => {
+    generation(t.site, '2');
+    const other = join(t.site, '..', 'other');
+    generation(other, '2', opts);
+    put(t.origin, `d/${CHAIN}/g/2/${f}`, readFileSync(join(other, `d/${CHAIN}/g/2/${f}`), 'utf8'));
+  });
+  ok(failsWith(await leftAt('summary.json', { marker: false }), 'the origin serves generation 2 of'),
+     'a rebuilt generation whose unmarked summary the origin holds already fails');
+  const oldRoot = await leftAt('root.json', { reads: ['1'] });
+  ok(failsWith(oldRoot, 'the origin serves generation 2 of') && oldRoot.text.includes('which reads generation 1,'),
+     'a rebuilt generation whose root the origin holds already, reading an unmarked one, fails');
+  const rescued = await over((t) => { generation(t.site, '2', { marker: false }); generation(t.origin, '2'); put(t.origin, `d/${CHAIN}/current.json`, { chain: CHAIN, generation: '1' }); });
+  ok(failsWith(rescued, 'this upload builds generation 2 of') && !rescued.text.includes('the origin serves generation 2 of'),
+     'a marked generation the origin holds does not speak for an unmarked upload of it');
+  ok(failsWith(await over((t) => { generation(t.site, '2'); rmSync(join(t.site, `d/${CHAIN}/g/2/summary.json`)); }),
+    `d/${CHAIN}/g/2/summary.json cannot be read`),
+     'a rebuilt generation that comes without its summary fails');
+  // Only the root comes with the upload; the origin holds the generation whole, and clean.
+  ok(failsWith(await over((t) => {
+    generation(t.origin, '2');
+    put(t.origin, `d/${CHAIN}/current.json`, { chain: CHAIN, generation: '1' });
+    generation(t.site, '2', { reads: ['1'] });
+    rmSync(join(t.site, `d/${CHAIN}/g/2/summary.json`));
+  }), 'this upload builds generation 2 of'),
+     'an upload that carries only the root of a generation is judged by that root');
+  ok(failsWith(await over((t) => { generation(t.site, '2'); put(t.site, `d/${CHAIN}/g/2/root.json`, {}); }), 'has no maps'),
+     'a root without maps fails: what it reads is not known');
+  const same = await leftAt('root.json', {});
+  ok(same.code === 0 && same.text.includes('rebuilt by this upload'),
+     'CONTROL: a rebuilt generation whose own root the origin holds already passes');
   const throwing = async () => { throw new Error('connection refused'); };
   ok(failsWith(await run(scenario((t) => servedMarked(t)), [],
     { originUrl: 'https://origin.invalid', fetchImpl: throwing }), 'is unreachable'),
@@ -2036,7 +2072,8 @@ console.log('the publisher scans the containers it serves in process, with no ve
       '#!/bin/sh',
       'printf \'%s\\n\' "$*" >> "$AWS_SHIM_LOG"',
       'case "$*" in',
-      '  *list-objects-v2*) echo \'{}\'; exit 0 ;;',
+      '  *list-objects-v2*IsTruncated*) echo \'{"keys": null, "truncated": false, "next": null}\'; exit 0 ;;',
+      '  *list-objects-v2*) exit 0 ;;',
       '  *head-object*|*get-object*) echo "An error occurred (404) when calling the HeadObject operation: Not Found" >&2; exit 254 ;;',
       '  "s3 cp s3://"*) echo "An error occurred (NoSuchKey) when calling the GetObject operation: The specified key does not exist." >&2; exit 1 ;;',
       'esac',
@@ -2696,7 +2733,7 @@ console.log('the decoder\'s, the loader\'s and the key derivation\'s own contrac
 }
 
 console.log(`\nassertion count: ${n}`);
-assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 4) + 11 + 5 + 3
+assert.equal(n, 18 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 4) + 11 + 5 + 3
   + 5 + (7 + 6) + (3 + 8 + 2 + 2 + 11 + 1) + 2 + 4
   + 6
   // SEC-962's later rules: the allow-list file and its proof, its arms over real
