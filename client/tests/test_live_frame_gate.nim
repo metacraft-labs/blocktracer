@@ -975,32 +975,44 @@ suite "a class that resolved to no artifact puts no debug information in the con
 # The gate decides what the page DRAWS. What a reader could take out of the container
 # itself is decided earlier: the publish decodes every container it serves and refuses
 # the run over debug data of a class the decision withholds (`verify/publish_scan`).
-# The cases ask that scan about the very trees the cases above serve.
+# The case asks that scan about trees ingested and served as the cases above do it.
 
-proc withheldDataFindings(outDir: string): tuple[withheld, containers: int] =
-  ## The publish scan's findings of withheld debug data over the containers of `Tx`'s
-  ## chain in `outDir`, published into an empty store, and how many it judged.
+proc withheldDataFindings(outDir, chain, tx: string): tuple[withheld, containers: int] =
+  ## The publish scan's findings of withheld debug data over the container of `tx` in
+  ## `outDir`, published into an empty store, and how many containers `tx` has there.
   let storeDir = outDir & "-store"
   removeDir storeDir
   defer: removeDir storeDir
-  let keys = servedKeysOfRun(outDir, @[Chain])
+  var container = ""
+  for f in walkDirRec(outDir / "t", relative = true):
+    if f.extractFilename != "manifest.json": continue
+    let m = parseJson(readFile(outDir / "t" / f))
+    if m{"tx"}.getStr == tx:
+      container = "t/" & f.parentDir & "/" & m{"container"}{"file"}.getStr("trace.ct")
+  let keys = servedKeysOfRun(outDir, @[chain])
   for f in servedContainerFindings(newLocalObjectStore(storeDir), outDir, keys,
                                    publishScanInputs()):
-    if "[withheld-debug-data]" in f: inc result.withheld
-  result.containers = keys.countIt(it.endsWith(".ct"))
+    if container.len > 0 and f.startsWith(container & ": [withheld-debug-data]"):
+      inc result.withheld
+  result.containers = keys.countIt(it == container)
 
 suite "a container with a withheld class's debug information is not published":
   test "the tree of the gated page is refused, and the tree of the ungated one is not":
-    let gatedTree = servedTree("scan-gated", bound = false)
+    # A recording that ran FeeJuice and nothing else, so that the one difference between
+    # the two trees is whether its records state the class's binding. (Beside a withheld
+    # class the scan also refuses a shown class's file that no step stands in.)
+    const OneClassChain = "aztec-testnet"
+    const OneClassTx = "0x20ed5b91fae2fc7e564a062434b305d1c250ecad93da70e8e46e7f124d26185f"
+    let gatedTree = servedTree("scan-gated", bound = false, chain = OneClassChain)
     defer: removeDir gatedTree
-    check servedGate(gatedTree).gated
-    # Its container does carry the withheld class's names: the engine's rows are its.
-    let held = withheldDataFindings(gatedTree)
-    check held.containers > 0
+    check servedGate(gatedTree, OneClassChain, OneClassTx).gated
+    # Its container does carry the withheld class's names.
+    let held = withheldDataFindings(gatedTree, OneClassChain, OneClassTx)
+    check held.containers == 1
     check held.withheld > 0
-    let shownTree = servedTree("scan-shown", bound = true)
+    let shownTree = servedTree("scan-shown", bound = true, chain = OneClassChain)
     defer: removeDir shownTree
-    check not servedGate(shownTree).gated
-    let shown = withheldDataFindings(shownTree)
-    check shown.containers > 0
+    check not servedGate(shownTree, OneClassChain, OneClassTx).gated
+    let shown = withheldDataFindings(shownTree, OneClassChain, OneClassTx)
+    check shown.containers == 1
     check shown.withheld == 0

@@ -24,13 +24,15 @@
 ##
 ## THE ONE STAND-IN: `publishTree` and `publishChain` below hand the publisher a
 ## container-scan verdict written by `rehearse/scan_attestation` (PASS for the tree
-## as it is, no scan run). This suite is built without the pinned trace-format
-## library the scan decodes with, its stores are scratch directories, and every suite
-## except "the container scan" is about the publisher's delta, ordering, lease and
-## pointer mechanics, not what a container carries. "The container scan" suite calls
-## `publisher.publishTree` itself with the verdict each arm builds, and
-## `tools/chain/check-served-trees-selftest.mjs` runs the real scan over real
-## containers into the real publisher.
+## as it is, no scan run). Its stores are scratch directories, and every suite except
+## the three about the container scan is about the publisher's delta, ordering, lease
+## and pointer mechanics, not what a container carries. Two of the three call
+## `publisher.publishTree` themselves, with the verdict each arm builds or a scanner that
+## only records what it is asked; the last suite
+## of the file gives it the real scanner over a real container, for which this file is
+## compiled with the pinned trace-format library (`$CT_TRACE_FORMAT_NIM_SRC`, root
+## `config.nims`). `tools/chain/check-served-trees-selftest.mjs` drives the scan's
+## other rules through the built publisher.
 
 import std/[unittest, os, strutils, sha1, sequtils, sets, json, algorithm, options, posix, tables]
 import ../src/blocktracer/validator
@@ -57,6 +59,9 @@ proc publishChain(store: ObjectStore, treeDir, chain: string,
 import ./runtmp
 import ../src/blocktracer/publish/accept_bootstrap
 import ../src/blocktracer/contract/accepted
+from ../src/blocktracer/chain/ingest import IngestConfig, ingestSnapshot
+from ../src/blocktracer/chain/rederive import nodeDebugDigester
+from ../src/blocktracer/verify/publish_scan import publishContainerScanner, publishScanInputs
 
 # The synthetic demo tree's slug. It is no longer `aztec`: that slug is the Aztec
 # MAINNET's, served at blocktracer.org/aztec, and the fixture moved off it.
@@ -3717,3 +3722,144 @@ suite "the accepted-generations record on the store":
     let r = validateTreeRunWithReceipt(t)
     check r.receipt == nil
     check r.findings.anyIt("no artifactSchemaVersion" in it.message)
+
+# ───────────────────────────────────────────────────────────────────────────
+# The publisher behind its own scanner, over real containers.
+# ───────────────────────────────────────────────────────────────────────────
+
+suite "the publisher scans a real container and refuses a withheld class's debug information":
+  # BOTH HALVES IN ONE. The suites above hand the publisher a verdict they write; here
+  # it is given the scanner `blocktracer-publish` gives it (`publishContainerScanner`)
+  # and nothing else, over trees the real ingest wrote.
+  #
+  # THE TWO TREES CARRY THE SAME CONTAINER and differ in one statement of their records.
+  # The subject is a committed recording that ran one class, FeeJuice, and nothing else.
+  # Where its records state the binding, the class is shown and its names, files and
+  # values may be in the container; where they do not, the class is withheld and the
+  # container still carries all of it.
+  #
+  # ONE CLASS ON PURPOSE. Where a shown class ran beside a withheld one, the scan also
+  # refuses a source file of the shown class that no step stands in (a file that only
+  # names inlined calls), so such a recording could not be the control.
+  const Testnet = "aztec-testnet"
+  const Tx = "0x20ed5b91fae2fc7e564a062434b305d1c250ecad93da70e8e46e7f124d26185f"
+  const FeeJuice = "0x1f85d8b901a87b3fa9b93a44ab569ca2f5eb62412dfd58c894fdfff218be11a4"
+  let repoDir = currentSourcePath().parentDir.parentDir
+  let chains = repoDir / "client" / "fixtures" / "chain"
+  # The digest tool production ingests run; without one every judged class is withheld.
+  let digester = nodeDebugDigester(repoDir / "tools" / "chain" / "debug-digest.mjs")
+
+  proc recordOf(list: JsonNode, member: string): JsonNode =
+    for n in list.getElems:
+      if n{member}.getStr == FeeJuice: return n
+    doAssert false, "no record of the class under " & member
+
+  proc captureWith(name: string, stated: bool): string =
+    ## The committed `aztec-testnet` capture with `Tx` as its only recording, its class's
+    ## records stating the binding or not. The other rows wait for their traces, as
+    ## `tests/tstoppedpublish.nim` makes one wait: their containers are not the subject.
+    ##
+    ## THE BOUND RECORDS ARE COMMITTED ONES. This capture's records of the class predate
+    ## the binding, so they are replaced by those of the same class, address and release
+    ## in `aztec-testnet-frames`, which state it and carry the release's debug information
+    ## and its digest (`tools/chain/bind-pinned-records.mjs`). The published files are the
+    ## same in both, and checked to be.
+    result = tmp(name)
+    copyDir(chains / Testnet, result)
+    let frames = chains / "aztec-testnet-frames"
+    var artifact, bundle: JsonNode
+    for t in parseJson(readFile(frames / "snapshot.json"))["transactions"]:
+      for a in t{"artifacts"}.getElems:
+        if a{"contractClassId"}.getStr != FeeJuice: continue
+        artifact = a.copy
+        bundle = recordOf(parseJson(readFile(frames / t["sourceBundles"].getStr))["bundles"],
+                          "codeHash").copy
+    doAssert artifact{"binding"}.getStr == "pinned-package" and
+      bundle{"binding"}.getStr == "pinned-package", "the committed records state no binding"
+    if not stated:
+      for n in [artifact, bundle]:
+        for k in ["binding", "pin"]: n.delete(k)
+    var snap = parseJson(readFile(result / "snapshot.json"))
+    for t in snap["transactions"]:
+      if t["txHash"].getStr == Tx:
+        let old = recordOf(t["artifacts"], "contractClassId")
+        doAssert old["address"] == artifact["address"] and old["origin"] == artifact["origin"] and
+          t["artifacts"].len == 1
+        t["artifacts"] = %*[artifact]
+        let file = result / t["sourceBundles"].getStr
+        var doc = parseJson(readFile(file))
+        let sameFiles = recordOf(doc["bundles"], "codeHash")["files"] == bundle["files"]
+        doAssert sameFiles and doc["bundles"].len == 1
+        doc["bundles"] = %*[bundle]
+        writeFile(file, $doc)
+      elif t.hasKey("container"):
+        for k in ["container", "containerBytes", "containerSha256", "sourcesSha256", "sourceBundles"]:
+          if t.hasKey(k): t.delete k
+        t["outcome"] = %"trace-pending"
+        t["refusalReason"] = %"trace-pending"
+        t["reason"] = %"Its trace is recorded and on its way."
+    writeFile(result / "snapshot.json", $snap)
+
+  proc ingested(name, snapshotDir, generation: string): string =
+    result = tmp(name)
+    discard ingestSnapshot(IngestConfig(debugDigest: digester, outDir: result,
+                                        snapshotDir: snapshotDir, generation: generation))
+
+  proc containerOf(tree: string): string =
+    ## The key of the container published for `Tx`, by the manifest that names both.
+    for p in walkDirRec(tree / "t", relative = true):
+      if p.extractFilename != "manifest.json": continue
+      let m = parseJson(readFile(tree / "t" / p))
+      if m{"tx"}.getStr == Tx:
+        return "t/" & p.parentDir.replace('\\', '/') & "/" & m{"container"}{"file"}.getStr("trace.ct")
+
+  proc scanning(): PublishOptions =
+    ## The options with the real scanner and no verdict of any kind.
+    result = defaultOptions()
+    result.takeLease = false
+    result.containerScanner = publishContainerScanner(publishScanInputs())
+
+  test "a withheld class's debug information in a container: refused by the scan, and the store is unchanged":
+    let withheld = ingested("real-scan-withheld", captureWith("real-scan-unstated", false), "g1")
+    let container = containerOf(withheld)
+    check container.len > 0 and fileExists(withheld / container)
+    # The store already serves the chain, so there is a pointer to leave alone. It got
+    # there behind the stand-in verdict (see the header), so this case asks the real
+    # scanner about the withheld tree alone.
+    let storeDir = tmp("real-scan-store")
+    discard publishTree(newLocalObjectStore(storeDir), ingested("real-scan-earlier",
+      captureWith("real-scan-earlier-capture", true), "g0"))
+    check readSyncState(newLocalObjectStore(storeDir), Testnet).generation == "g0"
+    let before = storeBytesOf(storeDir)
+    check before.len > 0
+    var said = ""
+    try: discard publisher.publishTree(newLocalObjectStore(storeDir), withheld, scanning())
+    except PublishError as e: said = e.msg
+    check "the container scan has not passed for generation g1 of chain '" & Testnet & "'" in said
+    # The scan's own finding, about this transaction's container, naming a function that
+    # ran in the withheld class.
+    let finding = container & ": [withheld-debug-data] funcs: a call of a class shown at " &
+      "the bytecode level is named 'FeeJuice::public_dispatch'"
+    check finding in said
+    # Nothing was written: every object is as it was, the pointer included.
+    let unchanged = storeBytesOf(storeDir) == before
+    check unchanged
+    check readSyncState(newLocalObjectStore(storeDir), Testnet).generation == "g0"
+    check not fileExists(storeDir / container)
+
+  test "CONTROL: the same container with the class shown is published by the same scanner":
+    let shown = ingested("real-scan-shown", captureWith("real-scan-stated", true), "g1")
+    let container = containerOf(shown)
+    check container.len > 0
+    let storeDir = tmp("real-scan-control-store")
+    var said = ""
+    try: discard publisher.publishTree(newLocalObjectStore(storeDir), shown, scanning())
+    except PublishError as e: said = e.msg
+    if said.len > 0: echo "  ", said
+    check said == ""
+    check readSyncState(newLocalObjectStore(storeDir), Testnet).generation == "g1"
+    check fileExists(storeDir / container)
+    # The container is the withheld tree's, byte for byte: only the records differ.
+    let other = ingested("real-scan-same-bytes", captureWith("real-scan-unstated-2", false), "g1")
+    let sameBytes = readFile(other / containerOf(other)) == readFile(shown / container)
+    check sameBytes
