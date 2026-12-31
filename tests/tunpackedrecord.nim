@@ -65,6 +65,15 @@ proc filled(): string =
   result = work / ("record-" & $n)
   discard walk(good, result)
 
+proc overlaySays(tree: string, bytes: int) =
+  ## The container's length as the tree's overlay advertises it.
+  for f in walkDirRec(tree / "d"):
+    if "/ts/" in f:
+      let o = parseJson(readFile(f))
+      for e in o{"executions"}.getElems & @[o{"trace"}]:
+        if e != nil and e.kind == JObject and e.hasKey("bytes"): e["bytes"] = %bytes
+      writeFile(f, o.pretty & "\n")
+
 proc spoiled(what: string): string =
   inc n
   result = work / ("tree-" & $n)
@@ -86,6 +95,13 @@ proc spoiled(what: string): string =
   of "both raw figures": (m["container"]["bytes"] = %7; m["container"]["hash"] = %contentHashSha1("x"))
   of "another container": holds(encodeContainer(ct & "more", ceBrotli).data)
   of "no container": holds(encodeContainer("no container at all", ceBrotli).data)
+  of "no container, described as it is":
+    # The figures of manifest and overlay all fit, so only what the bytes are is left to refuse.
+    let raw = "no container at all"
+    holds(encodeContainer(raw, ceBrotli).data)
+    m["container"]["bytes"] = %raw.len
+    m["container"]["hash"] = %contentHashSha1(raw)
+    overlaySays(result, raw.len)
   of "no brotli stream": holds("not a stream")
   of "raw bytes at rest": holds(ct)
   of "encoding taken away": m["container"].delete("encoding")
@@ -96,13 +112,7 @@ proc spoiled(what: string): string =
       let reg = parseJson(readFile(f))
       for chain, row in reg["chains"]: row["vm"] = %*{"instructionSet": "this-machine"}
       writeFile(f, reg.pretty & "\n")
-  of "overlay length":
-    for f in walkDirRec(result / "d"):
-      if "/ts/" in f:
-        let o = parseJson(readFile(f))
-        for e in o{"executions"}.getElems & @[o{"trace"}]:
-          if e != nil and e.kind == JObject and e.hasKey("bytes"): e["bytes"] = %(ct.len + 5)
-        writeFile(f, o.pretty & "\n")
+  of "overlay length": overlaySays(result, ct.len + 5)
   else: doAssert false, what
   writeFile(manifest, m.pretty & "\n")
 
@@ -122,8 +132,8 @@ suite "a record of what packed containers unpack to":
   test "whatever is wrong with a tree is said in the same words, with a filled record and an empty one":
     var refused = 0
     for what in ["nothing", "stored bytes", "stored length", "stored hash", "no stored hash", "raw length", "raw hash",
-                 "both raw figures", "another container", "no container", "no brotli stream", "raw bytes at rest",
-                 "encoding taken away", "instruction set", "overlay length"]:
+                 "both raw figures", "another container", "no container", "no container, described as it is",
+                 "no brotli stream", "raw bytes at rest", "encoding taken away", "instruction set", "overlay length"]:
       checkpoint what
       let tree = spoiled(what)
       let plain = walk(tree)
@@ -133,7 +143,7 @@ suite "a record of what packed containers unpack to":
       check walk(tree, own) == plain       # ... doesn't make it pass the next time
       if plain.findings.len > 0: inc refused
       else: check what in ["nothing", "no stored hash"]
-    check refused == 13
+    check refused == 14
 
   test "with a record that knows the bytes no brotli is needed; without one the check is a gap":
     let r = filled()
