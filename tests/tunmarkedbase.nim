@@ -437,7 +437,7 @@ suite "a source pointer that only the origin holds":
     let r = publish(s.store, work / "t1", "g0")
     checkpoint r.refusal
     check not r.flipped and served(s.store) == "g0"
-    check stray & ": the origin holds it and this run did not write it" in r.refusal
+    check "the origin holds " & stray & ", which this run did not write, and the served generation is g0" in r.refusal
     # Once it is gone, the same tree switches the chain.
     removeFile(s.store / stray)
     check publish(s.store, work / "t1", "g0").flipped
@@ -448,7 +448,7 @@ suite "a source pointer that only the origin holds":
     let r = publish(store, work / "g0", "")
     checkpoint r.refusal
     check not r.flipped and not fileExists(store / "d" / Chain / "current.json")
-    check stray & ": the origin holds it" in r.refusal
+    check "the origin holds " & stray & ", which this run did not write, and the origin serves no generation" in r.refusal
 
   test "anything there that is not a bundle by its name counts, a link too":
     for i, odd in ["src" / Chain / "current.json", "src" / Chain / class / "old" / "current.json",
