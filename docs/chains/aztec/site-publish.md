@@ -286,9 +286,10 @@ chain:
 2. **Build the opening generation:** history ∪ follower snapshot above
    `site.fromBlock`, filtered (§3), then a full ingest and a **full render** on
    the ingest host.
-   - The ingest is given `--render-layer entry-pages`: the root then declares its entry
-     pages, a validator run judges them, and every later delta inherits the declaration.
-     Without the flag a full ingest declares none.
+   - The ingest is NOT given `--render-layer entry-pages`. A root that declares its entry
+     pages wants, in the tree that is validated, a page for every transaction, block and
+     address of the chain. Every later delta inherits the declaration and holds only the
+     pages that changed, so no tick's tree could pass its validation.
    - This is a one-off, run at low priority and throttled.
    - No staging is needed: the data is local.
 3. **Rehearse** against `blocktracer-staging`, seeded with production's registry and
