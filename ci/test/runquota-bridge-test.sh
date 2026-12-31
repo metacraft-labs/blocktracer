@@ -18,8 +18,9 @@
 #     `runquota.just` of this repository (copied into three staged checkouts);
 #   * a REAL `runquotad` on a private socket in a scratch directory, with a
 #     small budget (2 CPU slots), and the REAL `runquota run` bridge;
-#   * peak concurrency is MEASURED BY SAMPLING /proc every 30 ms for the whole
-#     run (counting live stub processes), not read back from anyone's log.
+#   * peak concurrency is MEASURED BY SAMPLING every 30 ms for the whole run:
+#     each stub records its own pid in the test's folder, and the sampler counts
+#     the recorded pids that are alive. It is not read back from anyone's log.
 #
 # WHAT IS MOCKED, AND WHY. `nim` and `node` are STUB executables placed first
 # on PATH, and `ci/test/client-sdk-boundary*.sh` are stubbed to exit 0 in the
@@ -29,9 +30,8 @@
 # test is which commands the Justfiles hand to the bridge and that the bridge
 # bounds them; the stub `nim` stands in for "a process that holds one
 # compile/test slot for 0.5 s" and logs the argv and RUNQUOTA_RUN_WIDTH it was
-# started with. It never forks (a forked child would show up twice in the
-# sampler), which is why it waits with a timed `read` on a FIFO instead of
-# `sleep`.
+# started with. It never forks, so its pid is the whole of it, which is why it
+# waits with a timed `read` on a FIFO instead of `sleep`.
 #
 # THE FALSIFYING MUTATION is built in: `--mutate-drop-bridge` strips `{{rq}} `
 # from the staged Justfiles. The run must then FAIL (three sessions run at
@@ -46,8 +46,8 @@
 #      as it must)
 #   1  a check failed (with --mutate-drop-bridge: the mutated run PASSED,
 #      which means the test cannot tell a bridged Justfile from an unbridged one)
-#   3  not run: no `runquota` with the `run` verb plus `runquotad`, or no
-#      /proc (and --require was not given; with --require this is exit 1)
+#   3  not run: no `just`, or no `runquota` with the `run` verb plus `runquotad`
+#      (and --require was not given; with --require this is exit 1)
 
 set -uo pipefail
 
@@ -78,7 +78,6 @@ stub_seconds=0.5
 # hang the runner.
 deadline_seconds=300
 
-[ -d /proc/self ] || not_run "no /proc: the sampler needs a Linux /proc"
 command -v just >/dev/null 2>&1 || not_run "no just on PATH"
 rq_cli="$(command -v runquota 2>/dev/null || true)"
 [ -n "${RUNQUOTA_BIN_DIR:-}" ] && rq_cli="${RUNQUOTA_BIN_DIR}/runquota"
@@ -121,18 +120,22 @@ trap cleanup EXIT
 stubs="${work}/stubs"
 mkdir -p "${stubs}"
 mkfifo "${stubs}/hold"
+pids="${work}/pids"
+mkdir "${pids}"
 log="${work}/stub.log"
 : >"${log}"
 cat >"${stubs}/nim" <<'STUB'
 #!/usr/bin/env bash
-# Stub `nim`: holds one slot for BTRQ_STUB_SECONDS. No fork, so exactly one
-# process per invocation is visible to the sampler.
+# Stub `nim`: holds one slot for BTRQ_STUB_SECONDS. No fork, so the pid it
+# records is the one process of this invocation.
 case "${1:-}" in --version) echo "Nim Compiler stub"; exit 0 ;; esac
-here="$(cd "${BASH_SOURCE[0]%/*}" && pwd)"
+: >"${BTRQ_PIDS}/$$"
+here="${BASH_SOURCE[0]%/*}"
 printf 'start %s %s width=%s argv=%s\n' "${EPOCHREALTIME}" "${RUNQUOTA_SESSION:-}" \
 	"${RUNQUOTA_RUN_WIDTH:--}" "$*" >>"${BTRQ_LOG}"
 read -r -t "${BTRQ_STUB_SECONDS}" -u 9 9<>"${here}/hold"
 printf 'end %s %s\n' "${EPOCHREALTIME}" "${RUNQUOTA_SESSION:-}" >>"${BTRQ_LOG}"
+echo done >"${BTRQ_PIDS}/$$"
 STUB
 printf '#!/bin/sh\nexit 0\n' >"${stubs}/node"
 chmod +x "${stubs}/nim" "${stubs}/node"
@@ -186,16 +189,19 @@ echo "    runquota: ${rq_cli}  ($("${rq_cli}" --version 2>&1 | head -1))"
 echo
 
 # --- the sampler: live stub processes, 30 ms, for the whole run --------------
-# The stub is recognised by its script path in /proc/<pid>/cmdline. The pattern
-# is written with a bracket so the sampler's own `grep` command line does not
-# match it.
-stub_pat="${stubs%?}[${stubs: -1}]/nim"
+# A stub is recognised by the pid it recorded, and nothing but those pids is
+# looked at.
 peak_file="${work}/peak"
 stop_file="${work}/stop"
 (
 	peak=0
 	while [ ! -e "${stop_file}" ]; do
-		n="$(grep -l -a -E -- "${stub_pat}" /proc/[0-9]*/cmdline 2>/dev/null | wc -l)"
+		n=0
+		for f in "${pids}"/*; do
+			# Not empty: that stub said that it is done, and its pid may be another's.
+			[ -e "${f}" ] && [ ! -s "${f}" ] || continue
+			if kill -0 "${f##*/}" 2>/dev/null; then n=$((n + 1)); fi
+		done
 		if [ "${n}" -gt "${peak}" ]; then
 			peak="${n}"
 			echo "${peak}" >"${peak_file}"
@@ -210,7 +216,7 @@ run_session() { # name priority
 	local name="$1" prio="$2"
 	(
 		cd "${work}/co-${name}" || exit 99
-		export BTRQ_LOG="${log}" BTRQ_STUB_SECONDS="${stub_seconds}"
+		export BTRQ_LOG="${log}" BTRQ_PIDS="${pids}" BTRQ_STUB_SECONDS="${stub_seconds}"
 		export PATH="${stubs}:${rq_dir}:${PATH}"
 		export RUNQUOTA_SESSION="bt-${name}" RUNQUOTA_SESSION_PRIORITY="${prio}"
 		timeout "${deadline_seconds}" just test >"${work}/out-${name}.txt" 2>&1
