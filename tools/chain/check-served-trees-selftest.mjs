@@ -1446,8 +1446,8 @@ await passes('a contract absent from artifacts[] with positioned: 0', upServed({
 }
 const UP_MUTANTS = [
   { name: 'the allow-list applied everywhere, not only in the path table',
-    edits: [[CS, '    for t in texts:\n      let shape = privatePathShape(t.text, patterns)',
-      '    for t in texts:\n      let shape = (if allow.allowEntryFor(t.text).len > 0: "" else: privatePathShape(t.text, patterns))']],
+    edits: [[CS, '    for t in texts:\n      let shape = memo.shapeOf(t.text, patterns)',
+      '    for t in texts:\n      let shape = (if allow.allowEntryFor(t.text).len > 0: "" else: memo.shapeOf(t.text, patterns))']],
     arms: ['an upstream path in a value', 'an upstream path in a call argument'] },
   { name: 'prefix matching restored',
     edits: [[UP, '    if text in e.paths: result.add e.name',
