@@ -332,9 +332,16 @@ proc classWithheldTraceFindings*(dir, own, tx: string, read: ServedObjectRead,
   let cf = read(cfAt)
   let frames = (if cf.node != nil and cf.node.kind == JObject: cf.node{"frame"} else: nil)
   var unstated = edgeWithoutClass
+  var oddAddress = 0
   for f in frames.getElems:
-    let ad = (if f.kind == JObject: f{"contractAddress"}.getStr.toLowerAscii else: "")
+    let stated = (if f.kind == JObject: f{"contractAddress"} else: nil)
+    let ad = stated.getStr.toLowerAscii
     if ad.len > 0 and ad notin classOfAddress: unstated = true
+    # A frame without an address is the recorder's own; one that states it as no text is not.
+    if stated != nil and stated.kind != JNull and ad.len == 0: inc oddAddress
+  if oddAddress > 0:
+    result.add (cfAt, $oddAddress & " call frame(s) state their contract address in a form " &
+      "the rule does not know, so which class ran there is not known")
   if withheld.len == 0 and shown.len > 0 and not unstated: return
   let onlyUnstated = withheld.len == 0 and shown.len > 0
   let why = "a class of this transaction is not shown in source by the current decision"
@@ -599,7 +606,10 @@ proc executedClassPointerFindings*(chain, factsRel: string, facts: JsonNode,
   let arts = facts{"native"}{"replay"}{"artifacts"}
   for i in w.refusedAt:
     let cls = arts[i]{"contractClassId"}.getStr
-    if cls.len == 0 or '/' in cls: continue
+    if cls.len == 0 or '/' in cls:
+      result.add (factsRel, "native.replay.artifacts[" & $i & "].bindingRefusal is set, and " &
+        "the class is stated in a form the rule does not know, so its pointer is not found")
+      continue
     let ptrRel = sourcePointerPath(chain, cls)
     let p = read(ptrRel)
     if not p.present: continue

@@ -1161,6 +1161,7 @@ const passes = async (what, build, check = () => true) => {
 const excusedOf = (r) => Number((/(\d+) upstream path finding\(s\) excused/.exec(r.text) ?? [0, -1])[1]);
 const HS = 'src/blocktracer_served_trees.nim';
 const STR = 'src/blocktracer/verify/served_trace_rules.nim';
+const SD = 'src/blocktracer/chain/source_display.nim';
 const SFR = 'src/blocktracer/verify/served_facts_rules.nim';
 const CS = 'src/blocktracer/verify/container_scan.nim';
 const UP = 'src/blocktracer/verify/upstream_paths.nim';
@@ -2245,6 +2246,72 @@ const FACTS_CLEAN = [
   ['a transaction its facts alone withhold, with its class\'s bundles whole', factsAlone((t) => put(t.live, KEPT_BUNDLE, WHOLE_BUNDLE))],
   ['the same value where nothing withholds the transaction', (t) => { sideBuild()(t); put(t.live, KEPT_BUNDLE, WHOLE_BUNDLE); trace(t.site, valueSays(`at ${KEPT_PATH}:5`)); }],
 ];
+// A call frame's address, in a trace whose classes are all shown.
+const FRAME_AT = `${TRACE}/calltrace.json`;
+const frameSays = (contractAddress) => sideBuild({ files: { 'calltrace.json': { frame: [sideFrame({ name: '<toplevel>', depth: 0, contractAddress: null }),
+  sideFrame({ name: 'Foo::bar', path: SIDE_SRC, line: 5, contractAddress })] } } });
+const FRAME_WHY = '1 call frame(s) state their contract address in a form the rule does not know';
+const FRAME_ARMS = [['a number', 5], ['a list', [A]], ['an empty text', '']].map(([what, value]) => ({
+  name: `a call frame whose contract address is ${what}`, build: frameSays(value), needle: `[withheld-class] ${FRAME_AT}: ${FRAME_WHY}` }));
+const FRAME_CLEAN = [
+  ['a call frame whose contract address is a text', frameSays(A)],
+  ['a call frame whose contract address is null', frameSays(null)],
+  ['a call frame without a contract address', frameSays(undefined)],
+];
+// A refused artifact that does not say, as a text, which class it is about.
+const refusing = (contractClassId) => sideBuild({ classWithheld: true,
+  facts: factsWith({ replay: { sourceWithheld: B2D, artifacts: [{ address: A, bindingRefusal: B2D, ...(contractClassId === undefined ? {} : { contractClassId }) }] } }) });
+const REFUSED_WHY = 'native.replay.artifacts[0].bindingRefusal is set, and the class is stated in a form the rule does not know';
+const REFUSED_ARMS = [['no class', undefined], ['a number for its class', 7], ['an empty class', '']].map(([what, value]) => ({
+  name: `a refused artifact with ${what}`, build: refusing(value), needle: `[executed-class] ${SIDE_FACTS_AT}: ${REFUSED_WHY}` }));
+const REFUSED_CLEAN = [['a refused artifact that names its class', refusing(CLS)]];
+// The list of state entries in the generation's root, and the record's version in an entry.
+const ROOT_2 = `d/${CHAIN}/g/2/root.json`;
+const STATE_2 = `d/${CHAIN}/g/2/txstate/${TX.slice(2, 6)}/${TX}.json`;
+const SHARD_2 = `d/${CHAIN}/g/2/txstate/e0.json`;
+const change = (dir, rel, f) => { const j = JSON.parse(readFileSync(join(dir, rel), 'utf8')); put(dir, rel, f(j) ?? j); };
+const listing = (txstate) => (t) => { sideBuild()(t); change(t.site, ROOT_2, (j) => { j.maps.txstate = txstate; }); };
+const entrySays = (traceVersion) => (t) => { listing([STATE_2])(t); change(t.site, STATE_2, (j) => { j.traceVersion = traceVersion; }); };
+const shardSays = (more) => (t) => {
+  listing([SHARD_2])(t);
+  put(t.live, SIDE_FACTS_AT, { chain: CHAIN, order: { height: 5 }, codeEdges: [{ address: A, codeHash: CLS }] });
+  put(t.site, SHARD_2, { chain: CHAIN, epoch: 0, states: { [TX]: { canonical: true, sourceWithheld: null, ...more } } });
+};
+const LIST_WHY = 'the root of the generation 2 lists its state entries in a form the rule does not know';
+const VERSION_WHY = (rel) => `a state entry at ${rel} names its trace record in a form the rule does not know`;
+// The publisher's generation gate refuses an odd root before its scan, in its own words.
+const STATE_ARMS = [
+  ['a list of state entries that is a text', listing(STATE_2), LIST_WHY, 'maps.txstate is not a list'],
+  ['a list of state entries that is an object', listing({ 0: STATE_2 }), LIST_WHY, 'maps.txstate is not a list'],
+  ['a root whose maps are a list', (t) => { sideBuild()(t); change(t.site, ROOT_2, (j) => { j.maps = [{ txstate: [STATE_2] }]; }); }, LIST_WHY, 'has no maps'],
+  ['a trace version that is a number', entrySays(7), VERSION_WHY(STATE_2)],
+  ['a trace version that is a list, in a shard', shardSays({ traceVersion: ['c-1'] }), VERSION_WHY(SHARD_2)],
+].map(([name, build, needle, gate]) => ({ name, build, needle, gate }));
+const STATE_CLEAN = [
+  ['a root that lists no state entries', sideBuild()],
+  ['a root whose list of state entries is null', listing(null), 'the gate wants a list'],
+  ['a state entry that names no trace version', listing([STATE_2])],
+  ['a state entry whose trace version is null', entrySays(null)],
+  ['a shard whose entries name no trace version', shardSays({})],
+];
+const LATER_ARMS = [...FRAME_ARMS, ...REFUSED_ARMS, ...STATE_ARMS];
+const LATER_CLEAN = [...FRAME_CLEAN, ...REFUSED_CLEAN, ...STATE_CLEAN];
+const LATER_FAULTS = [
+  ['a frame\'s address in an unknown form passed over', [STR, '  if oddAddress > 0:\n', '  if false:\n', []], FRAME_ARMS],
+  ['a refused artifact without its class passed over', [STR, "    if cls.len == 0 or '/' in cls:\n      result.add (factsRel, ", "    if cls.len == 0 or '/' in cls:\n      if false: result.add (factsRel, ", []], REFUSED_ARMS],
+  ['a list or a version in an unknown form passed over', [SD, '     (listed != nil and listed.kind notin {JNull, JArray}):\n    result.error = ', '     (listed != nil and listed.kind notin {JNull, JArray}):\n    if false: result.error = ',
+    [['    if v != nil and v.kind notin {JNull, JString}:\n', '    if false:\n']]], STATE_ARMS],
+];
+await arms(LATER_ARMS);
+for (const [what, build] of LATER_CLEAN) await passes(what, build);
+for (const [name, [file, from, to, more], list] of LATER_FAULTS) {
+  const bin = buildMutant(name, [[file, from, to], ...more.map(([f, t]) => [file, f, t])]);
+  for (const a of list) {
+    const r = await run(scenario(a.build), [], { helper: bin, cache: join(WORK, 'cache-mutant') });
+    ok(r.code === 0, `mutation "${name}": ${a.name}: it passes (the arm goes red)`, r.text);
+  }
+  ok(sourcesDigest() === SOURCES_DIGEST, `mutation "${name}": the sources and data files are unchanged (sha256)`);
+}
 await arms(FORM_ARMS);
 await arms(ADDRESS_ARMS);
 await arms(HIDDEN_ARMS);
@@ -2854,6 +2921,26 @@ console.log('the publisher scans the containers it serves in process, with no ve
         ok(r.status === 0 && servedGen(t.live) === '2', `MUTANT (${name}): ${a.name}: the chain switches (the arm goes red)`, r.stderr);
       }
     }
+    // The same forms in a frame, a refused artifact and the state entries, by the publisher.
+    for (const a of LATER_ARMS) {
+      const t = scenario(a.build);
+      const before = storeOf(t.live);
+      const r = bare(t);
+      ok(r.status === 1 && r.stderr.includes(a.gate ?? said(a.needle)) && storeOf(t.live) === before, `${a.name}: the publisher refuses it and writes nothing`, r.stderr);
+    }
+    for (const [what, build] of LATER_CLEAN.filter(([, , gate]) => !gate)) {
+      const t = scenario(build);
+      const r = bare(t);
+      ok(r.status === 0 && servedGen(t.live) === '2', `CONTROL: ${what}: the chain switches`, r.stderr);
+    }
+    for (const [name, [file, from, to, more], list] of LATER_FAULTS) {
+      const bin = mutantPublisher(name, file, from, to, more);
+      for (const a of list.filter((x) => !x.gate)) {
+        const t = scenario(a.build);
+        const r = bare(t, bin);
+        ok(r.status === 0 && servedGen(t.live) === '2', `MUTANT (${name}): ${a.name}: the chain switches (the arm goes red)`, r.stderr);
+      }
+    }
     for (const [name, file, from, to, arm, more] of [
       ['side files the patterns match', SFR, '    if plain > 0:\n', '    if false:\n', 0],
       ['the names of members', SFR, '      for k, x in node:\n        text(k, false)\n', '      for k, x in node:\n', 3,
@@ -3422,6 +3509,11 @@ const tally = (18 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 4
   // withhold, ten controls, and a mutant for each kind (its target found once, all its arms
   // red, its sources unchanged); by the publisher: the same arms, controls and mutants.
   + (8 + 4 + 4 + 2) + (6 + 2 + 2) + (18 + 4 * 2) + (8 + 4 + 4 + 2) + (6 + 2 + 2) + (8 + 4 + 4 + 2)
+  // The same in a frame's address, a refused artifact's class and the state entries: three,
+  // three and five arms, nine controls and three mutants (four targets found once, their arms
+  // red, the sources unchanged each time), by the check; by the publisher the same, less one
+  // control and three mutant arms, which its generation gate answers first.
+  + (3 + 3 + 5) + (3 + 1 + 5) + (11 + 4 + 3) + 11 + 8 + 8
   // The scan's inputs: three refusals, the unknown option, scanned-publish, and the mutant.
   + 6
   // A stored container that differs from the tree's: refused, its control, the mutant.

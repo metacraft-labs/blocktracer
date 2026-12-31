@@ -42,7 +42,9 @@ const ServedTreesVersion* = "served-trees/12"
   ## bytes are matched, one that is not plain JSON is refused, and so is a link under `t/`.
   ## /12: a source bundle of a withheld class that cannot be read, or carries no sources, is
   ## refused, in either tree, and so are facts whose replay has a form the rule does not know.
-  ## A transaction that its facts withhold is judged with every class withheld.
+  ## A transaction that its facts withhold is judged with every class withheld. A call frame's
+  ## address, a refused artifact's class, the list of state entries and a state's trace version
+  ## are refused in a form the rule does not know.
 const TraceFormatSrc* {.strdefine.} = ""
   ## The pinned library's source path the build was handed (its store path names
   ## its content), part of the checker version.
