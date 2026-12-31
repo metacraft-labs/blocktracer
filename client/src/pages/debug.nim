@@ -199,8 +199,8 @@ proc identityBar(s: DebugSessionView): string =
       # Both actions are gated on there being a session to act on. A share
       # link to a coordinate in a trace that was never recorded, or a download
       # of a container that was never published, is exactly the "pretence of
-      # one" §7.0 rules out — and `containerPath` is DERIVABLE for an
-      # on-demand execution, so its non-emptiness proves nothing.
+      # one" §7.0 rules out. `reader.traceView` names a container only where its
+      # manifest is published, and `canShare` also asks for a frame.
       #
       # ## Why they are marks and not words (revised 2026-08-30)
       #
@@ -387,13 +387,13 @@ proc debugPage*(s: DebugSessionView): string =
          #
          # `data-trace` is `canShare`'s predicate and not `containerPath`'s.
          #
-         # That distinction is not defensive coding, it is this page's own
-         # warning taken seriously: "`containerPath` is DERIVABLE for an
-         # on-demand execution, so its non-emptiness proves nothing". The demo
+         # The path used to be set for an on-demand execution too, because an
+         # address can be derived without anything being published there. The demo
          # tree has exactly such a transaction, and reading the raw path here
          # gave it a `data-trace` pointing at a container that 404s — while the
          # download button beside it, which reads `canShare`, correctly offered
          # nothing. Two predicates for "is there a container", disagreeing.
+         # `reader.traceView` no longer names such a container.
          #
          # So there is one. Hydration is offered a container on exactly the
          # transactions the visitor is offered one, and on the others it does

@@ -79,6 +79,11 @@ type
       ## `spFetching`, because nothing is being fetched, and distinct from
       ## `spUnavailable`, because a session CAN exist once generation runs.
       ## Collapsing either pair would make the route offer the wrong action.
+    spNotPublished = "notPublished"
+      ## The transaction was recorded, and no recording is published at the address
+      ## its source pointers give now. Distinct from `spAwaitingGeneration`, because
+      ## there is nothing here a visitor can ask to have generated, and from
+      ## `spUnavailable`, because a recording is possible.
     spUnavailable = "unavailable"
       ## No session will open. `unavailableReason` says why, and the route
       ## renders metadata with no debugging affordance (§7.0's `absent` /
@@ -113,6 +118,7 @@ func phaseLabel*(p: SessionPhase): string =
   # enum (`onDemand`) as a badge, and from `roleLabel`, which used to print
   # `feePayer`. The two labels below now say what the sentence under them
   # elaborates, so a reader who only reads headings still learns the state.
+  of spNotPublished: "No recording published here"
   of spUnavailable: "No trace, and none possible"
 
 func phaseShortLabel*(p: SessionPhase): string =
@@ -130,6 +136,7 @@ func phaseShortLabel*(p: SessionPhase): string =
   of spPositioning: "Positioning"
   of spReady: "Stepping"
   of spAwaitingGeneration: "Not recorded"
+  of spNotPublished: "Not published"
   of spUnavailable: "Not recordable"
 
 # ---------------------------------------------------------------------------
@@ -1660,7 +1667,7 @@ type
 func opensASession*(v: DebugSessionView): bool =
   ## Whether this route may present a debugging affordance at all.
   ## §7.0: `absent` and `unsupported` get "no debugger, and no pretence of one".
-  v.phase != spUnavailable
+  v.phase notin {spUnavailable, spNotPublished}
 
 func engineLive*(v: DebugSessionView): bool =
   ## Whether the controls can actually move time. The one predicate the

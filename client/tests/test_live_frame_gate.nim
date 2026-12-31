@@ -179,7 +179,14 @@ proc recordWhyOf(run: ServedRun, cls: string): seq[string] =
 proc servedGate(outDir: string, chain = Chain, tx = Tx): LiveFrameGate =
   ## The gate as the served page carries it: the island, cut out of the debug
   ## page's HTML (`pages/debug.debugPage`, without the site chrome around it).
-  let html = debugPage(debugSessionFor(newDataRoot(outDir), chain, tx))
+  ##
+  ## A page with no session carries no island and names no container, so nothing is
+  ## hydrated; the gate is then the one the view holds.
+  let view = debugSessionFor(newDataRoot(outDir), chain, tx)
+  let html = debugPage(view)
+  if not view.hasFrame:
+    doAssert "data-trace=\"\"" in html, "a page with no session names a container"
+    return view.liveFrameGate
   let open = "id=\"" & SourceIslandId & "\">"
   let a = html.find(open)
   doAssert a >= 0, "the served page carries no source island"
@@ -494,6 +501,10 @@ suite "the live call trace reads the served class decision":
       # and no step is shown, FeeJuice's included.
       check not g.liveFrameShown(109)
       check not g.liveFrameShown(15)
+      # The transaction's own page is served too, and says why there is no session.
+      let page = renderRoute(newDataRoot(outDir), "/" & Chain & "/tx/" & Tx)
+      check page.status == 200
+      check NoRecordingHereNote in page.body
       removeDir outDir
 
   test "a code edge that names no class gates the page, with no call trace to say so":
@@ -705,6 +716,54 @@ suite "the live call trace reads the served class decision":
     let g = islandFrameGate(encodeSourceIsland(EditorPane()))
     check g.gated and g.shown.len == 0
     check not mountsSharedPanes(g)
+
+  test "a trace that is not at the address its pointers give is never loaded":
+    # The tree is written with FeeJuice shown. Removing its source pointer moves
+    # the trace address the client derives (the display decision is one of its
+    # inputs), so nothing is published there; the trace written under the
+    # earlier decision is still in the tree, at the earlier address. The page
+    # must hand the engine neither: no container to load, so no hydration.
+    let outDir = servedTree("moved", bound = true)
+    defer: removeDir outDir
+    let before = debugSessionFor(newDataRoot(outDir), Chain, Tx)
+    check before.containerPath.len > 0
+    # CONTROL: while the manifest is at the derived address, the page names the
+    # container, and offers it for download.
+    let shown = debugPage(before)
+    check ("data-trace=\"/" & before.containerPath & "\"") in shown
+    check "download=\"trace.ct\"" in shown
+    check before.phase == spFetching
+    check NoRecordingHereNote notin shown
+    let pointer = outDir / "src" / Chain / FeeJuiceClass / "current.json"
+    check fileExists(pointer)
+    removeFile pointer
+    # The earlier trace is still published: what keeps it off the page is the
+    # address, not a missing file.
+    check fileExists(outDir / before.containerPath)
+    let after = debugSessionFor(newDataRoot(outDir), Chain, Tx)
+    check after.containerPath == ""
+    let html = debugPage(after)
+    check before.containerPath notin html
+    check "data-trace=\"\"" in html
+    check "download=\"trace.ct\"" notin html
+    # And there is no session: no toolbar, no phases of a load that will not happen,
+    # no step count of any recording, and nothing to ask for.
+    check not after.hasFrame
+    check after.phase == spNotPublished
+    check NoRecordingHereNote in html
+    for absent in ["class=\"phaserail\"", "class=\"dbgctl\"", "1,315", "1315",
+                   "Generate trace", "id=\"" & SourceIslandId & "\""]:
+      check absent notin html
+    check "class=\"phaserail\"" in shown and "class=\"dbgctl\"" in shown
+    check "data-total-steps=\"0\"" in html
+    # Nor does any banner speak of a recording that is not here.
+    check after.integrity == siUnknown and after.scopeTitle == ""
+    # Both of the transaction's addresses serve that page.
+    for route in ["/" & Chain & "/tx/" & Tx, "/" & Chain & "/tx/" & Tx & "/debug"]:
+      let page = renderRoute(newDataRoot(outDir), route)
+      check page.status == 200
+      check NoRecordingHereNote in page.body
+      check before.containerPath notin page.body
 
   test "a one-step frame of a withheld class between shown steps is held back":
     # Steps 0..9 and 11..19 ran in class A, step 10 in class B, which is withheld.

@@ -1557,7 +1557,12 @@ proc traceView*(r: DataRoot, info: ChainInfo, hash: string;
   result.selector = t.selector
   result.availability = t.availability
   result.reason = t.reason
-  result.containerPath = t.containerPath
+  # ONLY A CONTAINER WHOSE MANIFEST IS AT THE DERIVED ADDRESS. The address is a
+  # function of the display decision (`trace.resolveExec`), and it is derived
+  # before anything is fetched. Where no readable manifest is there, the page
+  # names no container: the engine is never pointed at an address that holds
+  # nothing, and no other address is offered in its place.
+  result.containerPath = (if t.hasManifest: t.containerPath else: "")
   result.containerBytes = containerBytes(t)
   result.contentHash = contentHash(t)
   result.reconstructed = t.reconstructed

@@ -3207,6 +3207,7 @@ suite "M8b — availability decides the landing, not a preference":
           case s.phase
           of spAwaitingGeneration: "onDemand"
           of spUnavailable: "absent-or-unsupported"
+          of spNotPublished: "not-published"
           else: "other"
       case want
       of "ready": check got == "ready"
@@ -4174,9 +4175,8 @@ suite "hydration — the seams the bundle reads, and the honesty they preserve":
     for ln in back.documents[0].lines: check not ln.current
 
   test "hydration is offered a container on exactly the transactions a visitor is":
-    ## `containerPath` is DERIVABLE for an on-demand execution, so its
-    ## non-emptiness proves nothing — this page says so itself, about the
-    ## download action. `data-trace` therefore reads the SAME predicate the
+    ## An on-demand execution has a derivable address and nothing published at it.
+    ## `data-trace` reads the SAME predicate the
     ## download reads, and this is the check that they cannot drift apart: two
     ## predicates for "is there a container" is one predicate and a bug, and it
     ## was one — the demo tree's on-demand transaction had a `data-trace`
