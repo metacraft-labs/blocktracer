@@ -47,7 +47,20 @@ const ALLOWLIST = join(HERE, 'private-path-allowlist.json');
 // the committed ones.
 const DATA_ARGS = ['--private-path-patterns', PATTERNS, '--private-path-allowlist', ALLOWLIST];
 let n = 0;
-const ok = (cond, what, detail = '') => { if (!cond && detail) console.log(detail); assert.ok(cond, what); n += 1; console.log(`  ok      ${what}`); };
+// SERVED_TREES_SELFTEST_COLLECT=1: a red check is noted and the run goes on, so that one run shows
+// every one of them. The run still ends red. Without it the first red check ends the run.
+const COLLECT = process.env.SERVED_TREES_SELFTEST_COLLECT === '1';
+const reds = [];
+let listed = false;
+const listReds = () => { if (!COLLECT || listed) return; listed = true; console.log(`${reds.length} red`); for (const w of reds) console.log(`  RED     ${w}`); };
+process.on('exit', listReds);
+const ok = (cond, what, detail = '') => {
+  if (!cond && detail) console.log(detail);
+  if (!COLLECT) assert.ok(cond, what);
+  n += 1;
+  if (!cond) reds.push(what);
+  console.log(`  ${cond ? 'ok ' : 'RED'}     ${what}`);
+};
 
 // ── The pinned library's writer, built once ───────────────────────────────────
 function buildFixtureWriter() {
@@ -2018,14 +2031,72 @@ const upAlone = excusedOf(await run(scenario(upServed())));   // what the contai
 assert.ok(upAlone > 0, 'the upstream fixture has paths excused in its container');
 await passes('a listed upstream path as a stream\'s path', upBeside('positions.json', { positioned: 0, paths: [UP_A] }), (r) => excusedOf(r) === upAlone + 1);
 await passes('a listed upstream path as a frame\'s path', upBeside('calltrace.json', { frame: [sideFrame({ contractAddress: P_ADDR, path: UP_A, line: 3 })] }), (r) => excusedOf(r) === upAlone + 1);
-const SIDE_UP_ARMS = [
-  { name: 'a listed upstream path in another member', build: upBeside('positions.json', { positioned: 0, paths: [], note: UP_A }),
-    needle: `[private-path] ${TRACE}/positions.json: 1 private-path-shaped text(s)` },
-  { name: 'a listed upstream path the facts do not resolve', build: upBeside('positions.json', { positioned: 0, paths: [UP_A] },
-    { facts: upFacts({ artifacts: [{ address: P_ADDR, contractClassId: P_CLS, resolved: false, origin: null }] }) }),
-  needle: `[private-path] ${TRACE}/positions.json: 1 allow-listed upstream path(s) (first: pattern` },
+// The same trace as a NEW one: the site brings it, and the served tree does not have it.
+const upNew = (f, body, over = {}) => (t) => {
+  upServed(over)(t);
+  generation(t.site, '2');
+  cpSync(join(t.live, TRACE), join(t.site, TRACE), { recursive: true });
+  rmSync(join(t.live, TRACE), { recursive: true });
+  put(t.site, `${TRACE}/${f}`, body);
+};
+// The container holds no listed path here, so the object beside it is the only finding.
+const UP_BARE = upSpec({ paths: [{ path: OWN }],
+  body: [{ call: 0 }, { step: 0, line: 1 }, { call: 1, address: P_ADDR }, { step: 0, line: 2 }, { return: true }, { return: true }] });
+const SIDE_UP = [
+  ['a listed upstream path in another member', { positioned: 0, paths: [], note: UP_A }, { spec: UP_BARE },
+    `[private-path] ${TRACE}/positions.json: 1 private-path-shaped text(s)`],
+  ['a listed upstream path the facts do not resolve', { positioned: 0, paths: [UP_A] },
+    { spec: UP_BARE, facts: upFacts({ artifacts: [{ address: P_ADDR, contractClassId: P_CLS, resolved: false, origin: null }] }) },
+    `[private-path] ${TRACE}/positions.json: 1 allow-listed upstream path(s) (first: pattern`],
 ];
+const SIDE_UP_ARMS = SIDE_UP.map(([name, body, over, needle]) => ({ name, build: upNew('positions.json', body, over), needle }));
 await arms(SIDE_UP_ARMS);
+// The same file in the served tree already: named, and not refused, when the site does not
+// carry the trace and when it brings it with the same bytes. With other bytes it is a new file.
+const alarmLines = (r) => r.text.split('\n').filter((l) => l.includes('ALARM')).join('\n');
+const otherLines = (r) => r.text.split('\n').filter((l) => !l.includes('ALARM')).join('\n');
+const isAlarm = (r, needle) => r.code === 0 && alarmLines(r).includes(needle) && !otherLines(r).includes(needle);
+const isRefused = (r, needle) => r.code === 1 && otherLines(r).includes(needle) && !alarmLines(r).includes(needle);
+// The site brings the trace again; `body`, when given, is its own copy of `f`.
+const broughtAgain = (build, f = null, body = null) => (t) => {
+  build(t);
+  if (!existsSync(join(t.site, 'd'))) generation(t.site, '2');
+  cpSync(join(t.live, TRACE), join(t.site, TRACE), { recursive: true });
+  if (f) put(t.site, `${TRACE}/${f}`, body);
+};
+const SIDE_UP_SERVED = SIDE_UP.flatMap(([name, body, over, needle]) => [
+  { name: `${name}, served and not in the site`, build: upBeside('positions.json', body, over), needle },
+  { name: `${name}, served and in the site with the same bytes`, build: broughtAgain(upBeside('positions.json', body, over)), needle },
+]);
+// The first is one of the files the unchanged-trace rule compares; the second is a name that
+// rule does not compare, so its own finding is the only one.
+const SIDE_CHANGED = [
+  { name: 'a listed upstream path in another member, served with other bytes', needle: SIDE_UP[0][3],
+    build: broughtAgain(upBeside('positions.json', { positioned: 0, paths: [], note: UP_A, more: 1 }, SIDE_UP[0][2]), 'positions.json', SIDE_UP[0][1]) },
+  { name: 'a file of no known kind, served with other bytes', needle: `[trace-file] ${TRACE}/notes.json: `,
+    build: broughtAgain(upBeside('notes.json', { a: 1 }, { spec: UP_BARE }), 'notes.json', { a: 2 }) },
+];
+for (const a of SIDE_UP_SERVED) {
+  const r = await run(scenario(a.build));
+  ok(isAlarm(r, a.needle), `${a.name}: named as an alarm, and the check passes`, r.text);
+}
+for (const a of SIDE_CHANGED) {
+  const r = await run(scenario(a.build));
+  ok(isRefused(r, a.needle), `${a.name}: refused, and no alarm`, r.text);
+}
+const inAlarm = (r, a) => alarmLines(r).includes(a.needle) && !otherLines(r).includes(a.needle);
+for (const [name, edit, list, red] of [
+  ['what is already served is refused', [HS, '    if kept: alreadyServed.add', '    if false: alreadyServed.add'], SIDE_UP_SERVED, (r, a) => isRefused(r, a.needle)],
+  ['a new file taken for a served one', [HS, '    if kept: alreadyServed.add', '    if true: alreadyServed.add'], SIDE_UP_ARMS, (r, a) => isAlarm(r, a.needle)],
+  ['a changed file taken for a served one', [HS, '(try: readFile(site / obj) == readFile(live / obj) except CatchableError: false)', 'true'], SIDE_CHANGED, inAlarm],
+]) {
+  const bin = buildMutant(name, [edit]);
+  for (const a of list) {
+    const r = await run(scenario(a.build), [], { helper: bin, cache: join(WORK, 'cache-mutant') });
+    ok(red(r, a), `mutation "${name}": ${a.name}: the other answer (the arm goes red)`, r.text);
+  }
+  ok(sourcesDigest() === SOURCES_DIGEST, `mutation "${name}": the sources and data files are unchanged (sha256)`);
+}
 await mutantLoses({ name: 'the side files not matched against the patterns', edits: [[HS, '  sideFilePathFindings()\n\n', '  if false: sideFilePathFindings()\n\n']],
   arms: [0, 1, 2, 3, 4, 17].map((i) => SIDE_ARMS[i].name) }, SIDE_ARMS);
 await mutantLoses({ name: 'files of no known kind not refused', edits: [[HS, '    for rel in unknownTraceFiles: failSide(', '    for rel in unknownTraceFiles: (if false: failSide('],
@@ -2557,6 +2628,14 @@ console.log('the publisher scans the containers it serves in process, with no ve
     const rd = bare(differs);
     ok(rd.status === 1 && servedGen(differs.live) === '1' && rd.stderr.includes('the origin already holds different bytes'),
       'served with other bytes than the tree\'s: refused', rd.stderr);
+    // The run is refused for the bytes that differ, and what the new copy holds is named as a
+    // finding about a new object, never as one about an object already served.
+    const changed = () => { const t = served(); put(t.live, `${TRACE}/positions.json`, sideSteps()); return t; };
+    const linesOf = (r, alarm) => r.stderr.split('\n').filter((l) => l.startsWith('ALARM') === alarm).join('\n');
+    const ct = changed();
+    const rc = bare(ct);
+    ok(rc.status === 1 && servedGen(ct.live) === '1' && linesOf(rc, false).includes(said(HOST.needle)) && !linesOf(rc, true).includes(said(HOST.needle)),
+      'a changed copy of a served file: its finding refuses the run, and no alarm names it', rc.stderr);
     const oldRule = scenario((t) => { sideBuild({ txWithheld: B2D, files: { 'positions.json': sideSteps() } })(t); cpSync(join(t.site, TRACE), join(t.live, TRACE), { recursive: true }); });
     const ro = bare(oldRule);
     ok(ro.status === 1 && ro.stderr.includes('a position stream is published beside its container') && servedGen(oldRule.live) === '1',
@@ -2586,6 +2665,10 @@ console.log('the publisher scans the containers it serves in process, with no ve
     }
     const never = goesOn(served(), HOST.needle, mutantPublisher('served objects taken for new ones', PS,
       '    if outcome != foFound: return false\n', '    return false\n'));
+    const taken = bare(changed(), mutantPublisher('changed objects taken for served ones', PS,
+      '    try: readFile(v.tree / obj) == data except CatchableError: false\n', '    true\n'));
+    ok(linesOf(taken, true).includes(said(HOST.needle)) && !linesOf(taken, false).includes(said(HOST.needle)),
+      'MUTANT (changed objects taken for served ones): it is only an alarm (the arm goes red)', taken.stderr);
     ok(!never.good && never.r.status === 1, 'MUTANT (served objects taken for new ones): the run is refused (the arm goes red)', never.r.stderr);
   }
 
@@ -3069,7 +3152,7 @@ console.log('the decoder\'s, the loader\'s and the key derivation\'s own contrac
 }
 
 console.log(`\nassertion count: ${n}`);
-assert.equal(n, 18 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 4) + 11 + 5 + 3
+const tally = (18 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 4) + 11 + 5 + 3
   + 5 + (7 + 6) + (3 + 8 + 2 + 2 + 11 + 1) + 2 + 4
   + 6
   // SEC-962's later rules: the allow-list file and its proof, its arms over real
@@ -3104,14 +3187,17 @@ assert.equal(n, 18 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // The objects beside a withheld transaction's container: four arms and a control per
   // withholding rule (one rule has three), and six mutants.
   + 5 + 4 + 6
-  // The side files, by the check: thirty-one arms, seven controls, two excused and two not,
+  // The side files, by the check: thirty-one arms, seven controls, two excused and two not
+  // (those two again as already served, without and with the site's own copy; two served with
+  // other bytes; and three mutants: four, two and two arms red, each its target found once,
+  // its sources unchanged),
   // and seven mutants (six, two, four, six, three, ten and four arms red; each its target found
   // once, two of them with two targets, its sources unchanged), a file only the served tree
   // holds, two links and their mutant, and another writer's schema. A site checked against itself: two arms, a control and a mutant.
-  + 31 + 7 + 4 + (6 + 2 + 4 + 6 + 3 + 10 + 4 + 7 * 2 + 2) + 1 + (2 + 2 + 2) + 1 + (2 + 1 + 1 + 2)
-  // The side files, by the publisher: the same arms and controls, ten about objects already
-  // served, and fifteen mutants.
-  + 31 + 7 + 10 + 15
+  + 31 + 7 + 4 + 4 + 2 + (4 + 2 + 2 + 3 * 2) + (6 + 2 + 4 + 6 + 3 + 10 + 4 + 7 * 2 + 2) + 1 + (2 + 2 + 2) + 1 + (2 + 1 + 1 + 2)
+  // The side files, by the publisher: the same arms and controls, eleven about objects already
+  // served, and sixteen mutants.
+  + 31 + 7 + 11 + 16
   // The scan's inputs: three refusals, the unknown option, scanned-publish, and the mutant.
   + 6
   // A stored container that differs from the tree's: refused, its control, the mutant.
@@ -3134,5 +3220,10 @@ assert.equal(n, 18 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // not listed, a moved upload, the reused listing, its re-stated identity, no identity
   // flag, and an excuse without its sha256.
   + 12);
+if (COLLECT && reds.length) {
+  if (n !== tally) console.log(`the tally is ${tally}, counted ${n}`);
+  process.exit(1);
+}
+assert.equal(n, tally);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');
