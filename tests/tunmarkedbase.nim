@@ -38,12 +38,16 @@ removeDir work
 createDir work
 
 proc writeCut(dir: string, below: int) =
-  ## The capture, renumbered, as far as the blocks below `below`.
+  ## The capture, renumbered, as far as the blocks below `below`. The transactions of the
+  ## first epoch get an initiator, which the capture names for none, so that the chain has an
+  ## address index too, and one that the later blocks leave as it is.
   var d = parseJson(readFile(fixture / "snapshot.json"))
   for (rows, number) in [("blocks", "number"), ("transactions", "blockNumber")]:
     var kept = newJArray()
     for r in d[rows]:
       r[number] = %(r[number].getInt + Offset)
+      if rows == "transactions" and epochOf(r[number].getInt) == 79:
+        r["roles"] = %*[{"role": "initiator", "address": "0x" & "0a".repeat(32)}]
       if r[number].getInt < below: kept.add r
     d[rows] = kept
   for k in ["tip", "finalized", "replayableFrom", "replayableTo"]:
@@ -155,7 +159,7 @@ suite "the first delta over a generation written before the rule":
     delta(work / "s0", "g1", marked, work / "over-marked")
     delta(work / "s0", "g1", bare, work / "over-bare")
     let carried = listed(work / "over-marked", "g1")
-    for kind in ["/height/", "/blocks/", "/txstate/"]:
+    for kind in ["/height/", "/blocks/", "/txstate/", "/addr/"]:
       check carried.anyIt(kind in it)
     check carried.allIt("/g/g0/" in it)
     check listed(work / "over-bare", "g1").len == carried.len
@@ -213,6 +217,17 @@ suite "the first publish is cut off before its pointer":
     checkpoint after.refusal
     check not after.flipped and served(s.store) == "g0"
     check "generation g1 of " & Chain & " is unmarked" in after.refusal
+
+  test "and so is its root: a stored one that reads the old generation":
+    let s = site("leftover-root")
+    let root = genFile(s.store, "g1", "root.json")
+    createDir root.parentDir
+    copyFile(genFile(work / "t1", "g1", "root.json"), root)
+    edit(root, proc (n: JsonNode) = n["maps"]["height"][0] = %heightShardPath(Chain, "g0", 79))
+    let after = publish(s.store, work / "t1", "g0")
+    checkpoint after.refusal
+    check not after.flipped and served(s.store) == "g0"
+    check "which reads generation g0, is unmarked" in after.refusal
 
 suite "a base that holds source pointers":
   const Frames = "aztec-testnet-frames"

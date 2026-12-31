@@ -3340,8 +3340,8 @@ suite "the accepted-generations record on the store":
     copyDir(tree2, over)
     let rootKey = rootPath(DemoChain, "2")
     removeFile(over / rootKey)
-    # The source-display rule's own gate needs the root in the tree, so the chain is
-    # published here under a recorder that rule does not judge.
+    # Published under a recorder that the source-display rule does not judge, so that the
+    # rule's own gate, which reads the stored root too, is not what refuses here.
     for t in [d, over]:
       let reg = t / "registry" / "chains.v1.json"
       var doc = parseFile(reg)
