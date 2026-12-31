@@ -71,6 +71,7 @@ import blocktracer/chain/bundle_choice
 import blocktracer/contract/container_encoding
 import blocktracer/contract/entrypage
 import blocktracer/publish/chain_host
+from blocktracer/publish/encoding import FollowerBrotliQuality
 
 proc usage() =
   stderr.writeLine """usage:
@@ -212,6 +213,7 @@ proc main() =
     ing = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: snapshotDir,
                                       generation: generation, scope: scope,
                                       containerEncoding: encoding,
+                                      containerQuality: FollowerBrotliQuality,
                                       baseDir: baseDir,
                                       renderLayer: renderNode,
                                       bundleConflicts: conflicts,

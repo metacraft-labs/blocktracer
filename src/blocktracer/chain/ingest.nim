@@ -311,6 +311,9 @@ type
       ## No production entry point sets it (`tests/tchainsnapshot.nim` checks both).
     generation*: string   ## "" => "1"
     scope*: IngestScope   ## see `IngestScope`; the zero value is `isFull`
+    containerQuality*: int
+      ## The quality a container that is not published yet is packed with. 0, the zero value,
+      ## is `BrotliQuality`.
     containerEncoding*: ContainerEncoding
       ## ── HOW `/t/**/trace.ct` IS STORED (CCP-6) ─────────────────────────────
       ##
@@ -733,6 +736,38 @@ proc readStated(snapPath, txHash, path, member: string, stated: JsonNode,
       "transaction refused in three runs in a row is not that, and is an error. " &
       ruleStatement("S5-CONTAINER-BYTES"))
   bytes
+
+proc servedContainer(cfg: IngestConfig, dir, rawHash: string, rawBytes: int): string =
+  ## Delta mode: the stored bytes of the container that the base serves in trace directory
+  ## `dir`, when it is this recording under this run's encoding; "" when there is none. A trace
+  ## is never written over at its address, so what is published there keeps its bytes, whatever
+  ## quality packed it. Its manifest has to describe it: the raw length and hash are this
+  ## recording's, the stored ones are the file's.
+  if cfg.baseDir.len == 0: return
+  let manifest = cfg.baseDir.fileBelow(dir / "manifest.json")
+  let file = cfg.baseDir.fileBelow(dir / "trace.ct")
+  if not fileExists(manifest) or not fileExists(file): return
+  var c: JsonNode
+  try: c = parseJson(readFile(manifest)){"container"}
+  except CatchableError: return
+  if c == nil or c.kind != JObject or c{"file"}.getStr != "trace.ct" or
+     c{"encoding"}.getStr != $cfg.containerEncoding or
+     c{"hash"}.getStr != rawHash or c{"bytes"}.getInt(-1) != rawBytes: return
+  let stored = readFile(file)
+  if stored.len == c{"storedBytes"}.getInt(-1) and contentHashSha1(stored) == c{"storedHash"}.getStr:
+    result = stored
+
+proc storedContainer(cfg: IngestConfig, dir, txHash, raw, rawHash: string): string =
+  ## The bytes to store for the container `raw` of trace directory `dir`.
+  if cfg.containerEncoding == ceIdentity: return raw
+  result = cfg.servedContainer(dir, rawHash, raw.len)
+  if result.len > 0: return
+  let encoded = encodeContainer(raw, cfg.containerEncoding,
+                                if cfg.containerQuality > 0: cfg.containerQuality else: BrotliQuality)
+  if not encoded.ok:
+    raise newException(ValueError,
+      "cannot publish the container for " & shortHash(txHash) & ": " & encoded.why)
+  result = encoded.data
 
 proc sourceBundleObject(chain, codeHash, provider, language: string,
                         files: seq[tuple[path, content: string]],
@@ -4208,11 +4243,9 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # Two names because they are two facts, and because the campaign that added
       # this spent its first two weeks with "at rest", "on the wire" and "as the
       # loader sees it" sharing one.
-      let encoded = encodeContainer(ctBytes, cfg.containerEncoding)
-      if not encoded.ok:
-        raise newException(ValueError,
-          "cannot publish the container for " & shortHash(txHash) & ": " & encoded.why)
-      let storedCt = encoded.data
+      # It is packed further down (`storedContainer`), once the trace's address is known: one
+      # that the base serves there is not packed again.
+      let rawHash = contentHashSha1(ctBytes)
 
       # ---- the source bundles, when the recording measured itself as source
       # level ---------------------------------------------------------------
@@ -4452,6 +4485,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       let shards = traceShards(tid)
       let dir = "t" / shards.a / shards.b / tid
       traceAt = TraceAt(dir: dir, recorder: txRRef.id, build: txRRef.build)
+      let storedCt = cfg.storedContainer(dir, txHash, ctBytes, rawHash)
       cfg.writeBytes(dir / "trace.ct", storedCt)
 
 
@@ -4853,7 +4887,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         # CCP-6 unless pre-compression was asked for. See `ContainerRef`.
         container: ContainerRef(
           file: "trace.ct", bytes: ctBytes.len,
-          blockSize: 4096, hash: contentHashSha1(ctBytes),
+          blockSize: 4096, hash: rawHash,
           encoding: (if cfg.containerEncoding == ceIdentity: ""
                      else: $cfg.containerEncoding),
           storedBytes: (if cfg.containerEncoding == ceIdentity: 0 else: storedCt.len),

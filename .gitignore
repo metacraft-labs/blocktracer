@@ -52,6 +52,7 @@ nimcache/
 /tests/trehearse
 /tests/tverifypublished
 /tests/tcontainerencoding
+/tests/tservedcontainer
 /tests/tservedtrees
 /tests/tscanonce
 

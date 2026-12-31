@@ -171,6 +171,7 @@ test: recordings-test prepare-recordings
     # other does. That is the shape the campaign behind it spent two weeks undoing,
     # with three byte figures that had become one.
     {{rq}} nim c -r --hints:off tests/tcontainerencoding.nim
+    {{rq}} nim c -r --hints:off tests/tservedcontainer.nim
     ci/test/client-sdk-boundary.sh
     ci/test/client-sdk-boundary-test.sh
     # ALL FIFTEEN CLIENT SUITES, BY DELEGATION. See the block above this recipe
