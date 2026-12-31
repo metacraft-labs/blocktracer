@@ -1623,6 +1623,57 @@ exit 2
 """)
   setFilePermissions(result, {fpUserRead, fpUserWrite, fpUserExec})
 
+suite "an S3 listing is whole or it raises":
+  # `aws` is a script that answers page after page from files: no bucket is reachable here.
+  # What it is told, and what it answers, are the CLI's own forms.
+  proc bucket(name: string, pages: openArray[(int, string)]): S3ObjectStore =
+    let dir = tmp(name)
+    for i, (code, body) in pages:
+      writeFile(dir / "page" & $i, body)
+      writeFile(dir / "code" & $i, $code)
+    writeFile(dir / "aws", "#!/usr/bin/env bash\ncd " & quoteShell(dir) & "\n" & """
+i=0; [ -e n ] && i=$(cat n); echo $((i+1)) > n; printf '%s\n' "$*" >> asked
+[ -e "page$i" ] || { echo "no page $i" >&2; exit 9; }
+[ "$(cat "code$i")" = 0 ] || echo "An error occurred (AccessDenied)" >&2
+cat "page$i"; exit "$(cat "code$i")"
+""")
+    setFilePermissions(dir / "aws", {fpUserRead, fpUserWrite, fpUserExec})
+    newS3ObjectStore("b", prefix = "site", awsBin = dir / "aws")
+
+  proc failure(s: S3ObjectStore): string =
+    try: discard s.list("src/x/")
+    except ObjectListError as e: return e.msg
+
+  test "every page, and each key as it is":
+    let s = bucket("list-pages", [
+      (0, """{"keys": ["site/src/x/a b.json", "site/src/x/ä.json"], "truncated": true, "next": "T1"}"""),
+      (0, """{"keys": ["site/src/x/c.json"], "truncated": false, "next": null}""")])
+    check s.list("src/x/") == @["src/x/a b.json", "src/x/ä.json", "src/x/c.json"]
+    let asked = readFile(s.awsBin.parentDir / "asked").strip().splitLines()
+    check asked.len == 2 and "--continuation-token" notin asked[0] and
+      "--continuation-token T1" in asked[1] and "--no-paginate" in asked[0]
+
+  test "CONTROL: a prefix with no key is an empty list":
+    check bucket("list-none", [(0, """{"keys": null, "truncated": false, "next": null}""")]).list("src/x/").len == 0
+
+  test "a call that fails raises, on the first page and on a later one":
+    check "AccessDenied" in bucket("list-fail", [(255, "")]).failure
+    check "AccessDenied" in bucket("list-fail2", [
+      (0, """{"keys": ["site/src/x/a"], "truncated": true, "next": "T1"}"""), (255, "")]).failure
+
+  test "a next page that is the same one again raises":
+    let again = """{"keys": ["site/src/x/a"], "truncated": true, "next": "T1"}"""
+    check "names no next one" in bucket("list-again", [(0, again), (0, again), (0, again)]).failure
+
+  test "a listing that does not say it is whole raises":
+    for i, (body, why) in {
+        """{"keys": ["site/src/x/a"], "truncated": true, "next": null}""": "names no next one",
+        """{"keys": ["site/src/x/a"], "truncated": null, "next": null}""": "whether it is the last",
+        "{}": "whether it is the last", "": "not JSON",
+        """{"keys": [7], "truncated": false, "next": null}""": "a key is not a string",
+        """{"keys": "site/src/x/a", "truncated": false, "next": null}""": "not a list"}:
+      check why in bucket("list-open" & $i, [(0, body)]).failure
+
 suite "throughput — the S3 backend runs its calls concurrently, on files":
   let dir = tmp("fake-aws")
   let aws = fakeAws(dir)
@@ -1810,6 +1861,9 @@ suite "§2.1a — the publish withdraws an unjudged class the current list no lo
     let tree = tmp("b1-tree")
     genGen1(tree, seed)
     let store = newLocalObjectStore(tmp("b1-store"))
+    # A generation that states the rule is served. Over none, a pointer this run did not
+    # write refuses the switch.
+    discard publishTree(store, tree, defaultOptions())
     let droppedKey = seedServedClass(store, dropped, droppedPin)
     let keptKey = seedServedClass(store, kept, admittedPin)
     let keptBefore = store.get(keptKey).data

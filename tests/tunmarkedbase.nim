@@ -18,7 +18,7 @@
 ## container-scan verdict written by `rehearse/scan_attestation` (PASS for the tree as it
 ## is, no scan run). What a container carries is not this suite's subject.
 
-import std/[algorithm, json, os, posix, sequtils, strutils, unittest]
+import std/[algorithm, json, os, posix, sequtils, sets, strutils, tables, unittest]
 import ../src/blocktracer/chain/ingest
 import ../src/blocktracer/chain/source_display
 import ../src/blocktracer/contract/[container_encoding, shards]
@@ -104,15 +104,41 @@ proc advance(base, tree: string) =
     createDir (base / f).parentDir
     copyFile(tree / f, base / f)
 
-proc publish(store, tree, onto: string, halt = false): tuple[flipped: bool, refusal: string] =
+proc publish(store: ObjectStore, tree, onto: string, halt = false): tuple[flipped: bool, refusal: string] =
   ## Publish `tree`, built on generation `onto` ("" for the first publish).
   var o = defaultOptions()
   o.containerScanVerdict = unscannedVerdictFor(tree)
   o.pointerCas = onto.len > 0
   o.baseGeneration = onto
   o.haltBeforePointer = halt
-  try: (publishTree(newLocalObjectStore(store), tree, o)[0].pointerFlipped, "")
+  try: (publishTree(store, tree, o)[0].pointerFlipped, "")
   except PublishError as e: (false, e.msg)
+
+proc publish(store, tree, onto: string, halt = false): tuple[flipped: bool, refusal: string] =
+  publish(newLocalObjectStore(store), tree, onto, halt)
+
+type BucketListing = ref object of LocalObjectStore
+  ## The real local store, with the listings under `src/` made by the real S3 store. The
+  ## stand-in is its `aws`, which fails: no bucket is reachable from here.
+  s3: S3ObjectStore
+
+type ClosedHeadStore = ref object of LocalObjectStore
+  ## The real local store, but the chain's pointer is there and cannot be read.
+
+method fetch(s: ClosedHeadStore, key: string): tuple[data: string, outcome: FetchOutcome] =
+  if key == "d/" & Chain & "/current.json": ("", foUnreadable)
+  else: procCall fetch(LocalObjectStore(s), key)
+
+type MeanwhileStore = ref object of LocalObjectStore
+  ## The real local store, and another writer that acts just before the chain's switch.
+  meanwhile: proc ()
+
+method putIfMatch(s: MeanwhileStore, key, data, etag: string): bool =
+  if key == "d/" & Chain & "/current.json" and s.meanwhile != nil: s.meanwhile()
+  procCall putIfMatch(LocalObjectStore(s), key, data, etag)
+
+method list(s: BucketListing, prefix: string): seq[string] =
+  if prefix.startsWith("src/"): s.s3.list(prefix) else: procCall list(LocalObjectStore(s), prefix)
 
 proc served(store: string, chain = Chain): string =
   parseJson(readFile(store / "d" / chain / "current.json"))["generation"].getStr
@@ -209,10 +235,10 @@ suite "the first publish is cut off before its pointer":
     # The store keeps a root and a summary it has. A tree that states the rule must not
     # switch the chain to a stored generation that does not.
     let s = site("leftover")
-    let unstated = work / "t1-unstated"
-    copyDir(work / "t1", unstated)
-    age(unstated, "g1", wholly = false)
-    check "generation g1 of " & Chain & " is unmarked" in publish(s.store, unstated, "g0").refusal
+    let summary = genFile(s.store, "g1", "summary.json")
+    createDir summary.parentDir
+    copyFile(genFile(work / "t1", "g1", "summary.json"), summary)
+    age(s.store, "g1", wholly = false)
     let after = publish(s.store, work / "t1", "g0")
     checkpoint after.refusal
     check not after.flipped and served(s.store) == "g0"
@@ -256,6 +282,278 @@ suite "a base that holds source pointers":
     let second = publish(store, work / "f1", "g0")
     checkpoint second.refusal
     check second.flipped and served(store, Frames) == "g1"
+
+suite "a tree that does not state the rule is refused before anything is uploaded":
+  proc refusedUnwritten(tag, tree: string, store: string, why: string): bool =
+    ## Refused for `why`, and the store is file for file what it was.
+    let before = work / tag & "-before"
+    copyDir(store, before)
+    let r = publish(store, tree, "g0")
+    checkpoint tag & ": " & r.refusal
+    not r.flipped and why in r.refusal and "nothing is uploaded" in r.refusal and
+      sameTree(store, before)
+
+  proc variant(tag: string, change: proc (root: JsonNode)): string =
+    result = work / tag & "-tree"
+    copyDir(work / "t1", result)
+    edit(genFile(result, "g1", "root.json"), change)
+
+  let unstated = work / "t1-unstated"
+  copyDir(work / "t1", unstated)
+  age(unstated, "g1", wholly = false)
+  let unmarked = "generation g1 of " & Chain & " is unmarked"
+
+  test "it leaves nothing behind, so the corrected tree switches under the same id":
+    let s = site("unwritten")
+    check refusedUnwritten("unwritten", unstated, s.store, unmarked)
+    let after = publish(s.store, work / "t1", "g0")
+    checkpoint after.refusal
+    check after.flipped and served(s.store) == "g1"
+
+  test "a stored summary that states it does not speak for the tree":
+    let s = site("rescued")
+    discard publish(s.store, work / "t1", "g0", halt = true)
+    check states(s.store, "g1") == SourceDecisionRule
+    check refusedUnwritten("rescued", unstated, s.store, unmarked)
+
+  test "a shard of any older generation, over one that does not state the rule":
+    # The older generation states it itself; the one served now does not.
+    let s = site("older")
+    let older = genFile(s.store, "g00", "summary.json")
+    createDir older.parentDir
+    copyFile(genFile(work / "t1", "g1", "summary.json"), older)
+    let tree = variant("older", proc (n: JsonNode) =
+      n["maps"]["height"].elems[0] = %heightShardPath(Chain, "g00", 79))
+    check refusedUnwritten("older", tree, s.store, "reads shards of generation g00")
+
+  test "a root whose generations cannot be told from it":
+    let at = "d/" & Chain & "/g/"
+    proc shape(tag: string, change: proc (n: JsonNode), why: string): auto = (tag, change, why)
+    let shapes = @[
+      shape("no-maps", proc (n: JsonNode) = n.delete("maps"), "has no maps"),
+      shape("unknown-map", proc (n: JsonNode) = n["maps"]["heights"] = %[at & "g1/height/79.json"], "has the unknown map"),
+      shape("no-list", proc (n: JsonNode) = n["maps"]["height"] = %(at & "g1/height/79.json"), "maps.height is not a list"),
+      shape("no-path", proc (n: JsonNode) = n["maps"]["blocks"].elems[0] = %7, "is not a path"),
+      shape("dots", proc (n: JsonNode) = n["maps"]["height"].elems[0] = %(at & "g1/../g0/height/79.json"), "maps.height"),
+      shape("escaped", proc (n: JsonNode) = n["maps"]["height"].elems[0] = %(at & "g1/height/%2e%2e/79.json"), "is not spelled as"),
+      shape("other-kind", proc (n: JsonNode) = n["maps"]["height"].elems[0] = %(at & "g1/blocks/79.json"), "is not a height shard"),
+      shape("other-chain", proc (n: JsonNode) = n["maps"]["height"].elems[0] = %("d/other/g/g1/height/79.json"), "is not a height shard"),
+      shape("other-summary", proc (n: JsonNode) = n["maps"]["summary"] = %(at & "g0/summary.json"), "another summary"),
+      shape("other-name", proc (n: JsonNode) = n["generation"] = %"g0", "does not name the chain and the generation")]
+    for (tag, change, why) in shapes:
+      let s = site("shape-" & tag)
+      check refusedUnwritten("shape-" & tag, variant("shape-" & tag, change), s.store, why)
+
+  test "nor may the stored root, whatever the tree has":
+    # g1/root.json was left by an earlier publish and reads g00, which states the rule.
+    let s = site("older-stored")
+    for name in ["summary.json", "root.json"]:
+      for g in ["g00", "g1"]:
+        createDir genFile(s.store, g, name).parentDir
+        copyFile(genFile(work / "t1", "g1", name), genFile(s.store, g, name))
+    edit(genFile(s.store, "g1", "root.json"), proc (n: JsonNode) =
+      n["maps"]["height"].elems[0] = %heightShardPath(Chain, "g00", 79))
+    let r = publish(s.store, work / "t1", "g0")
+    checkpoint r.refusal
+    check not r.flipped and served(s.store) == "g0" and "reads shards of generation g00" in r.refusal
+
+  test "source pointers come only with the switch that was judged with them":
+    # The chain is served under the rule. A tree with a pointer and without a pointer of the
+    # chain itself, or naming a generation that only the store holds and that states nothing.
+    let class = "0x" & "7e".repeat(32)
+    let s = site("no-switch")
+    check publish(s.store, work / "t1", "g0").flipped
+    let before = work / "no-switch-before"
+    copyDir(s.store, before)
+    for tag in ["no-pointer", "old-generation"]:
+      let tree = work / tag & "-tree"
+      createDir tree / "registry"
+      copyDir(work / "t1" / "registry", tree / "registry")
+      createDir (tree / sourcePointerPath(Chain, class)).parentDir
+      writeFile(tree / sourcePointerPath(Chain, class), withdrawalPointer(Chain, class).pretty & "\n")
+      createDir tree / "d" / Chain
+      if tag == "old-generation":
+        copyFile(old / "d" / Chain / "current.json", tree / "d" / Chain / "current.json")
+      else:
+        createDir tree / "d" / Chain / "labels"
+        writeFile(tree / "d" / Chain / "labels" / "0.json", "{}")
+      var o = defaultOptions()
+      o.containerScanVerdict = unscannedVerdictFor(tree)
+      o.chain = Chain
+      for whole in [true, false]:
+        var said = ""
+        try:
+          if whole: discard publishTree(newLocalObjectStore(s.store), tree, o)
+          else: discard publishChain(newLocalObjectStore(s.store), tree, Chain, o)
+        except PublishError as e: said = e.msg
+        checkpoint tag & ", " & $whole & ": " & said
+        check "nothing is uploaded" in said and sameTree(s.store, before)
+
+  test "a pointer that is not a regular file":
+    let class = "0x" & "7c".repeat(32)
+    for tag in ["head", "class", "folder"]:
+      let s = site("pointer-" & tag)
+      let tree = work / "pointer-" & tag & "-tree"
+      copyDir(work / "t1", tree)
+      let link = (case tag
+        of "head": "d" / Chain / "current.json"
+        of "class": sourcePointerPath(Chain, class)
+        else: "src" / Chain / class)
+      let to = tree & "-elsewhere"
+      if tag == "folder":
+        createDir to
+        writeFile(to / "current.json", "{}")
+      elif tag == "head": moveFile(tree / link, to)
+      else: writeFile(to, "{}")
+      createDir (tree / link).parentDir
+      createSymlink(to, tree / link)
+      let r = publish(s.store, tree, "g0")
+      checkpoint tag & ": " & r.refusal
+      check not r.flipped and link & " is not a regular file" in r.refusal and sameTree(s.store, old)
+
+  test "nor is one of the base taken for written again":
+    let class = "0x" & "7d".repeat(32)
+    let pointer = sourcePointerPath(Chain, class)
+    let base = work / "pointer-base"
+    createDir (base / pointer).parentDir
+    writeFile(base / pointer, "{}")
+    check pointersAllWritten(base, Chain, [pointer].toHashSet)
+    moveFile(base / pointer, base / "elsewhere")
+    createSymlink(base / "elsewhere", base / pointer)
+    check not pointersAllWritten(base, Chain, [pointer].toHashSet)
+
+suite "a source pointer that only the origin holds":
+  let class = "0x" & "6b".repeat(32)
+  let stray = sourcePointerPath(Chain, class)
+
+  proc put(root, key, text: string) =
+    createDir (root / key).parentDir
+    writeFile(root / key, text)
+
+  test "over a generation without the statement: refused by the pointer's name":
+    let s = site("origin-only")
+    put(s.store, stray, withdrawalPointer(Chain, class).pretty & "\n")
+    check states(work / "t1", "g1") == SourceDecisionRule   # its base holds no pointer
+    let r = publish(s.store, work / "t1", "g0")
+    checkpoint r.refusal
+    check not r.flipped and served(s.store) == "g0"
+    check stray & ": the origin holds it and this run did not write it" in r.refusal
+    # Once it is gone, the same tree switches the chain.
+    removeFile(s.store / stray)
+    check publish(s.store, work / "t1", "g0").flipped
+
+  test "over no generation at all: refused too":
+    let store = work / "origin-empty-store"
+    put(store, stray, withdrawalPointer(Chain, class).pretty & "\n")
+    let r = publish(store, work / "g0", "")
+    checkpoint r.refusal
+    check not r.flipped and not fileExists(store / "d" / Chain / "current.json")
+    check stray & ": the origin holds it" in r.refusal
+
+  test "anything there that is not a bundle by its name counts, a link too":
+    for i, odd in ["src" / Chain / "current.json", "src" / Chain / class / "old" / "current.json",
+                   "src" / Chain / class / "current.JSON"]:
+      let s = site("origin-odd" & $i)
+      put(s.store, odd, "{}")
+      let r = publish(s.store, work / "t1", "g0")
+      checkpoint odd & ": " & r.refusal
+      check not r.flipped and served(s.store) == "g0" and odd in r.refusal
+    let s = site("origin-link")
+    createDir s.store / "src" / Chain
+    createSymlink(s.store / "nowhere", s.store / "src" / Chain / class)
+    let r = publish(s.store, work / "t1", "g0")
+    check not r.flipped and served(s.store) == "g0" and "src" / Chain / class in r.refusal
+
+  test "CONTROL: a bundle is not a pointer":
+    let s = site("origin-bundle")
+    put(s.store, "src" / Chain / class / "ab".repeat(20) & ".json", "{}")
+    let r = publish(s.store, work / "t1", "g0")
+    checkpoint r.refusal
+    check r.flipped
+
+  test "CONTROL: over a generation that states the rule it is left in place":
+    let s = site("origin-later")
+    check publish(s.store, work / "t1", "g0").flipped
+    advance(s.base, work / "t1")
+    put(s.store, stray, withdrawalPointer(Chain, class).pretty & "\n")
+    delta(work / "s2", "g2", s.base, work / "t2-later")
+    let r = publish(s.store, work / "t2-later", "g1")
+    checkpoint r.refusal
+    check r.flipped and served(s.store) == "g2"
+
+  test "a served generation counts as stating it only with every generation it reads":
+    # The served one states the rule and reads a shard of the old one, which does not.
+    let s = site("served-mixed")
+    check publish(s.store, work / "t1", "g0").flipped
+    advance(s.base, work / "t1")
+    delta(work / "s2", "g2", s.base, work / "t2-mixed")
+    # The next tree reads g1, which states the rule; the root of the served g1 reads g0.
+    edit(genFile(s.store, "g1", "root.json"), proc (n: JsonNode) =
+      n["maps"]["height"].elems[0] = %heightShardPath(Chain, "g0", 79))
+    let r = publish(s.store, work / "t2-mixed", "g1")
+    checkpoint r.refusal
+    check not r.flipped and served(s.store) == "g1"
+    check "reads shards of generation g1" in r.refusal and "/g/g0/summary.json does not state" in r.refusal
+
+  test "nor does one count whose root does not say what it reads":
+    let s = site("served-odd")
+    check publish(s.store, work / "t1", "g0").flipped
+    advance(s.base, work / "t1")
+    delta(work / "s2", "g2", s.base, work / "t2-odd")
+    edit(genFile(s.store, "g1", "root.json"), proc (n: JsonNode) = n["maps"].delete("summary"))
+    let r = publish(s.store, work / "t2-odd", "g1")
+    checkpoint r.refusal
+    check not r.flipped and "the root of the served generation g1 names no summary" in r.refusal
+
+  test "a served pointer that cannot be read refuses, for a tree that reads an older generation":
+    let s = site("served-closed")
+    check publish(s.store, work / "t1", "g0").flipped
+    advance(s.base, work / "t1")
+    delta(work / "s2", "g2", s.base, work / "t2-closed")
+    let r = publish(ClosedHeadStore(root: s.store), work / "t2-closed", "g1")
+    checkpoint r.refusal
+    check not r.flipped and "nothing is uploaded" in r.refusal and
+      "d/" & Chain & "/current.json cannot be read from the origin" in r.refusal
+    check publish(s.store, work / "t2-closed", "g1").flipped     # the store is what refused it
+
+  test "a link that leads nowhere is listed, and is no object that is present":
+    let store = newLocalObjectStore(work / "dangling-store")
+    store.put("src/x/there.json", "{}")
+    createSymlink(work / "dangling-store" / "nowhere", work / "dangling-store" / "src" / "x" / "gone.json")
+    check store.list("src/x/").sorted == @["src/x/gone.json", "src/x/there.json"]
+    check toSeq(store.listMeta("src/x/").keys) == @["src/x/there.json"]
+
+  test "a pointer that another writer adds before the switch is named after it":
+    let s = site("meanwhile")
+    let store = MeanwhileStore(root: s.store, meanwhile: proc () =
+      put(s.store, stray, withdrawalPointer(Chain, class).pretty & "\n"))
+    let r = publish(store, work / "t1", "g0")
+    checkpoint r.refusal
+    check served(s.store) == "g1" and stray in r.refusal and "is switched to generation g1" in r.refusal
+
+  test "a folder of the origin that cannot be listed refuses":
+    if geteuid() == 0:
+      skip()   # root lists every folder
+    else:
+      let s = site("origin-closed")
+      createDir s.store / "src" / Chain / class
+      setFilePermissions(s.store / "src" / Chain / class, {})
+      let r = publish(s.store, work / "t1", "g0")
+      setFilePermissions(s.store / "src" / Chain / class, {fpUserRead, fpUserWrite, fpUserExec})
+      checkpoint r.refusal
+      check not r.flipped and served(s.store) == "g0" and "are not known" in r.refusal
+
+  test "a listing that fails refuses the publish":
+    let aws = work / "aws-fails"
+    writeFile(aws, "#!/bin/sh\necho 'An error occurred (AccessDenied)' >&2\nexit 255\n")
+    setFilePermissions(aws, {fpUserRead, fpUserWrite, fpUserExec})
+    let s = site("listing-fails")
+    put(s.store, stray, withdrawalPointer(Chain, class).pretty & "\n")
+    let r = publish(BucketListing(root: s.store, s3: newS3ObjectStore("b", awsBin = aws)),
+                    work / "t1", "g0")
+    checkpoint r.refusal
+    check not r.flipped and served(s.store) == "g0"
+    check "AccessDenied" in r.refusal and "src/" & Chain & "/" in r.refusal
 
 suite "a base whose source pointers are not all written again":
   let class = "0x" & "5a".repeat(32)    # a class no row of the capture ran

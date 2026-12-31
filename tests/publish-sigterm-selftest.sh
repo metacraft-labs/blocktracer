@@ -72,6 +72,7 @@ if [ -e "$AWS_LOG.leased" ]; then touch "$AWS_LOG.held"; sleep 30; fi
 case "$*" in
   *head-object*) echo "An error occurred (404) when calling the HeadObject operation: Not Found"; exit 254 ;;
   *get-object*|*" cp s3://"*) echo "An error occurred (NoSuchKey)"; exit 1 ;;
+  *list-objects-v2*IsTruncated*) echo '{"keys": null, "truncated": false, "next": null}' ;;
 esac
 exit 0
 AWS

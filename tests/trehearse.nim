@@ -117,7 +117,8 @@ proc buildTree(dir, chain: string, gens: seq[string],
       $(%*{"chain": chain, "epoch": 0, "blocks": ["0x01", "0x02"]}) & "\n")
     w(dir, "d/" & chain & "/g/" & g & "/root.json",
       $(%*{"contractVersion": 1, "chain": chain, "generation": g,
-           "maps": {"height": ["d/" & chain & "/g/" & g & "/height/0.json"]}}) & "\n")
+           "maps": {"summary": "d/" & chain & "/g/" & g & "/summary.json",
+                    "height": ["d/" & chain & "/g/" & g & "/height/0.json"]}}) & "\n")
   # the visibility pointer, naming the last generation
   w(dir, "d/" & chain & "/current.json",
     $(%*{"chain": chain, "generation": gens[^1],

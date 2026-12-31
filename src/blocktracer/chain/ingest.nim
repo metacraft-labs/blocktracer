@@ -93,10 +93,9 @@
 ## is published.
 
 import std/[json, os, algorithm, sequtils, sets, sha1, strutils, tables, times]
-when defined(posix):
-  from std/posix import nil
 import ../contract/[model, ids, version, identifier_encoding, chain_profile, trace_record]
 import ../publish/encoding
+import ../publish/folder_listing
 import ./refusal_reasons
 import ./snapshot_format
 import ./contract_rules
@@ -639,24 +638,6 @@ proc baseStatesSourceDecision*(cfg: IngestConfig, chain: string): bool =
   if not fileExists(summary): return false
   parseJson(readFile(summary)){"sourceDecision"}.getStr == SourceDecisionRule
 
-proc entriesOf(dir: string): seq[string] =
-  ## The names in `dir`. Raises `OSError` when the listing fails, at its start or in the
-  ## middle.
-  when defined(posix):
-    let d = posix.opendir(dir)
-    if d == nil: raiseOSError(osLastError(), dir)
-    defer: discard posix.closedir(d)
-    while true:
-      posix.errno = 0
-      let entry = posix.readdir(d)
-      if entry == nil:
-        if posix.errno != 0: raiseOSError(OSErrorCode(posix.errno), dir)
-        break
-      let name = $cast[cstring](addr entry.d_name)
-      if name != "." and name != "..": result.add name
-  else:
-    for _, name in walkDir(dir, relative = true, checkDir = true): result.add name
-
 proc pointersAllWritten*(tree, chain: string, written: HashSet[string]): bool =
   ## Whether `written` (the source pointers this run wrote, by tree path) holds every
   ## source pointer `tree` has for `chain`. What a delta over a generation written before
@@ -666,8 +647,8 @@ proc pointersAllWritten*(tree, chain: string, written: HashSet[string]): bool =
   ##
   ## EVERY DOUBT IS A POINTER LEFT IN PLACE. "None" is only ever read from a listing that
   ## worked: a folder that cannot be listed, a link, or a file where a folder belongs
-  ## answers false, and so does anything called `current.json`.
-  proc isFolder(path: string): bool = getFileInfo(path, followSymlink = false).kind == pcDir
+  ## answers false, and so does a `current.json` that is not a regular file.
+  proc isFolder(path: string): bool = entryKind(path) == ekFolder
   var dir = tree
   try:
     for name in ["src", chain]:
@@ -677,7 +658,8 @@ proc pointersAllWritten*(tree, chain: string, written: HashSet[string]): bool =
     for cls in entriesOf(dir):
       if not isFolder(dir / cls): return false
       if "current.json" in entriesOf(dir / cls) and
-         "src/" & chain & "/" & cls & "/current.json" notin written: return false
+         ("src/" & chain & "/" & cls & "/current.json" notin written or
+          entryKind(dir / cls / "current.json") != ekFile): return false
   except OSError:
     return false
   true

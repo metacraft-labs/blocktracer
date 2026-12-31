@@ -398,6 +398,10 @@ proc main() =
     # EXIT 5: nothing was switched and nothing is wrong with the tree; offer it again.
     stderr.writeLine "publish refused, the same tree may be offered again: " & e.msg
     quit ExitPublishRetry
+  except ObjectListError as e:
+    # A listing outside the publisher's own gates, all before the switch.
+    stderr.writeLine "publish failed: " & e.msg
+    quit 1
   except PublishError as e:
     stderr.writeLine "publish failed: " & e.msg
     quit 1
