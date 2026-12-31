@@ -1530,7 +1530,10 @@ proc checkServedPointers*(store: ObjectStore, treeDir, chain: string): ServedChe
 #  * THE GENERATION GATE: where the source-display rule judges the chain, the
 #    generation the switch makes current states `sourceDecision: "class-decision@1"`
 #    in its `summary.json`, and so does every generation its root reads shards from.
-#    A delta inherits the marker only from a marked base.
+#    A delta over an unmarked base states it only when it wrote every shard and every
+#    source pointer itself. Both are read as the store SERVES them: a `/g/` object an
+#    earlier, refused publish of the same generation left there is kept, so the tree's
+#    own copy would say what no reader gets.
 #  * THE DROP CHECK: a class whose served pointer named a bundle when the publish
 #    began (it was shown at source level) and that the store, as the switch would
 #    leave it, no longer admits through the one admission function is a drop; it
@@ -1639,8 +1642,9 @@ proc generationsReadByRoot*(root: JsonNode, chain: string): seq[string] =
 
 proc generationGateFindings*(store: ObjectStore, treeDir, chain: string): seq[string] =
   ## THE GENERATION GATE (see above): where the rule judges `chain`, the tree's
-  ## generation and every generation its root reads state the marker. A generation
-  ## the tree carries is read from the tree, any other from the store.
+  ## generation and every generation its root reads state the marker. All of them are
+  ## read from the store, which holds this run's objects by now: a root or summary it
+  ## held before is the one that is served, whatever the tree has.
   if not chainJudgedBySourceDisplay(treeDir, chain): return
   var gen = ""
   try: gen = parseJson(readFile(treeDir / "d" / chain / "current.json")){"generation"}.getStr
@@ -1649,16 +1653,16 @@ proc generationGateFindings*(store: ObjectStore, treeDir, chain: string): seq[st
     return @["the tree names no generation of " & chain & " in d/" & chain & "/current.json"]
   proc summaryOf(g: string): tuple[found: bool, node: JsonNode] =
     let rel = "d" / chain / "g" / g / "summary.json"
-    if fileExists(treeDir / rel):
-      try: return (true, parseJson(readFile(treeDir / rel)))
-      except CatchableError: return (true, nil)
     let (data, outcome) = store.fetch(rel)
     if outcome != foFound: return (false, nil)
     try: (true, parseJson(data)) except CatchableError: (true, nil)
   var root: JsonNode = nil
-  try: root = parseJson(readFile(treeDir / "d" / chain / "g" / gen / "root.json"))
-  except CatchableError:
-    result.add "d/" & chain & "/g/" & gen & "/root.json cannot be read from the tree"
+  let rootRel = "d/" & chain & "/g/" & gen & "/root.json"
+  let (rootData, rootOutcome) = store.fetch(rootRel)
+  if rootOutcome == foFound:
+    try: root = parseJson(rootData)
+    except CatchableError: discard
+  if root == nil: result.add rootRel & " cannot be read from the store"
   var gens = @[gen]
   for g in generationsReadByRoot(root, chain):
     if g notin gens: gens.add g

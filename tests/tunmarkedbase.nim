@@ -201,6 +201,19 @@ suite "the first publish is cut off before its pointer":
     check files(work / "t1").len > 0
     check sameTree(work / "t1", work / "t1-again")
 
+  test "what a refused publish of the same generation left is what the gate judges":
+    # The store keeps a root and a summary it has. A tree that states the rule must not
+    # switch the chain to a stored generation that does not.
+    let s = site("leftover")
+    let unstated = work / "t1-unstated"
+    copyDir(work / "t1", unstated)
+    age(unstated, "g1", wholly = false)
+    check "generation g1 of " & Chain & " is unmarked" in publish(s.store, unstated, "g0").refusal
+    let after = publish(s.store, work / "t1", "g0")
+    checkpoint after.refusal
+    check not after.flipped and served(s.store) == "g0"
+    check "generation g1 of " & Chain & " is unmarked" in after.refusal
+
 suite "a base that holds source pointers":
   const Frames = "aztec-testnet-frames"
   let capture = currentSourcePath().parentDir.parentDir / "client" / "fixtures" / "chain" / Frames
