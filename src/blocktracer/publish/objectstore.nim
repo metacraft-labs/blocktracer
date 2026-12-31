@@ -780,37 +780,6 @@ proc stripPrefix(s: S3ObjectStore, t: string): string =
   else:
     t
 
-method listMeta*(s: S3ObjectStore, prefix: string): Table[string, StoredMeta] =
-  ## ONE `list-objects-v2` in place of one `head-object` per key.
-  ##
-  ## The CLI paginates this call itself and merges the pages before applying
-  ## `--query`, so the result is the whole prefix however many thousand keys it
-  ## holds, in a single process with a single TLS handshake. `--output text`
-  ## emits one tab-separated row per object; S3 keys may not contain a tab or a
-  ## newline, so the split is unambiguous.
-  ##
-  ## An ETag is trusted as an MD5 only when it has no `-<parts>` suffix. A
-  ## multipart ETag is an MD5 of the part MD5s and comparing it to the MD5 of the
-  ## whole object would report every large object as changed — safe (it can only
-  ## over-report a difference, never claim a false match) but pointlessly slow,
-  ## so it is marked unknown and the caller falls back to reading the bytes.
-  result = initTable[string, StoredMeta]()
-  let (outp, code) = s.run(@["s3api", "list-objects-v2", "--bucket", s.bucket,
-    "--prefix", s.fullKey(prefix), "--query", "Contents[].[Key,ETag,Size]",
-    "--output", "text"] & s.endpointArgs())
-  if code != 0: return
-  for line in outp.splitLines():
-    let ln = line.strip()
-    if ln.len == 0 or ln == "None": continue
-    let f = ln.split('\t')
-    if f.len < 3: continue
-    let etag = f[1].strip().strip(chars = {'"'})
-    var size: int64 = -1
-    try: size = parseBiggestInt(f[2].strip()) except CatchableError: discard
-    result[s.stripPrefix(f[0].strip())] =
-      StoredMeta(etag: etag, size: size,
-                 md5Known: etag.len == 32 and '-' notin etag)
-
 # --- concurrency: many `aws` processes at once, none of them on a pipe --------
 
 proc runPool*(s: S3ObjectStore, argvs: seq[seq[string]], outFiles: seq[string]): seq[int] =
@@ -853,6 +822,12 @@ proc poolDir(s: S3ObjectStore, what: string): string =
   createDir result
 
 proc parseListing(s: S3ObjectStore, outp: string, into: var Table[string, StoredMeta]) =
+  ## One tab-separated row per object. A key may not contain a tab or a newline here.
+  ##
+  ## An ETag is trusted as an MD5 only when it has no `-<parts>` suffix. A multipart ETag
+  ## is an MD5 of the part MD5s, and comparing it to the MD5 of the whole object would
+  ## report every large object as changed: safe, but pointlessly slow, so it is marked
+  ## unknown and the caller falls back to reading the bytes.
   for line in outp.splitLines():
     let ln = line.strip()
     if ln.len == 0 or ln == "None": continue
@@ -870,10 +845,7 @@ proc listArgv(s: S3ObjectStore, prefix: string): seq[string] =
     "--output", "text"] & s.endpointArgs()
 
 method listMetaMany*(s: S3ObjectStore, prefixes: seq[string]): Table[string, StoredMeta] =
-  ## Every prefix's listing, concurrently. One that fails RAISES, where `listMeta`
-  ## returns empty: an unanswered listing read as "nothing stored" re-uploads what
-  ## is there (harmless) but also confirms nothing after an upload (not harmless),
-  ## and the caller cannot tell the two apart.
+  ## Every prefix's listing, concurrently. One that fails raises.
   result = initTable[string, StoredMeta]()
   if prefixes.len == 0: return
   let dir = s.poolDir("list")
@@ -889,6 +861,11 @@ method listMetaMany*(s: S3ObjectStore, prefixes: seq[string]): Table[string, Sto
       raise newException(CatchableError, "aws s3api list-objects-v2 failed for prefix '" &
         p & "' (exit " & $codes[i] & "): " & readFile(outs[i] & ".err").strip())
     s.parseListing(readFile(outs[i]), result)
+
+method listMeta*(s: S3ObjectStore, prefix: string): Table[string, StoredMeta] =
+  ## `listMetaMany` of the one prefix: one CLI process with one TLS handshake, however many
+  ## thousand keys it holds, and a call that fails raises.
+  s.listMetaMany(@[prefix])
 
 method list*(s: S3ObjectStore, prefix: string): seq[string] =
   ## PAGE BY PAGE, to the page that says it is the last one. Anything else raises. JSON

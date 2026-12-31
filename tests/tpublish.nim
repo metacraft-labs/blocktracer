@@ -1736,6 +1736,9 @@ suite "throughput — the S3 backend runs its calls concurrently, on files":
     let s = newS3ObjectStore("b", awsBin = aws, parallelism = 4)
     expect CatchableError:
       discard s.listMetaMany(@["ok/", "FAIL/"])
+    expect CatchableError:
+      discard s.listMeta("FAIL/")
+    check s.listMeta("ok/") == s.listMetaMany(@["ok/"]) and s.listMeta("ok/").len == 3
 
   test "getMany: each key's own bytes, and a missing one is not ok":
     let s = newS3ObjectStore("b", prefix = "pre", awsBin = aws, parallelism = 4)
