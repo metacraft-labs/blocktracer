@@ -10,3 +10,6 @@ switch("define", "btScratchAttestation")
 # point defines it (tests/tchainsnapshot.nim checks), so a production ingest refuses
 # to be asked.
 switch("define", "btSyntheticSidecars")
+
+# `tests/tscanonce.nim` counts how many texts the container scan searches for a private path.
+switch("define", "btCountPatternSearches")

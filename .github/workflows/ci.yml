@@ -1790,6 +1790,12 @@ jobs:
         # and reads no secret.
         run: nix develop .#ci --command nim c -r --hints:off tests/tservedtrees.nim
 
+      - name: CI runs the container scan against the judge that searches every text
+        # tests/tscanonce.nim: each distinct text of a container is searched once, and the
+        # findings are those of tests/scan_judge.nim, which searches every text. The searches
+        # are counted, not timed. It needs only the `.#ci` shell and reads no secret.
+        run: nix develop .#ci --command nim c -r --hints:off tests/tscanonce.nim
+
       - name: CI runs the executed-class mutation sweep
         # tools/chain/executed-class-gate-mutation-test.sh mutates the
         # executed-class binding rule, its ingest gate, the client and the

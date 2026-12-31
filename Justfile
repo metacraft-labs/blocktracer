@@ -163,6 +163,7 @@ test: recordings-test prepare-recordings
     {{rq}} nim c -r --hints:off tests/tepochshards.nim
     # A delta over a generation written before the class-decision rule (§2.1a), published.
     {{rq}} nim c -r --hints:off tests/tunmarkedbase.nim
+    {{rq}} nim c -r --hints:off tests/tscanonce.nim
     # THE TRANSPORT ENCODING OF A PUBLISHED CONTAINER (CCP-6). Its own suite because
     # the property is a RELATION across five modules — the pure policy, the brotli
     # codec, the publication, the producer-side kit and the consumer-side kit — and a
