@@ -245,6 +245,8 @@ export function recordProblems(r, chain) {
   if (!Number.isSafeInteger(r.exitCode) || r.exitCode < 0 || r.exitCode > 255) p.push('exitCode is not 0..255');
   if (!isInt(r.storeBodyRows)) p.push('storeBodyRows is not a count');
   if (!isInt(r.refusalCount)) p.push('refusalCount is not a count');
+  // Absent in a record from before it was counted.
+  if (r.traceFiles != null && !(isInt(r.traceFiles.checked) && isInt(r.traceFiles.noDigest))) p.push('traceFiles are not two counts');
   if (r.fromBlock !== null && !isInt(r.fromBlock)) p.push('fromBlock is not a block number or null');
   if (r.generation !== null && !(typeof r.generation === 'string' && GEN_RE.test(r.generation))) p.push('generation is not r<12 hex> or null');
   if (r.verifier !== null && !(r.verifier && ['repo', 'rev', 'bodyStoreSha256'].every((k) => typeof r.verifier[k] === 'string' && IDENT_RE.test(r.verifier[k])))) {

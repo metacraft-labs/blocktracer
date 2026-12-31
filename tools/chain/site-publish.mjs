@@ -430,6 +430,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   }
   const rows = [];
   const copiesOf = new Map(); // a row published with files -> its copies, so only a row that is kept brings any
+  const digestOf = new Map(); // the same rows -> who states the container's digest: its set's `seal`, the `row`, or nobody (`none`)
   let firstPending = Infinity;
   const noContainer = new Map(); // txHash -> its lowest block: a follower can repeat a row
   const wrongFiles = new Set();  // published without their traces: the files are there, and not the row's
@@ -452,6 +453,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
       if (src in files) copies.push([join(dir, src), src, files[src].sha256, files[src].bytes]);
       const t = { ...row, container: ct, containerBytes: files[ct].bytes };
       copiesOf.set(t, copies);
+      digestOf.set(t, 'seal');
       rows.push(t);
     } else {
       rows.push(row);
@@ -515,6 +517,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
       const copies = [[ct, t.container, ctFile?.sha256, ctFile?.bytes]];
       if (srcFile !== null) copies.push([src, `sources/${t0.txHash}.json`, srcFile.sha256, srcFile.bytes]);
       copiesOf.set(t, copies);
+      digestOf.set(t, typeof t0.containerSha256 === 'string' ? 'row' : 'none');
       rows.push(t);
       continue;
     }
@@ -631,6 +634,11 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   const onTheirWay = keptRows.filter((t) => t.outcome === TRACE_PENDING);
   const lateAdded = !servedTraces ? 0 : keptRows.filter((t) => t.blockNumber <= baseHead
     && TRACED_OUTCOMES.includes(t.outcome) && !servedTraces.has(t.txHash)).length;
+  // How many published containers are held to a digest, and by whom. `none`: the file is taken as it
+  // is, so nothing here can tell other bytes. (Such a row's `containerBytes` is no help: an older
+  // follower wrote it before the uploader converted the container.)
+  const traceDigests = { seal: 0, row: 0, none: 0 };
+  for (const t of keptRows) if (digestOf.has(t)) traceDigests[digestOf.get(t)] += 1;
   const manifest = {
     format: 'blocktracer/site-delta@1',
     instance,
@@ -655,6 +663,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     awaitingRedecision: awaiting.filter((h) => keptHashes.has(h)).length,
     // The transactions this publish serves with a trace: the next one reads them (`traceIsServed`).
     traced: keptRows.filter((t) => TRACED_OUTCOMES.includes(t.outcome)).map((t) => t.txHash),
+    traceDigests,
     // Published without a trace that is recorded and not in the archive yet. One that stays here
     // is a trace that never arrives.
     tracesOnTheirWay: { count: onTheirWay.length,
@@ -964,7 +973,7 @@ export async function runReverify({ chain, recordDir, load, now = () => new Date
   const rec = { format: REVERIFY_FORMAT, chain, startedAt: now().toISOString(), endedAt: null,
                 exitCode: 1, error: null, generation: null, fromBlock: null, range: null,
                 sets: { history: [], redecided: [] }, verifier: null,
-                storeBodyRows: 0, refusalCount: 0, refusals: [],
+                traceFiles: null, storeBodyRows: 0, refusalCount: 0, refusals: [],
                 recordStart: null, recordStartOrigin: null, historyBelow: null, continuityFrom: null,
                 errorReason: null, floorInitialised: false };
   // THE FLOOR (lib/record-start.mjs, lib/reverify-record.mjs readFloorHistory), from EVERY record
@@ -984,6 +993,9 @@ export async function runReverify({ chain, recordDir, load, now = () => new Date
     rec.fromBlock = Number.isSafeInteger(fromBlock) && fromBlock >= 0 ? fromBlock : null;
     rec.generation = `r${sha256(JSON.stringify(d.snapshot, null, 1) + '\n').slice(0, 12)}`;
     rec.range = blockRange(d.snapshot);
+    // What this run could hold the archive's files to: `noDigest` of them it could NOT check.
+    const held = d.manifest?.traceDigests;
+    if (held) rec.traceFiles = { checked: held.seal + held.row, noDigest: held.none };
     if (!rec.range) throw new ReverifyRefused('the computed site covers no block, so nothing was verified', 66);
     // THE ARCHIVE'S FILES ARE THE BYTES THEIR ROWS NAME. The delta holds such a row back with every
     // block above it, so the rest would verify, over a shorter site, and look green. This run is the one
@@ -1246,7 +1258,7 @@ export async function main(argv) {
     const rec = await runReverify({ chain: a.chain, recordDir: a.record, load: reverifyLoader(rest),
                                     initialiseFloor: rest.includes('--initialise-floor') });
     console.log(JSON.stringify({ chain: rec.chain, exitCode: rec.exitCode, error: rec.error,
-      generation: rec.generation, range: rec.range, storeBodyRows: rec.storeBodyRows,
+      generation: rec.generation, range: rec.range, traceFiles: rec.traceFiles, storeBodyRows: rec.storeBodyRows,
       refusalCount: rec.refusalCount }));
     return rec.exitCode;
   }

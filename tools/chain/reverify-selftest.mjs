@@ -436,6 +436,13 @@ test('a file of the archive that is not the bytes its row names fails the run, w
   // The loader reads once before it first waits, so this stands between its two readings.
   const mended = await run(() => writeFileSync(file, `CT-${S2}`));
   ck('a file that was just being replaced is read once more, and the run covers all', mended.result.exitCode === 0 && mended.result.range.toBlock === 12);
+  ck('the record and the reporter count the files that no digest covers, and never as checked', JSON.stringify(good.result.traceFiles) === '{"checked":1,"noDigest":2}'
+     && / traceFiles=1 checked, 2 NOT CHECKED \(no digest\) /.test(good.report.stdout));
+  // One of those two with other bytes: the run can't tell, and that is what the count says.
+  writeFileSync(join(cap, `${S1}.ct`), `CX-${S1}`);
+  const blind = await run();
+  ck('…other bytes in such a file pass, with the same count', blind.result.exitCode === 0 && blind.result.traceFiles.noDigest === 2);
+  writeFileSync(join(cap, `${S1}.ct`), `CT-${S1}`);
   rmSync(file);
   const gone = await run();
   ck('a file that is not there yet is no such failure: its row waits, as in a tick', gone.result.exitCode === 0);
@@ -461,7 +468,8 @@ test('a REAL sealed re-decided set through the real loader; and the start block 
   const rec = await runReverify({ chain: 'aztec-testnet', recordDir: dir, now: at(T0),
     load: async () => { const x = await load0(); return { ...x, gate: { ...x.gate, verify, fetchBody: store(GOOD, fetched) } }; } });
   ck('the set\'s row is verified with the follower\'s: exit 0, 3 store-body rows, the set named, its body fetched',
-     rec.exitCode === 0 && rec.storeBodyRows === 3 && rec.sets.redecided.join() === 'redecided-13-13' && fetched.includes(RR));
+     rec.exitCode === 0 && rec.storeBodyRows === 3 && rec.sets.redecided.join() === 'redecided-13-13' && fetched.includes(RR)
+     && rec.traceFiles.checked === 1 && rec.traceFiles.noDigest === 3);
   ck('CONTROL: the reporter expecting exactly that re-decided set: GREEN',
      reportAt(dir, NOW, ...T, '--expect-from-block', '10', '--expect-redecided', 'redecided-13-13').status === 0);
   const r = reportAt(dir, NOW, ...T, '--expect-from-block', '10');
@@ -693,6 +701,10 @@ test('RECORDED START: continuity from the follower record\'s start; never raised
 }
 
 const MUTANTS = [
+  ['a file that no digest covers is counted as checked',
+   'site-publish.mjs', "typeof t0.containerSha256 === 'string' ? 'row' : 'none'", "'row'"],
+  ['the reporter keeps quiet about the files it could not check',
+   'reverify-report.mjs', ' ${r.traceFiles.noDigest} NOT CHECKED (no digest)`', '`'],
   ['the full run accepts a read record',
    'site-publish.mjs', "'--bodies', '--read-record']", "'--bodies']"],
   ['a file that was just being replaced is not read once more',
@@ -876,7 +888,7 @@ if (!IN_MUTANT) {
 
 rmSync(tmp, { recursive: true, force: true });
 // Behaviour arms; plus one per source mutation, the previous:null mutant only where it can bite.
-const BASE_ARMS = 115;
+const BASE_ARMS = 117;
 const EXPECTED = BASE_ARMS + (IN_MUTANT ? 0 : MUTANTS.length);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {
