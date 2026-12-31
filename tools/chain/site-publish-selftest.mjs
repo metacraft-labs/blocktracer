@@ -18,7 +18,7 @@
 
 import { createHash } from 'node:crypto';
 import { mkdtempSync, mkdirSync, writeFileSync, readFileSync, existsSync, rmSync, cpSync, statSync, copyFileSync,
-  realpathSync, renameSync, symlinkSync }
+  realpathSync, renameSync, symlinkSync, utimesSync }
   from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join, dirname } from 'node:path';
@@ -28,7 +28,8 @@ import { fileURLToPath } from 'node:url';
 
 import { computeDelta, publishDelta, auditTree, readSealedHistory, InputRefused, replacingTooLong } from './site-publish.mjs';
 import { archiveNames } from './lib/stated-bytes.mjs';
-import { InputFileRefused, listInputFolder, readInputFile } from './lib/input-files.mjs';
+import { InputFileRefused, digestInputFile, listInputFolder, readInputFile, statInputFile } from './lib/input-files.mjs';
+import { openReadRecord, READ_RECORD_FORMAT } from './lib/read-record.mjs';
 import { replayTransaction } from './lib/replay.mjs';
 import { writeMetaDatV7Stub, STUB_META_AT } from './lib/meta-dat-v7-stub.mjs';
 import { BodyRecheckMissing, retainedBodyReader } from './lib/body-recheck.mjs';
@@ -1521,6 +1522,95 @@ test('⑤ an interrupted backfill resumes without re-fetching what it saved');
        rep.rpcCalls < 2 + 6 + 4);
 }
 
+test('a read record: what was read before is not read again, and the containers are listed, not copied');
+{
+  const sha = (x) => createHash('sha256').update(x).digest('hex');
+  const dir = join(tmp, 'read-record');
+  const mir = join(dir, 'mirror'), cap = join(mir, 'captures', 'aztec-testnet');
+  mkdirSync(cap, { recursive: true });
+  const [M1, M2] = [901, 902].map(h);
+  // The record leaves out what changed moments ago, and a file's ctime can't be set: so its clock is a day ahead.
+  const ahead = { now: () => BigInt(Date.now() + 86_400_000) * 1_000_000n };
+  const put = (path, bytes) => { writeFileSync(path, bytes); utimesSync(path, 1_700_000_000, 1_700_000_000); };
+  const row = (n, tx) => traced(n, tx, { containerSha256: sha(`CT-${tx}`), containerBytes: 69, bodySource: 'node' });
+  for (const tx of [M1, M2]) put(join(cap, archiveNames(row(10, tx)).ct), `CT-${tx}`);
+  const plain = { ...follower, transactions: [row(10, M1), row(11, M2), traced(12, RR, { outcome: 'refused',
+    refusalReason: 'runtime-refused', refusal: 'Error', container: undefined, containerBytes: undefined })] };
+  const setDir = makeSet([redecidedRow(12, RR)]);
+  const at = join(dir, 'record.json');
+  const run = (reader) => computeDelta({ follower: plain, redecided: [readSealedRedecidedSet(setDir, reader)],
+    mirrorDir: mir, instance: 'aztec-testnet', ...(reader ? { reader } : {}) });
+  const kept = (clock = ahead) => { const r = openReadRecord(at, clock); const d = run(r); r.save(); return { r, d }; };
+
+  const full = run();
+  const first = kept(), again = kept();
+  ck('the first run reads every file, and says how much', first.r.count.read === 3 && first.r.count.known === 0
+     && first.r.count.readBytes === 2 * 69 + 70);
+  ck('the next one reads none', again.r.count.read === 0 && again.r.count.known === 3);
+  ck('the delta is the same with a record, with a filled one, and without', [first.d, again.d].every((d) =>
+     JSON.stringify([d.snapshot, d.manifest, d.copies]) === JSON.stringify([full.snapshot, full.manifest, full.copies])));
+
+  const ct1 = join(cap, archiveNames(row(10, M1)).ct);
+  put(ct1, `CX-${M1}`);                                       // in place, of the same length, and its mtime put back
+  const changed = openReadRecord(at);
+  const held = run(changed);
+  ck('a file rewritten in place, of the same length and with its old mtime, is read again, and its row is held',
+     changed.count.read === 1 && held.manifest.pending?.fromBlock === 10);
+  put(ct1, `CT-${M1}`);
+  for (const [what, spoil] of [['size', (st) => ({ ...st, size: '1' })], ['mtime', (st) => ({ ...st, mtime: '1' })], ['ctime', (st) => ({ ...st, ctime: '1' })],
+    ['no ctime', ({ ctime, ...st }) => st],
+    ['inode', (st) => ({ ...st, ino: '1' })], ['device', (st) => ({ ...st, dev: '999999' })], ['digest', (st) => ({ ...st, sha256: 'x' })]]) {
+    kept();
+    const doc = JSON.parse(readFileSync(at, 'utf8'));
+    doc.files[ct1] = spoil(doc.files[ct1]);
+    writeFileSync(at, JSON.stringify(doc));
+    const r = openReadRecord(at); run(r);
+    ck(`an entry with ${what.startsWith('no ') ? what : `another ${what}`} is no entry: the file is read`, r.count.read === 1 && r.count.known === 2);
+  }
+  kept();
+  rmSync(at);
+  const fresh = kept({}), fresher = kept({});                 // the real clock: all three were changed just now
+  ck('a file changed moments ago is read, and read again by the next run', fresh.r.count.read === 3 && fresher.r.count.read === 3);
+  for (const [what, bytes] of [['cut off', '{"format'], ['of another format', '{"format":"x","files":{}}']]) {
+    writeFileSync(at, bytes);
+    const r = openReadRecord(at); run(r);
+    ck(`a record that is ${what} is an empty one, and that is said`, r.count.read === 3 && r.problem !== null);
+  }
+  kept();
+  writeFileSync(join(setDir, 'ct', `${RR}.ct`), `SEY-${RR}`);
+  ck('a sealed file that changed after it was recorded refuses the set', throwsAs(() => run(openReadRecord(at)), RedecidedSetRefused));
+  put(join(setDir, 'ct', `${RR}.ct`), `SET-${RR}`);
+  const elsewhere = join(dir, 'elsewhere.ct'); renameSync(ct1, elsewhere); symlinkSync(elsewhere, ct1);
+  ck('a link is refused although the record knows the name', throwsAs(() => run(openReadRecord(at)), InputFileRefused));
+  rmSync(ct1); renameSync(elsewhere, ct1);
+  const gone = `${ct1}.gone`; renameSync(ct1, gone);
+  const g = run(openReadRecord(at));
+  ck('a file that is gone is missing, recorded or not', g.snapshot.transactions.find((t) => t.txHash === M1)?.outcome === 'trace-pending');
+  renameSync(gone, ct1);
+  const twice = openReadRecord(join(dir, 'none.json'));
+  ck('a file asked for twice in one run is read once', twice.digest(ct1).sha256 === twice.digest(ct1).sha256 && twice.count.read === 1);
+  ck('a file is said by the descriptor that was read', statInputFile(ct1).size === '69'
+     && digestInputFile(ct1).sha256 === sha(`CT-${M1}`) && digestInputFile(`${ct1}.none`) === null && statInputFile(`${ct1}.none`) === null);
+
+  // What the ingest is handed.
+  const out = (name) => join(dir, name);
+  const d = kept().d;
+  // The set's row says its body came from the store; this test is about files, so both runs are given none to check.
+  const nodeRows = { ...d, snapshot: { ...d.snapshot, transactions: d.snapshot.transactions.map((t) => ({ ...t, bodySource: 'node' })) } };
+  await publishDelta(out('copied'), nodeRows, { verify: null });
+  await publishDelta(out('listed'), nodeRows, { verify: null }, { listContainers: true });
+  const list = JSON.parse(readFileSync(join(out('listed'), 'snap', 'containers.json'), 'utf8'));
+  const names = [M1, M2, RR].map((tx) => `ct/${tx}.ct`).sort();
+  ck('CONTROL: without a list every container is copied, and there is no list', listInputFolder(join(out('copied'), 'snap', 'ct')).map((f) => `ct/${f}`).join() === names.join()
+     && !existsSync(join(out('copied'), 'snap', 'containers.json')));
+  ck('with one none is copied', listInputFolder(join(out('listed'), 'snap', 'ct')).length === 0);
+  ck('the list names for each the file it lies in, its sha256 and its length', list.format === 'blocktracer/snapshot-containers@1'
+     && Object.keys(list.containers).sort().join() === names.join()
+     && names.every((n) => { const b = readFileSync(join(out('copied'), 'snap', n)); const c = list.containers[n];
+       return c.sha256 === sha(b) && c.bytes === b.length && readFileSync(c.path).equals(b); }));
+  ck('the snapshot is the same either way', readFileSync(join(out('copied'), 'snap', 'snapshot.json')).equals(readFileSync(join(out('listed'), 'snap', 'snapshot.json'))));
+}
+
 // ── falsifying mutations: the SHIPPED SOURCE, rewritten one needle at a time ─────────────
 //
 // Each arm copies tools/chain, applies one rewrite to a real file, and runs this suite against
@@ -1536,9 +1626,9 @@ const MUTANTS = [
   ['a row cut by a hold above its listing block counts as present',
    'site-publish.mjs', 'if (at !== undefined && at <= readyTo) continue;', 'if (at !== undefined) continue;'],
   ['a trace that has not arrived holds its block back again',
-   'site-publish.mjs', '(ctBytes === null || deferred.has(t0.txHash)', '(deferred.has(t0.txHash)'],
+   'site-publish.mjs', '(ctFile === null || deferred.has(t0.txHash)', '(deferred.has(t0.txHash)'],
   ['a trace that is already served goes back to pending',
-   'site-publish.mjs', 'if (!traceIsServed(t0) && (ctBytes === null', 'if ((ctBytes === null'],
+   'site-publish.mjs', 'if (!traceIsServed(t0) && (ctFile === null', 'if ((ctFile === null'],
   ['the limit of late traces is not kept',
    'site-publish.mjs', 'if (left > 0) left -= 1; else deferred.add(t.txHash);', 'left -= 1;'],
   ['late traces are taken in the order of the snapshot',
@@ -1548,7 +1638,17 @@ const MUTANTS = [
   ['a published transaction whose trace files are not whole stops the site',
    'site-publish.mjs', ' || (stale && t0.blockNumber <= baseHead)', ''],
   ['a trace whose files are not whole uses up the limit',
-   'site-publish.mjs', 'if (left > 0 && statedBytesProblem(row,', 'if (false && statedBytesProblem(row,'],
+   'site-publish.mjs', 'if (left > 0 && statedDigestProblem(row,', 'if (false && statedDigestProblem(row,'],
+  ['a recorded file is trusted whatever the file system says of it now',
+   'lib/read-record.mjs', 'if (was && HEX.test(was.sha256) && same(was, st)) {', 'if (was && HEX.test(was.sha256)) {'],
+  ['a recorded file is trusted though it is another inode',
+   'lib/read-record.mjs', "'ctime', 'ino', 'dev']", "'ctime', 'dev']"],
+  ['a recorded file is trusted by the time a program can set',
+   'lib/read-record.mjs', "'mtime', 'ctime', 'ino'", "'mtime', 'ino'"],
+  ['a file changed moments ago is recorded',
+   'lib/read-record.mjs', 'if (now() - changedAt(d.stat) > SETTLED_NS) next[file]', 'next[file]'],
+  ['a container is listed with the digest of another',
+   'site-publish.mjs', 'listed[rel] = { path: resolve(src), sha256: was, bytes: length };', "listed[rel] = { path: resolve(src), sha256: copies[0][2], bytes: length };"],
   ['a set\'s traces are not limited',
    'site-publish.mjs', '    if (deferred.has(t.txHash)) return null;   // checked', '    if (false) return null;   // checked'],
   ['a pending row loses the figures of the finished replay',
@@ -1565,7 +1665,7 @@ const MUTANTS = [
    'site-publish.mjs', '        replacing: counts.runs,',
    '        replacing: Object.fromEntries(replacing.map((r) => [r.tx, (Number(base?.pending?.replacing?.[r.tx]) || 0) + 1])),'],
   ['S5-CONTAINER-BYTES at the site: a file that is not the bytes the row names is published as its trace',
-   'site-publish.mjs', '      if (ctBytes === null || stale) {', '      if (ctBytes === null) {'],
+   'site-publish.mjs', '      if (ctFile === null || stale) {', '      if (ctFile === null) {'],
   ['ONE ROW PER TRANSACTION removed: overlapping histories publish a transaction twice',
    'site-publish.mjs', '  rows.length = 0; rows.push(...unique.rows);', '  void unique;'],
   ['SEC-930 tick: a recorded row is trusted whatever its retained bytes now are',
@@ -1742,7 +1842,8 @@ rmSync(tmp, { recursive: true, force: true });
 // +12 for a trace that has not arrived (`trace-pending`): 7 behaviour arms, 5 mutants.
 // +14 for the limit of late traces: 8 behaviour arms, 6 mutants.
 // +22 for inputs that are plain files below plain folders: 16 behaviour arms, 6 mutants.
-const BASE_ARMS = 270;
+// +28 for a record of what was read: 23 behaviour arms, 5 mutants.
+const BASE_ARMS = 298;
 const EXPECTED = BASE_ARMS - (IN_MUTANT ? MUTANTS.length : 0);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

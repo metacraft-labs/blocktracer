@@ -96,6 +96,7 @@ import std/[json, os, algorithm, sequtils, sets, sha1, strutils, tables, times]
 import ../contract/[model, ids, version, identifier_encoding, chain_profile, trace_record]
 import ../publish/encoding
 import ../publish/folder_listing
+import ./raw_container
 import ./refusal_reasons
 import ./snapshot_format
 import ./contract_rules
@@ -311,6 +312,9 @@ type
       ## No production entry point sets it (`tests/tchainsnapshot.nim` checks both).
     generation*: string   ## "" => "1"
     scope*: IngestScope   ## see `IngestScope`; the zero value is `isFull`
+    packStore*: string
+      ## A folder of the caller's in which this reader keeps what it learned of recordings and
+      ## packed (`chain/raw_container`); "" keeps nothing.
     containerQuality*: int
       ## The quality a container that is not published yet is packed with. 0, the zero value,
       ## is `BrotliQuality`.
@@ -757,17 +761,46 @@ proc servedContainer(cfg: IngestConfig, dir, rawHash: string, rawBytes: int): st
   if stored.len == c{"storedBytes"}.getInt(-1) and contentHashSha1(stored) == c{"storedHash"}.getStr:
     result = stored
 
-proc storedContainer(cfg: IngestConfig, dir, txHash, raw, rawHash: string): string =
-  ## The bytes to store for the container `raw` of trace directory `dir`.
-  if cfg.containerEncoding == ceIdentity: return raw
-  result = cfg.servedContainer(dir, rawHash, raw.len)
+proc storedContainer(cfg: IngestConfig, dir, txHash: string, raw: var RawContainer): string =
+  ## The bytes to store for the recording `raw` of trace directory `dir`: the ones the base
+  ## serves, else the ones an earlier run packed, else packed now.
+  if cfg.containerEncoding == ceIdentity: return raw.data
+  let quality = if cfg.containerQuality > 0: cfg.containerQuality else: BrotliQuality
+  result = cfg.servedContainer(dir, raw.hash, raw.bytes)
+  if result.len > 0:
+    cfg.packStore.dropPacked(raw, cfg.containerEncoding, quality)
+    return
+  result = cfg.packStore.packed(raw, cfg.containerEncoding, quality)
   if result.len > 0: return
-  let encoded = encodeContainer(raw, cfg.containerEncoding,
-                                if cfg.containerQuality > 0: cfg.containerQuality else: BrotliQuality)
+  raw.load()
+  let encoded = encodeContainer(raw.data, cfg.containerEncoding, quality)
   if not encoded.ok:
     raise newException(ValueError,
       "cannot publish the container for " & shortHash(txHash) & ": " & encoded.why)
   result = encoded.data
+  cfg.packStore.keepPacked(raw, cfg.containerEncoding, quality, result)
+
+proc rawContainer(cfg: IngestConfig, listed: Table[string, ListedContainer],
+                  snapPath, txHash, rel: string, stated: JsonNode): RawContainer =
+  ## The recording of a row: from the snapshot folder, read whole; or from the file the delta
+  ## lists for it, read only when the pack store doesn't know it.
+  if rel notin listed:
+    var present = false
+    result.data = readStated(snapPath, txHash, cfg.snapshotDir / rel, "containerSha256", stated,
+                             true, present, mayBeAbsent = false)
+    result.bytes = result.data.len
+    result.path = cfg.snapshotDir / rel
+    result.hash = contentHashSha1(result.data)
+    return
+  let c = listed[rel]
+  if stated != nil and stated.kind == JString and stated.getStr != c.sha256:
+    raise newException(ValueError, RuleContainerBytes & "transaction " & shortHash(txHash) & " of " & snapPath &
+      " states containerSha256 " & stated.getStr & " and the file listed for it, " & c.path & ", has sha256 " &
+      c.sha256 & ". " & ruleStatement("S5-CONTAINER-BYTES"))
+  result = cfg.packStore.knownRaw(c)
+  if result.hash.len == 0 or cfg.containerEncoding == ceIdentity:
+    result.load()
+    if looksLikeContainer(result.data): cfg.packStore.rememberRaw(result)
 
 proc sourceBundleObject(chain, codeHash, provider, language: string,
                         files: seq[tuple[path, content: string]],
@@ -1355,6 +1388,7 @@ proc objectAt(nodes: seq[JsonNode], i: int): JsonNode =
 proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   ## Read the snapshot and write the real chain's whole generation.
   let snapPath = cfg.snapshotDir / "snapshot.json"
+  let listedContainers = readContainerList(cfg.snapshotDir)
   if not fileExists(snapPath):
     raise newException(IOError, RuleSnapshotPresent & "chain snapshot not found: " & snapPath)
   let snap = parseJson(readFile(snapPath))
@@ -4178,11 +4212,9 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # ---- the artifact: manifest + the real container --------------------
       # Its address is derived below, after the source bundles: the display
       # decision is one of its inputs (Trace-Artifacts.md §2.1a).
-      var ctPresent = false
-      let ctBytes = readStated(snapPath, txHash, cfg.snapshotDir / t["container"].getStr,
-                               "containerSha256", t{"containerSha256"}, true, ctPresent,
-                               mayBeAbsent = false)
-      if ctBytes.len == 0:
+      var raw = cfg.rawContainer(listedContainers, snapPath, txHash, t["container"].getStr,
+                                 t{"containerSha256"})
+      if raw.bytes == 0:
         raise newException(ValueError,
           RuleContainerNonEmpty &
           "the snapshot's container for " & txHash & " at " &
@@ -4198,12 +4230,12 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # nothing in it to look up. The container's bytes are in hand on the line
       # above, so this is the place the comparison belongs: §5.2's argument for
       # `counts` one level down, on a row rather than on a snapshot.
-      if ctBytes.len != t["containerBytes"].getInt:
+      if raw.bytes != t["containerBytes"].getInt:
         raise newException(ValueError,
           RuleContainerBytes &
           "transaction " & shortHash(txHash) & " in block " & $height & " of " & snapPath &
           " states containerBytes " & $t["containerBytes"].getInt & " and its container at " &
-          (cfg.snapshotDir / t["container"].getStr) & " is " & $ctBytes.len &
+          raw.path & " is " & $raw.bytes &
           " bytes. " & ruleStatement("S5-CONTAINER-BYTES"))
       # ── DOUBLE ENCODING IS REFUSED, AND THE RULE IS CONDITIONAL (CCP-6) ─────
       #
@@ -4224,7 +4256,10 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # rule invented to catch a hazard that does not exist under identity. A
       # snapshot container under identity is whatever the producer wrote; this
       # reader has never claimed otherwise and must not start here.
-      if cfg.containerEncoding != ceIdentity and not looksLikeContainer(ctBytes):
+      #
+      # A recording that was not read this time was read by an earlier run, which remembers
+      # only what begins like a container (`rawContainer`).
+      if cfg.containerEncoding != ceIdentity and raw.data.len > 0 and not looksLikeContainer(raw.data):
         raise newException(ValueError,
           RuleContainerNotPreEncoded &
           "the snapshot's container for " & shortHash(txHash) & " at " &
@@ -4237,7 +4272,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
           ruleStatement("S5-CONTAINER-NOT-PREENCODED"))
       # ── THE OBJECT AT REST, WHICH MAY BE THE COMPRESSED ONE (CCP-6) ─────────
       #
-      # `ctBytes` stays the RAW container everywhere below: it is what
+      # `raw` stays the RAW container everywhere below: it is what
       # `container.bytes` / `container.hash` describe, what a negotiating consumer
       # holds, and what the format reader parses. `storedCt` is what goes on disk.
       # Two names because they are two facts, and because the campaign that added
@@ -4245,7 +4280,6 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # loader sees it" sharing one.
       # It is packed further down (`storedContainer`), once the trace's address is known: one
       # that the base serves there is not packed again.
-      let rawHash = contentHashSha1(ctBytes)
 
       # ---- the source bundles, when the recording measured itself as source
       # level ---------------------------------------------------------------
@@ -4485,7 +4519,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       let shards = traceShards(tid)
       let dir = "t" / shards.a / shards.b / tid
       traceAt = TraceAt(dir: dir, recorder: txRRef.id, build: txRRef.build)
-      let storedCt = cfg.storedContainer(dir, txHash, ctBytes, rawHash)
+      let storedCt = cfg.storedContainer(dir, txHash, raw)
       cfg.writeBytes(dir / "trace.ct", storedCt)
 
 
@@ -4886,8 +4920,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         # so this manifest is byte-identical to the one this line wrote before
         # CCP-6 unless pre-compression was asked for. See `ContainerRef`.
         container: ContainerRef(
-          file: "trace.ct", bytes: ctBytes.len,
-          blockSize: 4096, hash: rawHash,
+          file: "trace.ct", bytes: raw.bytes,
+          blockSize: 4096, hash: raw.hash,
           encoding: (if cfg.containerEncoding == ceIdentity: ""
                      else: $cfg.containerEncoding),
           storedBytes: (if cfg.containerEncoding == ceIdentity: 0 else: storedCt.len),

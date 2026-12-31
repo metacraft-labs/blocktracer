@@ -549,6 +549,10 @@ test('the CLI: a full run refuses --base, and records the refusal');
   ck('--bodies is refused (exit 2) and recorded: no extra body directory can stand in for the store',
      c.status === 2 && c.stderr.includes('--bodies is not accepted') && lastOf(dir).exitCode === 2);
   dir = newDir('rec');
+  c = cli(...T, '--record', dir, ...inputs, '--read-record', join(tmp, 'read.json'));
+  ck('--read-record is refused (exit 2) and recorded: this run reads every file itself',
+     c.status === 2 && c.stderr.includes('--read-record is not accepted') && lastOf(dir).exitCode === 2);
+  dir = newDir('rec');
   c = cli('--chain', '../x', '--record', dir, ...inputs);
   ck('a chain name that is not [a-z0-9-] is refused (exit 2) by the usage, and nothing is written', c.status === 2 && /usage: reverify --chain CHAIN/.test(c.stderr) && !existsSync(join(dir, '..', 'x')));
 }
@@ -689,6 +693,8 @@ test('RECORDED START: continuity from the follower record\'s start; never raised
 }
 
 const MUTANTS = [
+  ['the full run accepts a read record',
+   'site-publish.mjs', "'--bodies', '--read-record']", "'--bodies']"],
   ['a file that was just being replaced is not read once more',
    'site-publish.mjs', 'if (!inputs.error && archiveFilesReplaced(inputs.d).length) inputs', 'if (false) inputs'],
   ['the full run passes over a file that is not the bytes its row names',
@@ -780,9 +786,9 @@ const MUTANTS = [
   ['a refused run exits 0',
    'site-publish.mjs', '    rec.exitCode = failures.length ? 65 : checked === 0 ? 66 : 0;', '    rec.exitCode = checked === 0 ? 66 : 0;'],
   ['the full run honours --base',
-   'site-publish.mjs', "    for (const f of ['--base', '--recheck', '--out', '--bodies']) {", "    for (const f of ['--recheck', '--out', '--bodies']) {"],
+   'site-publish.mjs', "    for (const f of ['--base', '--recheck', '--out', '--bodies', '--read-record']) {", "    for (const f of ['--recheck', '--out', '--bodies', '--read-record']) {"],
   ['the full run accepts --bodies',
-   'site-publish.mjs', "    for (const f of ['--base', '--recheck', '--out', '--bodies']) {", "    for (const f of ['--base', '--recheck', '--out']) {"],
+   'site-publish.mjs', "    for (const f of ['--base', '--recheck', '--out', '--bodies', '--read-record']) {", "    for (const f of ['--base', '--recheck', '--out', '--read-record']) {"],
   ['a sticky record root is accepted (N1)',
    'lib/reverify-record.mjs', "p === root ? entryProblem(p, 'dir', { stickyOk: false, uid })", "p === root ? entryProblem(p, 'dir', { stickyOk: true, uid })"],
   ['no owner check from the record root down (N1)',
@@ -870,7 +876,7 @@ if (!IN_MUTANT) {
 
 rmSync(tmp, { recursive: true, force: true });
 // Behaviour arms; plus one per source mutation, the previous:null mutant only where it can bite.
-const BASE_ARMS = 114;
+const BASE_ARMS = 115;
 const EXPECTED = BASE_ARMS + (IN_MUTANT ? 0 : MUTANTS.length);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

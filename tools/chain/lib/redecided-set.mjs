@@ -18,6 +18,7 @@
 
 import { readFileSync, writeFileSync, existsSync, renameSync } from 'node:fs';
 import { listInputFolder, needInputFile, readInputFile } from './input-files.mjs';
+import { readEverything } from './read-record.mjs';
 import { join } from 'node:path';
 import { createHash } from 'node:crypto';
 import { loadavg as osLoadavg } from 'node:os';
@@ -127,8 +128,9 @@ export function sealRedecidedSet(dir, { sealedAt = new Date().toISOString() } = 
 }
 
 /** Read a sealed set, verifying the seal over the rows AND every file. `files` says what was read:
- *  `{ "ct/<tx>.ct": { sha256, bytes }, … }`, so that a later use of a file can be compared. */
-export function readSealedRedecidedSet(dir) {
+ *  `{ "ct/<tx>.ct": { sha256, bytes }, … }`, so that a later use of a file can be compared. `reader`
+ *  says how a file's digest is got: read (the default), or known from an earlier run (lib/read-record.mjs). */
+export function readSealedRedecidedSet(dir, reader = readEverything) {
   const sealPath = join(dir, 'SEALED.json');
   const sealBytes = readInputFile(sealPath);
   if (sealBytes === null) {
@@ -158,8 +160,8 @@ export function readSealedRedecidedSet(dir) {
   }
   const files = {};
   for (const rel of sealed) {
-    const file = needInputFile(join(dir, rel));
-    files[rel] = { sha256: sha256(file), bytes: file.length };
+    files[rel] = reader.digest(join(dir, rel));
+    if (files[rel] === null) throw new RedecidedSetRefused(`${dir}/${rel} is not there any more`);
     if (files[rel].sha256 !== seal.files[rel]) {
       throw new RedecidedSetRefused(`${dir}/${rel} does not match its seal`);
     }
