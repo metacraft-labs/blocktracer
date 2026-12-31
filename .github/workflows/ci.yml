@@ -1457,7 +1457,7 @@ jobs:
         run: node tools/chain/follow-to-tip-selftest.mjs
 
       - name: Does the site path publish store-sourced traces, apply re-decided sets, and seal its history?
-        # 270 arms, host-independent: a stub node and body store on loopback, no network.
+        # 298 arms, host-independent: a stub node and body store on loopback, no network.
         #
         # Chain-Data-Ingestion §4.8 as amended 2026-12-16 (the TxFileStore is cleared): the
         # delta publishes node, store and unlabelled traces with their `bodySource`; a sealed
@@ -1472,7 +1472,7 @@ jobs:
         run: node tools/chain/site-publish-selftest.mjs
 
       - name: Does the daily full store-body re-verify record every outcome, and does its read-back fail on each incident?
-        # 110 arms, host-independent: a stub verifier over computed deltas (one over a real sealed
+        # 117 arms, host-independent: a stub verifier over computed deltas (one over a real sealed
         # history), the reporter run as a CLI; plus one per source mutant.
         #
         # Chain-Data-Ingestion §6.2 ③b: the full run refuses --base and re-reads every store body;
