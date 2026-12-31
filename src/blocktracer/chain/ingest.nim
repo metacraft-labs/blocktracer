@@ -781,15 +781,17 @@ proc storedContainer(cfg: IngestConfig, dir, txHash: string, raw: var RawContain
   cfg.packStore.keepPacked(raw, cfg.containerEncoding, quality, result)
 
 proc rawContainer(cfg: IngestConfig, listed: Table[string, ListedContainer],
-                  snapPath, txHash, rel: string, stated: JsonNode): RawContainer =
-  ## The recording of a row: from the snapshot folder, read whole; or from the file the delta
-  ## lists for it, read only when the pack store doesn't know it.
+                  snapPath, txHash, rel, path: string, stated: JsonNode): RawContainer =
+  ## The recording of a row, `rel` as the row names it: from `path`, its place in the snapshot
+  ## folder, read whole; or from the file the delta lists for it, read only when the pack store
+  ## doesn't know it. `path` is put together at the call, where the contract census sees which
+  ## member of the row names it.
   if rel notin listed:
     var present = false
-    result.data = readStated(snapPath, txHash, cfg.snapshotDir / rel, "containerSha256", stated,
-                             true, present, mayBeAbsent = false)
+    result.data = readStated(snapPath, txHash, path, "containerSha256", stated, true, present,
+                             mayBeAbsent = false)
     result.bytes = result.data.len
-    result.path = cfg.snapshotDir / rel
+    result.path = path
     result.hash = contentHashSha1(result.data)
     return
   let c = listed[rel]
@@ -4213,7 +4215,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # Its address is derived below, after the source bundles: the display
       # decision is one of its inputs (Trace-Artifacts.md §2.1a).
       var raw = cfg.rawContainer(listedContainers, snapPath, txHash, t["container"].getStr,
-                                 t{"containerSha256"})
+                                 cfg.snapshotDir / t["container"].getStr, t{"containerSha256"})
       if raw.bytes == 0:
         raise newException(ValueError,
           RuleContainerNonEmpty &
