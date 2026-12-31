@@ -3038,7 +3038,7 @@ suite "SEC-962 — the container scan runs once per run, before anything is writ
     var storeAtCall: seq[(string, string)]
     let recording: ContainerScanner = proc (s: ObjectStore, t: string,
                                             keys: seq[string],
-                                            fromStore: HashSet[string]): seq[string] =
+                                            fromStore: HashSet[string]): ContainerScanReport =
       inc calls
       asked = keys
       storeAtCall = storeSnapshot(storeDir)
@@ -3053,6 +3053,22 @@ suite "SEC-962 — the container scan runs once per run, before anything is writ
     let untouched = storeAtCall == before
     check untouched
     check readSyncState(newLocalObjectStore(storeDir), DemoChain).generation == "1"
+
+  test "an object reported as already served is never written, and the first chain's result names it":
+    # The origin lost the object between the scan and the upload: the run does not put it back.
+    let storeDir = seededStore("runscan-s7")
+    let key = allCt[0].parentDir & "/manifest.json"
+    var o = defaultOptions()
+    o.containerScanner = proc (s: ObjectStore, t: string, keys: seq[string],
+                               fromStore: HashSet[string]): ContainerScanReport =
+      result.alreadyServed.add (key, "a planted finding")
+    let rs = publisher.publishTree(newLocalObjectStore(storeDir), firstNoPtr, o)
+    check fileExists(firstNoPtr / key)
+    check not fileExists(storeDir / key)
+    check fileExists(storeDir / allCt[0])
+    check rs.len == 2
+    check rs[0].sideFilesAlreadyServed == @[key & ": a planted finding"]
+    check rs[1].sideFilesAlreadyServed.len == 0
 
   test "CONTROL: a passing verdict publishes the same tree, and the store changes":
     let storeDir = seededStore("runscan-s6")

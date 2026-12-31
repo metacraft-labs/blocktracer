@@ -16,6 +16,11 @@
 ##   EQUALS a listed upstream path of an entry whose class `artifacts[i]` resolves, and
 ##   that the current decision does not withhold, is excused, unless the served
 ##   generation withholds the transaction.
+## * NO PRIVATE PATH BESIDE A CONTAINER (`sideFilePrivatePathFindings`): every string of a
+##   trace's manifest, position stream, call trace and instruction listing, keys included, is
+##   matched against the patterns, whatever the chain; a listed upstream path is excused
+##   only where a recording carries its source paths, and only when it would be excused in
+##   the path table of the trace's own container.
 ##
 ## Each caller supplies how it reads the origin as the upload or publish leaves it.
 
@@ -148,3 +153,99 @@ proc factsPrivatePathFindings*(rel: string, f: JsonNode, patterns: PrivatePathPa
   visit(f, "", -1)
   excused += nExcused
   found
+
+type
+  TraceFileKind* = enum
+    ## THE KINDS OF FILE A TRACE DIRECTORY MAY SERVE, each with its rules. A new kind is a
+    ## new member here and the rules that judge it; until then it is refused by name.
+    tfUnknown       ## no kind below: refused by name (`unknownTraceFile`)
+    tfContainer     ## `*.ct`: decoded in full (`container_scan`), and named by a manifest
+    tfManifest      ## `traceManifestFindings`, and the patterns
+    tfPositions     ## the patterns, and the rules of `served_trace_rules`
+    tfCalltrace     ## as tfPositions
+    tfInstructions  ## as tfPositions
+
+const TraceJsonFiles* = ["manifest.json", "positions.json", "calltrace.json", "instructions.json"]
+  ## The JSON objects of a trace directory, all matched against the private-path patterns.
+
+proc traceFileKind*(rel: string): TraceFileKind =
+  ## The kind of the key `rel` under `t/`: exact names, directly in a trace directory
+  ## (`t/<a>/<b>/<id>/`). A container is judged wherever it lies.
+  if rel.endsWith(".ct"): return tfContainer
+  let parts = rel.split('/')
+  if parts.len != 5: return tfUnknown
+  case parts[4]
+  of "manifest.json": tfManifest
+  of "positions.json": tfPositions
+  of "calltrace.json": tfCalltrace
+  of "instructions.json": tfInstructions
+  else: tfUnknown
+
+const unknownTraceFile* = "is of no kind that a trace directory may serve"
+
+proc sideFilePrivatePathFindings*(chain, dir: string,
+                                  read: proc (rel: string): tuple[present: bool, node: JsonNode],
+                                  patterns: PrivatePathPatterns, allow: UpstreamAllowlist,
+                                  excuseWhyNot: proc (groups: seq[seq[string]]): string,
+                                  excused: var int): seq[FactsFinding] =
+  ## Every private-path-shaped string of the JSON files of trace directory `dir` (see the
+  ## module comment). `excuseWhyNot` says why the container's own rule would not excuse
+  ## listed paths there, given per path the entries that list it ("" when it would). A
+  ## finding names the file, the pattern and the count, never the text or a member's name.
+  ## A file that does not parse is a finding: nothing it holds can be judged.
+  for f in TraceJsonFiles:
+    let rel = dir & "/" & f
+    let s = read(rel)
+    if not s.present: continue
+    if s.node == nil:
+      result.add (chain, rel, "does not parse as JSON, so what it holds cannot be judged")
+      continue
+    var plain = 0
+    var firstShape = ""
+    var groups: seq[seq[string]]
+    var listedShape = ""
+    proc text(t: string, sourcePath: bool) =
+      let shape = privatePathShape(t, patterns)
+      if shape.len == 0: return
+      let es = (if sourcePath: allow.allowEntriesFor(t) else: @[])
+      if es.len > 0:
+        if listedShape.len == 0: listedShape = shape
+        groups.add es
+      else:
+        inc plain
+        if firstShape.len == 0: firstShape = shape
+    proc walk(n: JsonNode) =
+      case n.kind
+      of JString: text(n.getStr, false)
+      of JArray:
+        for x in n: walk(x)
+      of JObject:
+        for k, x in n:
+          text(k, false)
+          walk(x)
+      else: discard
+    # WHERE A RECORDING CARRIES ITS SOURCE PATHS: a stream's `paths` and a frame's `path`.
+    if s.node.kind == JObject:
+      for k, x in s.node:
+        text(k, false)
+        if f == "positions.json" and k == "paths" and x.kind == JArray:
+          for p in x:
+            if p.kind == JString: text(p.getStr, true) else: walk(p)
+        elif f == "calltrace.json" and k == "frame" and x.kind == JArray:
+          for fr in x:
+            if fr.kind != JObject:
+              walk(fr)
+              continue
+            for fk, fv in fr:
+              text(fk, false)
+              if fk == "path" and fv.kind == JString: text(fv.getStr, true) else: walk(fv)
+        else: walk(x)
+    else: walk(s.node)
+    if plain > 0:
+      result.add (chain, rel, $plain & " private-path-shaped text(s) (first: " & firstShape & ")")
+    if groups.len > 0:
+      let why = excuseWhyNot(groups)
+      if why.len == 0: excused += groups.len
+      else:
+        result.add (chain, rel, $groups.len & " allow-listed upstream path(s) (first: " &
+          listedShape & ") are not excused here: " & why)

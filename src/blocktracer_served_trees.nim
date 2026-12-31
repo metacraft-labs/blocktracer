@@ -281,6 +281,19 @@ proc main(): int =
   var findings: seq[Finding]
   proc fail(check, chain, obj, what: string) =
     findings.add Finding(check: check, chain: chain, obj: obj, what: what)
+  var alreadyServed: seq[Finding]
+  let ownOrigin = live.len > 0 and sameFile(site, live)
+  proc failSide(check, chain, obj, what: string) =
+    ## A finding about a trace's side file. One the origin already serves, which the site
+    ## does not carry or carries with the same bytes, is reported beside the findings and
+    ## does not fail the check: refusing the upload would not take it away, and would stop
+    ## every later one (`publisher.ContainerScanReport`).
+    ## A site checked against itself (a deploy that is its own origin) serves nothing yet.
+    let kept = not ownOrigin and live.len > 0 and fileExists(live / obj) and
+      (not fileExists(site / obj) or
+       (try: readFile(site / obj) == readFile(live / obj) except CatchableError: false))
+    if kept: alreadyServed.add Finding(check: check, chain: chain, obj: obj, what: what)
+    else: fail(check, chain, obj, what)
 
   # The reviewed allow-list of drops.
   var allowed = initHashSet[string]()
@@ -302,6 +315,8 @@ proc main(): int =
   var livePointers: seq[string]
   var factsFiles = initOrderedTable[string, string]()   # rel d/<chain>/tx/<shard>/<name>.json -> first root
   var traceCtDirs = initOrderedSet[string]()            # t/** dirs holding a trace.ct
+  var unknownTraceFiles = initOrderedSet[string]()      # t/** files of no known kind
+  var sideFileDirs = initOrderedTable[string, seq[string]]()  # t/** dir holding a side file -> roots
   let started = getMonoTime()
   for r in roots:
     for p in walkDirRec(r, relative = true):
@@ -318,6 +333,10 @@ proc main(): int =
         traceDirs.mgetOrPut(d, @[]).add r
       elif rel.startsWith("t/") and rel.endsWith("/trace.ct"):
         traceCtDirs.incl rel[0 ..< rel.len - "/trace.ct".len]
+      if rel.startsWith("t/") and traceFileKind(rel) == tfUnknown: unknownTraceFiles.incl rel
+      elif rel.startsWith("t/") and rel.extractFilename in TraceJsonFiles:
+        let d = rel.parentDir.replace('\\', '/')
+        if r notin sideFileDirs.getOrDefault(d): sideFileDirs.mgetOrPut(d, @[]).add r
       if rel.startsWith("d/") and rel.endsWith(".json") and rel notin factsFiles:
         let parts = rel.split('/')
         if parts.len == 5 and parts[2] == "tx": factsFiles[rel] = r
@@ -652,6 +671,16 @@ proc main(): int =
       if txWithheld.len > 0:
         for x in txWithheldTraceFindings(d, m, servedObject, txWithheldReason(tx, txWithheld)):
           fail("withheld-trace", chain, x.obj, x.what)
+        for x in txWithheldListingFindings(d, recorderOwnPath(recorderId, tx), servedObject,
+                                           txWithheldReason(tx, txWithheld)):
+          failSide("withheld-trace", chain, x.obj, x.what)
+      elif not factsWithholding(txObj).withholds:
+        # …AND, where only some of its classes are withheld, nothing of one of those. Where
+        # the facts withhold the transaction, `executedClassFindings` judges more strictly.
+        for x in classWithheldTraceFindings(d, recorderOwnPath(recorderId, tx), servedObject,
+                                            subject.classOfAddress, subject.shown,
+                                            subject.withheld):
+          failSide("withheld-class", chain, x.obj, x.what)
       if decisionError.len > 0 or decision.error.len > 0:
         fail("container", chain, crel, "the current decision of chain '" & chain &
           "' for its classes cannot be formed: " &
@@ -1059,6 +1088,30 @@ proc main(): int =
           fail("private-path", x.chain, x.obj, x.what)
   factsPrivatePathFindings()
 
+  # ── NO PRIVATE PATH BESIDE A CONTAINER (`sideFilePrivatePathFindings`), whatever the
+  # chain: every manifest, position stream, call trace and instruction listing of either tree, each
+  # tree's own copy, a directory without a manifest included.
+  proc sideFilePathFindings() =
+    # A FILE OF NO KNOWN KIND is refused by name (`served_facts_rules.TraceFileKind`).
+    for rel in unknownTraceFiles: failSide("trace-file", "", rel, unknownTraceFile)
+    for d, rs in sideFileDirs:
+      let m = readJsonAt(roots, d / "manifest.json")
+      let chain = (if m != nil and m.kind == JObject: m{"chain"}.getStr else: "")
+      let whyNotHere = proc (groups: seq[seq[string]]): string = excuseWhyNot(chain, m, groups)
+      var seen = initHashSet[string]()
+      for r in rs:
+        let root = r
+        let own = proc (rel: string): tuple[present: bool, node: JsonNode] =
+          if fileExists(root / rel): (true, readJsonAt([root], rel)) else: (false, nil)
+        if m == nil:
+          for f in TraceJsonFiles:
+            if f != "manifest.json" and fileExists(root / d / f) and
+               not seen.containsOrIncl(d & "/" & f):
+              failSide("trace-file", chain, d & "/" & f, "no manifest beside it ties it to a trace")
+        for x in sideFilePrivatePathFindings(chain, d, own, privatePaths, allow, whyNotHere, excused):
+          if not seen.containsOrIncl(x.obj & "\0" & x.what): failSide("private-path", chain, x.obj, x.what)
+  sideFilePathFindings()
+
   stats["excused"] = %excused
   stats["objects"] = %objects
   stats["peakRssKiB"] = %vmHwmKiB()
@@ -1075,7 +1128,10 @@ proc main(): int =
   findings.sort(proc (a, b: Finding): int = cmp(a.chain & a.obj & a.what, b.chain & b.obj & b.what))
   for f in findings:
     fs.add %*{"check": f.check, "chain": f.chain, "object": f.obj, "what": f.what}
-  echo $(%*{"findings": fs, "stats": stats, "containers": perContainer,
+  var already = newJArray()
+  for f in alreadyServed:
+    already.add %*{"check": f.check, "chain": f.chain, "object": f.obj, "what": f.what}
+  echo $(%*{"findings": fs, "alreadyServed": already, "stats": stats, "containers": perContainer,
             "servedContainers": served,
             "privatePathPatternsSha256": privatePaths.digest,
             "privatePathAllowlistSha256": allow.digest})

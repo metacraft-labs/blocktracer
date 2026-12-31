@@ -324,17 +324,32 @@ type
     pagesGuarded*: seq[string]     ## …and those skipped because the stored one is newer
     listedPrefixes*: seq[string]   ## the prefixes the store was listed under (§2.5)
     confirmed*: int                ## keys the post-upload listing compared before the flip
+    sideFilesAlreadyServed*: seq[string] ## findings about objects beside a container that the
+                                   ## origin served before this run, unchanged by it. The run
+                                   ## goes on; each needs a person (`ContainerScanReport`)
     pointersWithdrawn*: seq[string] ## served source pointers of classes this generation
                                     ## does not judge, withdrawn because the current
                                     ## source-display list no longer admits their bundle
 
+  ServedObjectFinding* = tuple[obj, what: string]
+    ## A finding about the object `obj` (a tree-relative key).
+
+  ContainerScanReport* = object
+    ## What a container scan found.
+    findings*: seq[string]  ## each refuses the run
+    alreadyServed*: seq[ServedObjectFinding]
+      ## findings about objects beside a container that the origin already serves and the
+      ## run would leave as they are. Refusing the run would not take such an object away,
+      ## and would stop every later publish of the chain with it: it is reported by name,
+      ## the run goes on, and the run never writes that object itself.
+
   ContainerScanner* = proc (store: ObjectStore, treeDir: string,
                             servedKeys: seq[string],
-                            fromStore: HashSet[string]): seq[string] {.closure.}
+                            fromStore: HashSet[string]): ContainerScanReport {.closure.}
     ## The container scan run IN THIS PROCESS, once per run and before the run writes
     ## anything (`assertRunScanned`): every finding over the keys `servedKeys` of
     ## `treeDir` that a publish into `store` serves (its containers, and the trace
-    ## directories it writes into), `[]` when they pass
+    ## directories it writes into), none when they pass
     ## (`verify/publish_scan.publishContainerScanner`). `fromStore` names the tree keys
     ## the origin already holds and the run leaves in place (`storedCopiesKept`): the
     ## scan reads those from the store, since the stored copy is what stays served. A
@@ -2091,7 +2106,8 @@ proc storedCopiesKept*(store: ObjectStore, servedKeys: seq[string],
 
 proc runScanFindings*(store: ObjectStore, treeDir: string, chains: seq[string],
                       opts: PublishOptions): tuple[subject: string, findings: seq[string],
-                                                   stored: StoredBytes] =
+                                                   stored: StoredBytes,
+                                                   alarms: seq[ServedObjectFinding]] =
   ## THE RUN'S CONTAINER SCAN (see above): every finding over the keys a publish of
   ## `chains` from `treeDir` serves (`servedKeysOfRun`), from the in-process scanner
   ## when one is set (a verdict, when given too, is checked in addition) and otherwise
@@ -2127,18 +2143,25 @@ proc runScanFindings*(store: ObjectStore, treeDir: string, chains: seq[string],
   result.stored = conflicts.stored
   if opts.containerScanner != nil:
     let fromStore = storedCopiesKept(store, served, opts)
-    result.findings.add opts.containerScanner(store, treeDir, served, fromStore)
+    let scan = opts.containerScanner(store, treeDir, served, fromStore)
+    result.findings.add scan.findings
+    result.alarms = scan.alreadyServed
     if opts.containerScanVerdict.len > 0:
       result.findings.add containerScanFindings(treeDir, generations, containers, opts)
   else:
     result.findings.add containerScanFindings(treeDir, generations, containers, opts)
 
 proc assertRunScanned*(store: ObjectStore, treeDir: string, chains: seq[string],
-                       opts: PublishOptions): StoredBytes {.discardable.} =
+                       opts: PublishOptions): tuple[stored: StoredBytes,
+                                                     alarms: seq[ServedObjectFinding]] {.discardable.} =
   ## Refuse the run, before it writes anything, unless its container scan passes
-  ## (`runScanFindings`). Returns the stored containers it read, for the cycle.
-  let (subject, findings, stored) = runScanFindings(store, treeDir, chains, opts)
-  result = stored
+  ## (`runScanFindings`). Returns the stored containers it read, for the cycle, and what it
+  ## found in objects the origin already serves. Those are written to stderr here, so a run
+  ## that fails later has named them too.
+  let (subject, findings, stored, alarms) = runScanFindings(store, treeDir, chains, opts)
+  result = (stored, alarms)
+  for a in alarms: stderr.writeLine "ALARM: already served, not written again: " &
+    a.obj & ": " & a.what
   if findings.len > 0:
     raise newException(PublishError, "the container scan has not passed for " & subject &
       ", so nothing is published or switched: " & findings.join("; "))
@@ -3038,11 +3061,13 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   let treeDir = snapshotTree(treeDir)
   defer: removeDir treeDir
   assertCandidatesStateTheRule(store, treeDir, @[chain])
-  let prefetched = assertRunScanned(store, treeDir, @[chain], opts)
+  let (prefetched, alarms) = assertRunScanned(store, treeDir, @[chain], opts)
   assertNoPointerWithoutSwitch(treeDir, @[chain])
   if opts.afterScan != nil: opts.afterScan()
   var done = initHashSet[string]()
-  publishChainCycle(store, treeDir, chain, opts, done, prefetched)
+  for a in alarms: done.incl a.obj   # never uploaded, also when the origin loses it meanwhile
+  result = publishChainCycle(store, treeDir, chain, opts, done, prefetched)
+  for a in alarms: result.sideFilesAlreadyServed.add a.obj & ": " & a.what
 
 # ---------------------------------------------------------------------------
 # The global-pointer guard (§2.2a), and the bug it exists for.
@@ -3220,7 +3245,8 @@ proc publishReport*(results: openArray[PublishResult]): JsonNode =
                   "pointerFlipped": r.pointerFlipped, "haltedBeforePointer": r.haltedBeforePointer,
                   "traceRecordsSuperseded": r.traceRecordsSuperseded,
                   "traceRecordsKept": r.traceRecordsKept,
-                  "traceRecordsUncompared": r.traceRecordsUncompared}
+                  "traceRecordsUncompared": r.traceRecordsUncompared,
+                  "sideFilesAlreadyServed": r.sideFilesAlreadyServed}
   %*{"report": "blocktracer-publish", "version": 1, "chains": chains}
 
 proc publishTree*(store: ObjectStore, treeDir: string,
@@ -3269,9 +3295,10 @@ proc publishTree*(store: ObjectStore, treeDir: string,
   # to run inside each chain's cycle just before its switch, so a chain whose tree has
   # no `current.json`, a `haltBeforePointer` run and every site-level object an earlier
   # cycle settled went up unscanned.
-  let prefetched = assertRunScanned(store, treeDir, chains, opts)
+  let (prefetched, alarms) = assertRunScanned(store, treeDir, chains, opts)
   if opts.afterScan != nil: opts.afterScan()
   var done = initHashSet[string]()
+  for a in alarms: done.incl a.obj   # never uploaded, also when the origin loses it meanwhile
   for chain in chains:
     if opts.takeLease and not acquireLease(store, chain, opts.writer):
       raise newException(PublishError,
@@ -3280,6 +3307,9 @@ proc publishTree*(store: ObjectStore, treeDir: string,
       let t0 = epochTime()
       if opts.progress: stderr.writeLine "chain ", chain, ": publishing"
       result.add publishChainCycle(store, treeDir, chain, opts, done, prefetched)
+      # The run's, not one chain's: the first chain's result carries them.
+      if result.len == 1:
+        for a in alarms: result[0].sideFilesAlreadyServed.add a.obj & ": " & a.what
       if opts.progress:
         stderr.writeLine "chain ", chain, ": done in ", formatFloat(epochTime() - t0,
           ffDecimal, 1), " s — ", result[^1].contentUploaded.len, " uploaded, ",

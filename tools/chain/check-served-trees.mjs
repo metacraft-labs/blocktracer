@@ -71,6 +71,10 @@
 //     resolve the class to that release with no other contract positioned, and
 //     never for a class the current decision withholds. The helper reads that file
 //     too, and refuses the run when it is missing or malformed.
+//     The manifest, position stream, call trace and instruction listing beside a container
+//     are matched too, and a file of any other kind in a trace directory fails by name; a listed path is excused there only as a stream's `paths` entry or a frame's
+//     `path`, under the same conditions. One of these files that the origin already
+//     serves and the upload leaves as it is is named as an ALARM and does not fail the check.
 //  4. THE TRACES AND THE FACTS (the same helper): every trace directory holds a
 //     manifest stating a chain and a tx that derive a key and naming a container the
 //     directory holds; every facts object sits at the path its tx derives
@@ -659,6 +663,11 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
       }
       for (const f of treeFindings) fail(f.chain, findingText(f));
       if (r.status === 1 && out.findings.length === 0) fail('', 'the tree check failed and named no finding');
+      // Side files the origin already serves and this upload leaves as they are: named, and
+      // not a reason to refuse (the refusal would not take them away).
+      for (const f of out.alreadyServed ?? []) {
+        console.error(`check-served-trees: ALARM, already served and left as it is: ${f.chain}: ${findingText(f)}`);
+      }
       stats = out.stats;
       judged = out;
     }

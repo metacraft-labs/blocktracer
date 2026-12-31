@@ -27,7 +27,7 @@ const ContainerScanVersion* = "container-scan/8"
   ## excusable rather than reported outright. `/8`: an excusable text carries EVERY
   ## allow-list entry that lists it (`excuseGroups`), not only the first.
 
-const ServedTreesVersion* = "served-trees/9"
+const ServedTreesVersion* = "served-trees/10"
   ## /8: above both lines it joins, so no verdict cached by either is reused: the
   ## private-path checks (/7) and the per-transaction withholding (/4 on its own line).
   ## A transaction the served generation withholds is judged with every class
@@ -35,6 +35,8 @@ const ServedTreesVersion* = "served-trees/9"
   ## /9: a text listed by several entries is excused by any one whose class the served
   ## facts resolve (`chooseExcusing`), all other conditions holding for every chosen
   ## entry; the verdict's `excuse` is per text.
+  ## /10: a trace's position stream, call trace and instruction listing are judged too, by
+  ## the private-path patterns and by the decision for each class (`alreadyServed`).
 const TraceFormatSrc* {.strdefine.} = ""
   ## The pinned library's source path the build was handed (its store path names
   ## its content), part of the checker version.

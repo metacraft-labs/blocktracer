@@ -366,6 +366,10 @@ proc main() =
       if r.traceRecordsUncompared > 0:
         echo "  trace records uncompared: ", r.traceRecordsUncompared,
           " kept as stored (no MD5 ETag to compare with)"
+      if r.sideFilesAlreadyServed.len > 0:
+        echo "  ALREADY SERVED, REFUSED : ", r.sideFilesAlreadyServed.len,
+          " finding(s) on objects served before this run, which it did not write"
+        for k in r.sideFilesAlreadyServed: echo "    ! ", k
       if r.determinismIncidents.len > 0:
         incidents += r.determinismIncidents.len
         echo "  DETERMINISM INCIDENTS   : ", r.determinismIncidents.len

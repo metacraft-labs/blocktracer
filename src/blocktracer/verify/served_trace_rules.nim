@@ -9,9 +9,16 @@
 ##   txstate's `sourceWithheld` in the generation the chain will serve; where the
 ##   source-display rule judges the chain, a txstate that states nothing withholds too).
 ##   Its manifest recommends no source bundle and claims no `execution.sourceLevel`, no
-##   `positions.json` is served beside its container, and no frame of its
+##   `positions.json` is served beside its container, no frame of its
 ##   `calltrace.json` carries a name, path, line or arguments from debug information
-##   (`source_display.frameFromDebug`). `txWithheldTraceFindings`.
+##   (`source_display.frameFromDebug`), and its `instructions.json` places nothing in
+##   source; a call trace or listing that does not parse fails. `txWithheldTraceFindings`,
+##   `txWithheldListingFindings`.
+## * THE CURRENT DECISION WITHHOLDS SOME OF ITS CLASSES, and not the transaction: no call
+##   frame and no positioned step of such a class, or of a class that nothing states,
+##   carries debug information, no path is named that a shown class does not use, and the
+##   listing places nothing in source. `classWithheldTraceFindings`. Where the facts
+##   withhold the transaction too, their rule (below) is the stricter one and judges alone.
 ## * ITS SERVED FACTS WITHHOLD IT (`native.replay.sourceWithheld`, or any
 ##   `native.replay.artifacts[].bindingRefusal`). The facts claim no source level and
 ##   name no source path; its manifests name no source bundle and claim no
@@ -30,7 +37,7 @@
 ##
 ## JSON only: this module does not import the container decoder.
 
-import std/[json, strutils]
+import std/[json, sets, strutils, tables]
 import ../chain/source_display
 
 type
@@ -88,6 +95,18 @@ proc txWithheldReason*(tx, reason: string): string =
   "transaction " & tx & " is withheld by the generation the chain will serve (" &
     reason & ")"
 
+proc listingInSource(j: JsonNode, own: string): tuple[path: bool, keys: seq[string]] =
+  ## What an instruction listing places in source: whether its `path` is another one than
+  ## `own`, the recorder's own path for the transaction ("" when it writes none), and the
+  ## key path of every other source-placing member it sets.
+  var keys: seq[string]
+  deepKeysSet(j, SourceKeys, "", keys)
+  for k in keys:
+    if k == "path":
+      let p = j{"path"}
+      result.path = p == nil or p.kind != JString or own.len == 0 or p.getStr.toLowerAscii != own
+    else: result.keys.add k
+
 proc txWithheldTraceFindings*(dir: string, manifest: JsonNode, read: ServedObjectRead,
                               why: string): seq[RuleFinding] =
   ## The objects of trace directory `dir` (its manifest `manifest`) of a transaction the
@@ -111,6 +130,146 @@ proc txWithheldTraceFindings*(dir: string, manifest: JsonNode, read: ServedObjec
     if fromDebug > 0:
       result.add (dir & "/calltrace.json", why & " and " & $fromDebug &
         " call frame(s) carry debug information")
+
+proc listingFindings(acc: var seq[RuleFinding], dir, own: string, read: ServedObjectRead,
+                     why: string) =
+  ## The instruction listing of `dir`, where nothing of the transaction, or of one of its
+  ## classes, may be shown in source.
+  let at = dir & "/instructions.json"
+  let ins = read(at)
+  if not ins.present: return
+  if ins.node == nil or ins.node.kind != JObject:
+    acc.add (at, why & " and this file does not parse as a JSON object, so what it shows " &
+      "cannot be read")
+    return
+  let placed = listingInSource(ins.node, own)
+  if placed.path:
+    acc.add (at, why & " and this listing names a path other than the transaction's own " &
+      "instruction path")
+  if placed.keys.len > 0:
+    acc.add (at, why & " and this listing places " & $placed.keys.len & " item(s) in source")
+
+proc frameExtras(f: JsonNode): bool =
+  ## Whether a call frame carries what `frameFromDebug` does not look at: it is no object,
+  ## or sets a source-placing member other than its own `path` and `line`.
+  if f.kind != JObject: return true
+  var keys: seq[string]
+  deepKeysSet(f, SourceKeys, "", keys)
+  for k in keys:
+    if k notin ["path", "line"]: return true
+
+proc besideFrames(cf: JsonNode): int =
+  ## How many source-placing members a call trace sets outside its frames.
+  for k, v in cf:
+    if k == "frame": continue
+    var keys: seq[string]
+    deepKeysSet(%*{k: v}, SourceKeys, "", keys)
+    result += keys.len
+
+proc txWithheldListingFindings*(dir, own: string, read: ServedObjectRead,
+                                why: string): seq[RuleFinding] =
+  ## The further rules for the same transaction (`why`): a call
+  ## trace or instruction listing that does not parse as an object, a listing that places
+  ## anything in source, and a call trace that does so by another member than a frame's
+  ## `path` or `line`. The listing's own `path` is `own`, the recorder's own path for the
+  ## transaction ("" for a recorder this check does not know: every path fails).
+  result.listingFindings(dir, own, read, why)
+  let at = dir & "/calltrace.json"
+  let cf = read(at)
+  if not cf.present: return
+  if cf.node == nil or cf.node.kind != JObject:
+    result.add (at, why & " and this file does not parse as a JSON object, so what it shows " &
+      "cannot be read")
+    return
+  var extra = besideFrames(cf.node)
+  let frames = cf.node{"frame"}
+  if frames != nil and frames.kind == JArray:
+    for f in frames:
+      if frameExtras(f): inc extra
+  if extra > 0:
+    result.add (at, why & " and " & $extra & " part(s) of this call trace name source in " &
+      "another member than a frame's path or line")
+
+# ── The current decision withholds some of its classes ───────────────────────────
+
+proc classWithheldTraceFindings*(dir, own: string, read: ServedObjectRead,
+                                 classOfAddress: Table[string, string],
+                                 shown, withheld: HashSet[string]): seq[RuleFinding] =
+  ## The side files of trace directory `dir`, of a transaction that ran the classes `shown`
+  ## and `withheld` (the current decision for each) at the addresses `classOfAddress`, and
+  ## whose recorder's own path is `own`. Unless every class is shown, a frame or a step that
+  ## ran in another class than a shown one, or in a class that no recorded address states,
+  ## carries nothing from debug information; the position stream names no path that no step
+  ## of a shown class uses; and the listing places nothing in source. A transaction for which
+  ## no class is stated shows nothing.
+  if withheld.len == 0 and shown.len > 0: return
+  let why = "a class of this transaction is not shown in source by the current decision"
+  result.listingFindings(dir, own, read, why)
+  let cfAt = dir & "/calltrace.json"
+  let cf = read(cfAt)
+  var spans: seq[FrameSpan]
+  if cf.present:
+    if cf.node == nil or cf.node.kind != JObject:
+      result.add (cfAt, why & " and this file does not parse as a JSON object, so what it " &
+        "shows cannot be read")
+    else:
+      var unbound = besideFrames(cf.node)
+      let frames = cf.node{"frame"}
+      if frames != nil and frames.kind == JArray:
+        for f in frames:
+          if f.kind != JObject:
+            inc unbound
+            continue
+          let e = f{"endStep"}
+          spans.add FrameSpan(step: f{"step"}.getInt(0),
+            endStep: (if e != nil and e.kind == JInt: e.getInt else: -1),
+            depth: f{"depth"}.getInt(0), address: f{"contractAddress"}.getStr)
+          if (frameFromDebug(f{"name"}, f{"path"}, f{"line"}, f{"args"}) or frameExtras(f)) and
+             classOfAddress.getOrDefault(f{"contractAddress"}.getStr.toLowerAscii) notin shown:
+            inc unbound
+      if unbound > 0:
+        result.add (cfAt, $unbound & " call frame(s) or member(s) carry debug information " &
+          "of a class that the current decision shows at the bytecode level")
+  let posAt = dir & "/positions.json"
+  let pos = read(posAt)
+  if not pos.present: return
+  if pos.node == nil or pos.node.kind != JObject:
+    result.add (posAt, why & " and this file does not parse as a JSON object, so what it " &
+      "positions cannot be read")
+    return
+  # A step is positioned when ANY of the three columns states something for it.
+  var columns: array[3, seq[JsonNode]]
+  for c, name in ["pathId", "line", "column"]:
+    let n = pos.node{name}
+    if n == nil or n.kind == JNull: continue
+    if n.kind != JArray:
+      result.add (posAt, why & " and this stream's " & name & " is not a list, so what it " &
+        "positions cannot be read")
+      return
+    columns[c] = n.getElems
+  let steps = max(columns[0].len, max(columns[1].len, columns[2].len))
+  let stepClass = stepClasses(spans, steps, classOfAddress)
+  var unbound = 0
+  var used = initHashSet[int]()
+  for i in 0 ..< steps:
+    let isShown = stepClass[i] in shown
+    for col in columns:
+      if i < col.len and col[i].kind != JNull and not isShown:
+        inc unbound
+        break
+    if isShown and i < columns[0].len and columns[0][i].kind == JInt: used.incl columns[0][i].getInt
+  if unbound > 0:
+    result.add (posAt, $unbound & " step(s) of a class that the current decision shows at " &
+      "the bytecode level are positioned in source")
+  var unused = 0
+  let paths = pos.node{"paths"}
+  if paths != nil and paths.kind notin {JNull, JArray}: unused = 1
+  elif paths != nil and paths.kind == JArray:
+    for i in 0 ..< paths.len:
+      if i notin used: inc unused
+  if unused > 0:
+    result.add (posAt, why & " and this stream names " & $unused & " path(s) that no step of " &
+      "a shown class uses")
 
 # ── The served facts withhold the transaction ─────────────────────────────────────
 
