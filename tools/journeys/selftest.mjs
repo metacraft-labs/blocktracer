@@ -368,7 +368,8 @@ const ARMS = [
       " the exporter wrote, which is the defect stated as an equality. Same" +
       " shape as arm O's CONTROL, per region instead of over the union.",
     file: join(CLIENT, "hydrate", "session_project.nim"),
-    find: `  result.calltrace = projectCalltrace(s.calltrace, base.traceContentHash)`,
+    find: `  result.calltrace = projectCalltrace(s.calltrace, base.traceContentHash,
+                                      s.frameGate)`,
     replace: `  result.calltrace = CallTracePane(costLabel: "ACIR")`,
     journey: "a-jump-moves-the-position",
     assertion: "REAL: the CALL TRACE is the engine's answer, not the row set the export shipped",
@@ -418,9 +419,9 @@ const ARMS = [
       " same repair arm M's reading forced on the real assertion one screen down.",
     file: join(CLIENT, "hydrate", "session_project.nim"),
     find: `  for line in vm.visibleLines.val:
-    result.frames.add CallFrame(`,
+    var fn = line.name`,
     replace: `  for line in vm.visibleLines.val[0 ..< 0]:
-    result.frames.add CallFrame(`,
+    var fn = line.name`,
     journey: "a-jump-moves-the-position",
     assertion: "CONTROL: the navigation rows are the engine's, not the export's",
   },
@@ -1777,7 +1778,8 @@ const ARMS = [
       " live join declines to use it. That is exactly the shape the defect had" +
       " \u2014 nothing missing, nothing broken, one pane silent about where it is.",
     file: join(CLIENT, "hydrate", "session_project.nim"),
-    find: "      if holdsListing and positionDocumentIndex(paths, position.file) < 0:",
+    find: `      if holdsListing and (not stopShown or
+                           positionDocumentIndex(paths, file) < 0):`,
     replace: "      if false:  # MUTATED: an unresolvable position falls back to nothing",
     journey: "a-partly-positioned-recording-says-where-it-is",
     assertion: "LIVE: the pane marks the row the session is standing on",

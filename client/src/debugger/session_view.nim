@@ -40,6 +40,8 @@
 import std/strutils
 import ./source_highlight
 export source_highlight
+import ./live_frame_gate
+export live_frame_gate
 
 # ---------------------------------------------------------------------------
 # Phases — Page-Descriptions §8: "Loading is phased and honest — fetching,
@@ -1621,6 +1623,10 @@ type
     timeCoordinate*: int      ## the `?t=` the URL asked for; 0 when absent
     containerPath*: string    ## the published container, for the download action
     containerBytes*: int
+    liveFrameGate*: LiveFrameGate
+      ## Which steps ran in a class whose source may be shown, for the call trace
+      ## the replay engine draws after hydration (`live_frame_gate`). The page
+      ## carries it in the source island; the served call trace is already gated.
     traceContentHash*: string
       ## `traceContentHash` of the artifact this page currently recommends
       ## (Trace-Artifacts.md §2.8), algorithm tag and all.
@@ -2027,3 +2033,11 @@ const Copyable* = "copyable"
 
 func joinLanguages*(v: DebugSessionView): string =
   v.languages.join(", ")
+
+proc hideSharedPanes*(v: var DebugSessionView) =
+  ## The State and Event Log panes of a gated page (`mountsSharedPanes` is
+  ## false): one sentence each, `HiddenSharedPaneNote`, instead of the engine's
+  ## values and events. The call trace is not touched; its rows are gated one by
+  ## one (`gateLiveFrame`).
+  v.state = StatePane(note: HiddenSharedPaneNote)
+  v.eventLog = EventLogPane(note: HiddenSharedPaneNote)

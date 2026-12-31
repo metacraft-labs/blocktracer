@@ -126,7 +126,7 @@ preview-live: export-hydrated replay-engine
 
 # Run the client suites: the static-export round trip, BlockTracer's own
 # ViewModel layer (M12), and the debug route (M8a/M8b).
-test: prepare-recordings test-email-shield test-island-escape test-reserved-attr test-reserved-word-panes test-ct-components-css test-export test-render-pack test-index-layers test-viewmodels test-debug-route test-entry-state test-hydration-tag test-explorer-breadth test-chain-provenance test-chain-reach test-capability-tour test-instruction-listing test-selection-detail test-noir-frame-folding test-frame-identity-jump test-chain-origins test-address-history test-address-segment-names test-solana-staging test-searchboot
+test: prepare-recordings test-email-shield test-island-escape test-reserved-attr test-reserved-word-panes test-ct-components-css test-export test-render-pack test-index-layers test-viewmodels test-debug-route test-entry-state test-hydration-tag test-explorer-breadth test-chain-provenance test-chain-reach test-capability-tour test-instruction-listing test-live-frame-gate test-selection-detail test-noir-frame-folding test-frame-identity-jump test-chain-origins test-address-history test-address-segment-names test-solana-staging test-searchboot
 
 # The browser's half of search, run without a browser: `nim js -r`, which is how
 # `searchboot.nim` can be tested at all. Its `importjs` boundary procs make the
@@ -303,6 +303,14 @@ test-capability-tour: prepare-recordings
 # whole listing rather than the served window.
 test-instruction-listing: prepare-recordings
     {{rq}} nim c -r --mm:orc --hints:off tests/test_instruction_listing.nim
+
+# tests/test_live_frame_gate.nim — the call trace the replay engine draws after
+# hydration shows no function name, file or line for a class whose source the
+# served page withholds. The committed capture is ingested and served by the real
+# producers, the gate is read back out of the served HTML, and it is applied to the
+# rows the pinned engine reports for that capture.
+test-live-frame-gate: prepare-recordings
+    {{rq}} nim c -r --mm:orc --hints:off tests/test_live_frame_gate.nim
 
 # The hydration bundle's <script> is EMITTED when one is declared. Compiled
 # WITH -d:hydrationBundle on purpose: every other suite compiles without it and

@@ -111,6 +111,78 @@ suite "the source island never carries a raw <":
       check j["reason"].getStr == payload
       check j["documents"][0]["path"].getStr == "d/" & payload & ".nr"
 
+  proc stringFree(n: JsonNode): bool =
+    ## Whether `n` holds only booleans, integers, arrays and objects (object keys
+    ## aside): no string and no other scalar anywhere in it.
+    if n == nil: return false
+    case n.kind
+    of JBool, JInt: result = true
+    of JArray:
+      result = true
+      for e in n:
+        if not stringFree(e): return false
+    of JObject:
+      result = true
+      for _, v in n:
+        if not stringFree(v): return false
+    else: result = false
+
+  proc randomGate(r: var Rand): LiveFrameGate =
+    ## A gate as the server may write one: ungated, or gated with well-formed step
+    ## ranges, starting at 0, at small or at large step numbers, some empty and
+    ## some adjacent to the one before.
+    result.gated = r.rand(0 .. 3) > 0
+    if not result.gated: return
+    var at = [0, 1, 7, 1 shl 20, int(high(int32)), 1 shl 40][r.rand(0 .. 5)]
+    for _ in 0 ..< r.rand(0 .. 6):
+      let lo = at + (if r.rand(0 .. 1) == 0: 0 else: r.rand(1 .. 1000))
+      let hi = lo + [0, 1, r.rand(2 .. 1000), 1 shl 30][r.rand(0 .. 3)]
+      result.shown.add (lo: lo, hi: hi)
+      at = hi
+
+  test "the frame gate travels inside the island and round-trips":
+    # THE GATE CARRIES NO TEXT. It is booleans and step numbers only, so no
+    # chain-controlled string, a class name included, can reach the island
+    # through it, and the island's escaping is never asked to cover the gate.
+    let fixed = @[LiveFrameGate(), LiveFrameGate(gated: true),
+                  LiveFrameGate(gated: true, shown: @[(lo: 0, hi: 0)]),
+                  LiveFrameGate(gated: true, shown: @[(lo: 0, hi: 1), (lo: 1, hi: 4)])]
+    for g in fixed:
+      check stringFree(g.toJson)
+    echo "  frame gate property seed: ", Seed
+    var r = initRand(Seed)
+    let p = pool()
+    var failures = 0
+    for i in 0 ..< 400:
+      let gate = randomGate(r)
+      let pane = hostilePane(r, p)
+      let island = encodeSourceIsland(pane, gate)
+      var bad: seq[string]
+      if not stringFree(gate.toJson): bad.add "the gate holds a string"
+      bad.add islandInvariantBreaks(island)
+      bad.add violations(island)
+      try:
+        let j = parseJson(island)
+        let carried = j{"frameGate"}
+        if carried == nil:
+          bad.add "the island carries no frameGate"
+        else:
+          if not stringFree(carried): bad.add "the carried gate holds a string"
+          let back = liveFrameGateFromJson(carried)
+          if back.toJson != gate.toJson: bad.add "the gate differs: " & $carried
+          if back != gate: bad.add "the gate's fields differ"
+        if j["reason"].getStr != pane.reason: bad.add "reason differs"
+        if j["coverageNote"].getStr != pane.coverageNote: bad.add "coverageNote differs"
+        for k, d in pane.documents:
+          if j["documents"][k]["path"].getStr != d.path: bad.add "path differs"
+          if j["documents"][k]["text"].getStr != documentText(d): bad.add "text differs"
+      except CatchableError as e:
+        bad.add "does not parse: " & e.msg
+      if bad.len > 0:
+        inc failures
+        if failures <= 5: echo "  iteration ", i, ": ", bad.join("; ")
+    check failures == 0
+
 suite "the sitemap: every <loc> is XML-escaped, every route segment is in the alphabet":
   const Domain = "https://blocktracer.org"
 

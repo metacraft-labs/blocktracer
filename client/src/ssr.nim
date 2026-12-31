@@ -148,6 +148,9 @@ proc debugSessionFor*(r: DataRoot, info: ChainInfo, hash: string): DebugSessionV
   if t.languages.len > 0:
     result.languages = t.languages
   result.reconstructed = t.reconstructed
+  # The engine's call trace is drawn from the container, so the page carries the
+  # class decision for it (`live_frame_gate`), from the same `gateTraceView`.
+  result.liveFrameGate = t.liveFrameGate
   if t.truncated:
     result.integrity = siTruncated
     result.integrityDetail =

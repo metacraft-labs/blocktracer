@@ -24,6 +24,8 @@ import std/[json, sequtils, strutils, tables]
 import ../contract/sha256
 import std/sha1
 import ../contract/[shards, identifier_encoding, trace_record]
+import ./frame_names
+export frame_names
 
 const sourceDisplayJson = staticRead("../../../tools/chain/source-display.json")
 
@@ -166,6 +168,14 @@ proc readTable(): SourceDisplayTable =
     result.releases.add rel
 
 const SourceDisplayTableData = readTable()
+
+# `frame_names` spells the frame names again for the browser builds, which cannot
+# import this module. They are the table's, or nothing builds.
+static:
+  doAssert SourceDisplayTableData.frameNamesExact == @RecorderFrameNamesExact and
+    SourceDisplayTableData.frameNamesNumbered == @RecorderFrameNamesNumbered,
+    "src/blocktracer/chain/frame_names.nim and `recorderFrameNames` in " &
+    "tools/chain/source-display.json name different call frames"
 
 const SyntheticFixtureProvider* = SourceDisplayTableData.fixtureProvider
   ## The provider `demo/generator.nim` writes on the bundles of the synthetic demo
@@ -767,23 +777,6 @@ proc publishedBundleBinding*(bundle: JsonNode): ClassBinding =
 const SourceDecisionRule* = "class-decision@1"
   ## The value a generation's `summary.json` states as `sourceDecision` when its
   ## pointers were written under this rule (Static-Site-Architecture.md §2.1a).
-
-const BytecodeFrameName* = "<internal call>"
-  ## The label a call frame carries when its class may not be shown at source level:
-  ## the frame, its depth and its step range are the recording's own facts, and its
-  ## name, path and line came from debug information whose binding to the class is
-  ## not established. It is one of the table's `recorderFrameNames`.
-
-proc isRecorderFrameName*(name: string): bool =
-  ## Whether a call frame's name is one the judged recorders write themselves
-  ## (`recorderFrameNames` in `tools/chain/source-display.json`) rather than one taken
-  ## from a contract's debug information.
-  if name in SourceDisplayTableData.frameNamesExact: return true
-  for p in SourceDisplayTableData.frameNamesNumbered:
-    if name.len > p.len and name.startsWith(p) and
-       name[p.len .. ^1].allCharsInSet(Digits):
-      return true
-  false
 
 proc isRecorderRegisterName*(recorderId, name: string): bool =
   ## THE ONE DEFINITION of a recorder register (SEC-962): whether a variable or

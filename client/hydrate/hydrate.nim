@@ -98,6 +98,7 @@ import ./live_source
 import ./step_gate
 import ./session_project
 import ./session_watch
+import ./shared_mount
 
 # ---------------------------------------------------------------------------
 # The served page, as this bundle reads it
@@ -1255,7 +1256,8 @@ proc renderPanes(ui: Ui; view: DebugSessionView; latch: var PaneLatch;
               latch.eventLogCaption)
   else:
     writePane(ui.eventLog, panes.renderEventLog(view.eventLog),
-              view.eventLog.rows.len > 0, latch.eventLog)
+              view.eventLog.rows.len > 0 or
+                view.eventLog.note == HiddenSharedPaneNote, latch.eventLog)
   setControls(ui, view, km)
   # The selection panel, from the SAME `view` the panes were just drawn from.
   #
@@ -1586,6 +1588,7 @@ type
     service: BackendService
     session: LiveSession
     base: DebugSessionView   ## the served frame's non-engine facts
+    servedCalls: int         ## the call-trace rows the page was served with
     started: bool            ## the DAP handshake has been issued
     live: bool               ## the engine has answered and the panes are live
     sourceFilesGiven: int    ## files of the recording's source put in the VFS
@@ -1924,6 +1927,12 @@ proc routeSharedPanePresses(h: Hydration) =
 proc mountSharedPanes(h: Hydration; view: DebugSessionView) =
   ## Mount each of the three shared views the first time the projection has
   ## content for its pane — the condition `writePane` latches on.
+  ##
+  ## None of them on a page whose source-display decision gates the engine's
+  ## rows (`live_frame_gate.mountsSharedPanes`): they draw the engine's names,
+  ## files, lines and values directly. The page's own panes stay, written from
+  ## the gated projection.
+  if not mountsSharedPanes(h.session.frameGate): return
   let r = WebRenderer()
   h.routeSharedPanePresses()
   # Each row of the shared Call Trace and Event Log links to its §6.0a URL
@@ -1931,14 +1940,18 @@ proc mountSharedPanes(h: Hydration; view: DebugSessionView) =
   # it from the row's address. Open in a new tab, copy link and the status bar
   # are the browser's again; a plain click still seeks in place.
   let links = h.session.rowLinksFor(h.base.traceContentHash)
-  if not h.latch.calltrace.mounted and view.calltrace.frames.len > 0:
+  # Each builder is `nil` where the page's decision refuses the view
+  # (`shared_mount`), whatever the early return above decided.
+  let buildCalltrace =
+    calltraceViewBuilder[WebRenderer, idom.Element](r, h.session, links)
+  if not h.latch.calltrace.mounted and view.calltrace.frames.len > 0 and
+      buildCalltrace != nil:
     ensureContextMenuHost()
     h.ui.calltrace.innerHTML =
       panes.renderCallTrace(view.calltrace, ctpLiveShell).cstring
     let vm = h.session.calltrace
     mountInto(h.ui.calltrace, ("." & panes.CallTraceMountClass).cstring,
-      "calltrace", proc(): idom.Element =
-        renderCalltracePanel[WebRenderer, idom.Element](r, vm, links))
+      "calltrace", buildCalltrace)
     h.latch.calltrace.mounted = true
     h.latch.calltrace.latched = true
     h.latch.calltraceSelfCost.written =
@@ -1951,14 +1964,14 @@ proc mountSharedPanes(h: Hydration; view: DebugSessionView) =
         vm.setRowHeightPx(rowPx)
         vm.setViewport(v),
       changed = proc() = discard store.calltrace.lines.val)
-  if not h.latch.state.mounted and
+  let buildState = stateViewBuilder[WebRenderer, idom.Element](r, h.session)
+  if not h.latch.state.mounted and buildState != nil and
       (view.state.values.len > 0 or view.state.note.len > 0):
     ensureContextMenuHost()
     h.ui.state.innerHTML = panes.renderLiveShell().cstring
     let vm = h.session.state
     mountInto(h.ui.state, ("." & panes.LiveMountClass).cstring,
-      "state", proc(): idom.Element =
-        renderStatePanel[WebRenderer, idom.Element](r, vm))
+      "state", buildState)
     h.latch.state.mounted = true
     h.latch.state.latched = true
     let store = h.session.store
@@ -2008,15 +2021,16 @@ proc mountSharedPanes(h: Hydration; view: DebugSessionView) =
   # pane went blank. The rows are in the DOM, which is the only place that
   # knows, and `.evrow` is still there to count because this branch only runs
   # while the pane is unmounted.
-  if not h.latch.eventLog.mounted and
+  let buildEventLog =
+    eventLogViewBuilder[WebRenderer, idom.Element](r, h.session, links)
+  if not h.latch.eventLog.mounted and buildEventLog != nil and
       (view.eventLog.rows.len > 0 or
        (h.live and h.ui.eventLog.querySelectorAll(".evrow").len == 0)):
     ensureContextMenuHost()
     h.ui.eventLog.innerHTML = panes.renderLiveShell().cstring
     let vm = h.session.eventLog
     mountInto(h.ui.eventLog, ("." & panes.LiveMountClass).cstring,
-      "eventLog", proc(): idom.Element =
-        renderEventLogPanel[WebRenderer, idom.Element](r, vm, links))
+      "eventLog", buildEventLog)
     h.latch.eventLog.mounted = true
     h.latch.eventLog.latched = true
     h.measureMounted(h.ui.eventLog, ".eventLog-scroll-body", ".eventLog-row",
@@ -2427,8 +2441,9 @@ proc applyStop(h: Hydration; ticks: uint64; file: string; line: int) =
   # `aztec-testnet-frames/0x00689495…`, plus however long the main thread is
   # held in between (handling one 2.5 MB flow message held it 5–10 s there).
   # Composed first, whichever paint shows the position also publishes it.
-  h.pendingQuery = positionQuery(h.base.traceContentHash, int(ticks),
-    (if file.len > 0 and line > 0: "src:" & file & ":" & $line else: ""))
+  # The anchor only for a stop the page's source-display decision shows
+  # (`session_project.stopQuery`, the decision the source pane reads too).
+  h.pendingQuery = h.session.stopQuery(h.base.traceContentHash, ticks, file, line)
   h.session.applyPosition(ticks, file, line)
   h.renderAfterMove()
 
@@ -3486,6 +3501,10 @@ proc observePaneResize(pane: Element; cb: proc()) {.importjs: """
     }
   })(#, #)""".}
 
+const GatedCallDepth = 256
+  ## The call depth a gated page asks the engine for. Its own pane draws every depth
+  ## (`panes.MaxIndentDepth` only stops the indentation), so no frame is left out.
+
 proc measureViewports(h: Hydration) =
   ## THE PANES' SIZES ARE THE VIEWMODELS' INPUT (Viewport-Driven-Loading V3):
   ## the Call Trace and the Event Log ask the engine for the rows their pane
@@ -3493,6 +3512,11 @@ proc measureViewports(h: Hydration) =
   ## row's, depth columns from the indentation ladder this pane draws — and
   ## re-reported on every resize. An unmeasured pane asks for nothing, so a
   ## pane hidden in a collapsed region costs no request.
+  # A GATED PAGE KEEPS ITS OWN CALL TRACE FOR THE WHOLE SESSION (`shared_mount`), so
+  # nothing here ever scrolls it to another window. It asks for at least as many rows
+  # as the page was served, at any depth a recording reaches. A page served no call
+  # trace asks for what fits its pane.
+  let gated = not mountsSharedPanes(h.session.frameGate)
   proc report() =
     if h.stopped or not h.session.ready: return
     # A mounted pane is measured by `measureMounted`, from the shared view's
@@ -3502,10 +3526,13 @@ proc measureViewports(h: Hydration) =
       if h.latch.calltrace.mounted: 0
       else: paneRowsOf(h.ui.calltrace, cstring".ctrow")
     if calltraceRows > 0:
+      let calltraceRows = (if gated: max(calltraceRows, h.servedCalls)
+                           else: calltraceRows)
+      let depth = (if gated: GatedCallDepth else: panes.MaxIndentDepth + 1)
       let v = h.session.calltrace.viewport.val
       if v.rows != calltraceRows:
         h.session.calltrace.setViewport(
-          v.withRows(calltraceRows).withCols(panes.MaxIndentDepth + 1))
+          v.withRows(calltraceRows).withCols(depth))
     let eventRows =
       if h.latch.eventLog.mounted: 0
       else: paneRowsOf(h.ui.eventLog, cstring".evrow")
@@ -3867,6 +3894,7 @@ proc hydrate() =
   # the first paint would show one frame of buttons whose tooltips name no key.
   let prefs = localPreferenceStore()
   let h = Hydration(ui: ui, base: servedFrame(ui), landing: landing,
+                    servedCalls: ui.calltrace.querySelectorAll(".ctrow").len,
                     landingAnchor: servedLandingAnchor(root, landing),
                     prefs: prefs, keymap: keymapOf(prefs.load().keymap))
   # Restored BEFORE the engine is started, so the first live render already
@@ -3891,7 +3919,11 @@ proc hydrate() =
   h.session = openLiveSession(
     h.service,
     sourceIsPublished = islandAvailability(ui.island) == srcSourceLevel,
-    totalSteps = h.base.controls.totalSteps)
+    totalSteps = h.base.controls.totalSteps,
+    # The served call trace's source-display decision, for the engine's rows,
+    # and the files the page publishes, which a stop's address may name.
+    frameGate = islandFrameGate(ui.island),
+    shownFiles = islandSourcePaths(ui.island))
   # The mounted views report their viewport on EVERY scroll and resize event
   # (`measureMounted`), and the store's default scheduler applies each report
   # at once — so a wheel gesture asks for one call-trace section per scroll
