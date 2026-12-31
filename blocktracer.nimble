@@ -84,6 +84,9 @@ task test, "Run the conformance + publisher + Client SDK test suites":
   exec "nim c -r --hints:off tests/tidentifierencoding.nim"
   exec "nim c -r --hints:off tests/tchainprofile.nim"
   exec "nim c -r --hints:off tests/tcontainerencoding.nim"
+  # A delta over containers that are served already, and the record of unpacked ones.
+  exec "nim c -r --hints:off tests/tservedcontainer.nim"
+  exec "nim c -r --hints:off tests/tunpackedrecord.nim"
   # Does the publish rehearsal's coverage gate bite? The suite asserts both
   # ends — that a healthy corpus reaches every cell of the contract (a gate
   # that can never be green gets turned off) and that each deliberately broken
