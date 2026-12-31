@@ -28,12 +28,18 @@
 ## and the SHA-256 of its root's bytes. The publisher appends a generation to the
 ## chain's accepted-generations record only on such a receipt (Rendering-And-Delivery
 ## §4.2b). On any other exit FILE is not written, and a stale one is removed first.
+##
+## `--unpacked-record FILE` keeps, in a file of the caller's, what each packed container was
+## found to unpack to, by the hash of its packed bytes (`verify/unpacked_record`). A later run
+## with the same FILE reads every packed object and checks its stored hash as ever, and
+## unpacks only those the record doesn't know. Without it every one is unpacked.
 
 import std/[json, os, strutils, times]
 import blocktracer/validator
 import blocktracer/contract/version
 
-const Usage = "usage: blocktracer-validate PATH [--pointer-targets DIR] [--receipt FILE]"
+const Usage = "usage: blocktracer-validate PATH [--pointer-targets DIR] [--receipt FILE]" &
+              " [--unpacked-record FILE]"
 
 proc main() =
   # Hand-parsed rather than through `parseopt`, so each option is accepted
@@ -42,6 +48,7 @@ proc main() =
   var root = ""
   var pointerTargets = ""
   var receiptPath = ""
+  var unpackedRecord = ""
   var i = 1
   while i <= paramCount():
     let a = paramStr(i)
@@ -50,6 +57,12 @@ proc main() =
         stderr.writeLine Usage
         quit ExitUsage
       receiptPath = paramStr(i + 1)
+      i += 2
+    elif a == "--unpacked-record":
+      if i == paramCount() or unpackedRecord.len > 0 or paramStr(i + 1).len == 0:
+        stderr.writeLine Usage
+        quit ExitUsage
+      unpackedRecord = paramStr(i + 1)
       i += 2
     elif a == "--pointer-targets":
       if i == paramCount() or pointerTargets.len > 0:
@@ -77,7 +90,8 @@ proc main() =
   let started = epochTime()
   # A receipt from an earlier run must not survive a run that does not issue one.
   if receiptPath.len > 0 and fileExists(receiptPath): removeFile(receiptPath)
-  let rep = validateTreeRunWithReceipt(root, pointerTargets, progressEvery = 50_000)
+  let rep = validateTreeRunWithReceipt(root, pointerTargets, progressEvery = 50_000,
+                                       unpackedRecord = unpackedRecord)
   stderr.writeLine "checked " & $rep.objects & " objects in " &
     formatFloat(epochTime() - started, ffDecimal, 1) & " s"
   # ── WHAT WAS NOT LOOKED AT IS PRINTED AS LOUDLY AS WHAT WAS (CCP-6) ────────

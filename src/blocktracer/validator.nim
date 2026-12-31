@@ -22,6 +22,7 @@ import std/[algorithm, json, os, sequtils, strutils, sets, tables]
 import ./contract/[model, version, ids, searchidx, entrypage, chain_profile, trace_record,
                    accepted]
 import ./publish/[cache_policy, encoding]
+import ./verify/unpacked_record
 import ./chain/refusal_reasons
 import ./chain/contract_rules
 import ./chain/source_display
@@ -102,6 +103,8 @@ type
       ## `validateTree` and `validateTreeFindings` keep their signatures and
       ## their behaviour: this channel is reached through `validateTreeReport`,
       ## so nothing that existed before CCP-6 sees a new finding or loses one.
+    unpacked: UnpackedRecord
+      ## What packed containers were found to unpack to; nil, the default, unpacks each.
     visited: HashSet[string]      ## files reached during the walk
     registry: Table[string, JsonNode]  ## chain -> registry entry
     identifierEncodings: Table[string, ChainIdentifierEncoding]
@@ -764,7 +767,8 @@ proc checkContainerAndManifest(v: var Validator, tid, txHash, chain,
                 " (this is the OBJECT AT REST under Content-Encoding '" &
                 $parsed.enc & "'; container.bytes " & $c{"bytes"}.getInt &
                 " is the raw container a loader sees)")
-        if sh.len > 0 and sh != contentHashSha1(stored):
+        let storedIs = contentHashSha1(stored)
+        if sh.len > 0 and sh != storedIs:
           v.err(mrel, "container.storedHash does not match the bytes at rest")
         # THE MIRROR CASE, which is invisible without an arm for it: the
         # manifest records an encoding the publication did not apply.
@@ -772,8 +776,18 @@ proc checkContainerAndManifest(v: var Validator, tid, txHash, chain,
           v.err(mrel, identityButDeclaredEncodedDiagnosis(crel, parsed.enc))
         else:
           # ── AND THE RAW FIGURES, WHEN A DECODER IS IN REACH ───────────────
-          let dec = decodeContainer(stored, parsed.enc)
-          if not dec.ok and dec.why != brotliAbsentReason():
+          # These very bytes may have been unpacked before (`verify/unpacked_record`): then
+          # what they hold is known, and the figures are held to that.
+          var was: Unpacked
+          # An entry only ever spares the unpacking of what conforms. One that disagrees with the
+          # manifest or the overlay is not believed: the bytes are unpacked and speak for themselves.
+          let known = v.unpacked.lookup(storedIs, $parsed.enc, was) and
+            c{"bytes"}.getInt == was.bytes and c{"hash"}.getStr == was.hash and
+            (overlayBytes < 0 or overlayBytes == was.bytes)
+          let dec = if known: (data: "", ok: true, why: "") else: decodeContainer(stored, parsed.enc)
+          if known:
+            discard
+          elif not dec.ok and dec.why != brotliAbsentReason():
             # CRR-3's second row: the decoder is PRESENT and REFUSES the bytes. That is
             # a statement about the object, not about the host, so it is a finding,
             # and it names the object. Only an ABSENT decoder (below) leaves the
@@ -796,16 +810,19 @@ proc checkContainerAndManifest(v: var Validator, tid, txHash, chain,
               v.err(mrel, "the object at " & crel & " decompressed under Content-Encoding '" &
                     $parsed.enc & "' and the result does not begin with the CTFS magic, so " &
                     "what was stored was not a container")
+            let hash = contentHashSha1(dec.data)
             if c{"bytes"}.getInt != dec.data.len:
               v.err(mrel, "container.bytes " & $c{"bytes"}.getInt &
                     " != " & $dec.data.len & ", the length of the DECOMPRESSED container")
-            if c{"hash"}.getStr != contentHashSha1(dec.data):
+            if c{"hash"}.getStr != hash:
               v.err(mrel, "container.hash does not match the decompressed container bytes")
             # The overlay advertises what a CLIENT will hold, which is the raw
             # container: it negotiates, so it never sees the stored length.
             if overlayBytes >= 0 and overlayBytes != dec.data.len:
               v.err(mrel, "overlay advertises bytes " & $overlayBytes &
                     " but the decompressed container is " & $dec.data.len & " bytes")
+            if looksLikeContainer(dec.data):
+              v.unpacked.learn(storedIs, $parsed.enc, (dec.data.len, hash))
   # ── THE LISTING'S INSTRUCTION SET AGAINST THE CHAIN'S DECLARED ONE ─────────
   #
   # `instructions.json` states the instruction set its opcode numbers are
@@ -1809,7 +1826,7 @@ proc checkAcceptedRecord(v: var Validator, chain: string) =
 
 proc runValidation(root: string, pointerTargets = "", progressEvery = 0,
                    generationOverride = initTable[string, string](),
-                   recordCheck = true, onlyChain = ""): Validator =
+                   recordCheck = true, onlyChain = "", unpacked: UnpackedRecord = nil): Validator =
   ## THE ONE WALK. Everything public below is this, read differently — which is
   ## the property `validateTree`'s own doc comment asks for ("ONE walk and one
   ## sentence per finding rather than two implementations that can drift"), and
@@ -1817,7 +1834,7 @@ proc runValidation(root: string, pointerTargets = "", progressEvery = 0,
   ## body instead of calling it.
   result = Validator(root: root, pointerTargets: pointerTargets,
                      progressEvery: progressEvery, recordCheck: recordCheck,
-                     onlyChain: onlyChain,
+                     onlyChain: onlyChain, unpacked: unpacked,
                      visited: initHashSet[string]())
   # A pointer-targets tree that was asked for and is not there is a finding, not
   # a silent fall back to `root` alone: the caller said the pointers' targets
@@ -1947,7 +1964,8 @@ proc validateTreeRun*(root: string, pointerTargets = "", progressEvery = 0):
   let v = runValidation(root, pointerTargets, progressEvery)
   (v.findings, v.notMeasured, v.objectsRead)
 
-proc validateTreeRunWithReceipt*(root: string, pointerTargets = "", progressEvery = 0):
+proc validateTreeRunWithReceipt*(root: string, pointerTargets = "", progressEvery = 0,
+                                 unpackedRecord = ""):
     tuple[findings, notMeasured: seq[ValidationFinding], objects: int,
           receipt: JsonNode] =
   ## `validateTreeRun` plus the VALIDATION RECEIPT the publisher appends accepted
@@ -1958,7 +1976,12 @@ proc validateTreeRunWithReceipt*(root: string, pointerTargets = "", progressEver
   ## check run: a receipt is never issued for a tree that was refused. A root below
   ## the schema floor, or one that declares no version, is a finding here, so the
   ## run that would have issued its receipt does not conform.
-  var v = runValidation(root, pointerTargets, progressEvery)
+  ##
+  ## `unpackedRecord` names a file of the caller's that keeps what each packed container was
+  ## found to unpack to (`verify/unpacked_record`), so that the next walk unpacks only new ones.
+  let unpacked = if unpackedRecord.len == 0: nil else: openUnpackedRecord(unpackedRecord)
+  var v = runValidation(root, pointerTargets, progressEvery, unpacked = unpacked)
+  unpacked.close(whole = v.findings.len == 0 and v.notMeasured.len == 0)
   var gens = newJArray()
   var chains = toSeq(v.walkedGeneration.keys)
   chains.sort()

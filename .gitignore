@@ -54,6 +54,7 @@ nimcache/
 /tests/tcontainerencoding
 /tests/tservedcontainer
 /tests/tservedtrees
+/tests/tunpackedrecord
 /tests/tscanonce
 
 # Generated output trees. `demo-site-2` is the determinism check's second
