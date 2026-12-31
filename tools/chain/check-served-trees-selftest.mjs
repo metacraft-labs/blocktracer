@@ -130,7 +130,9 @@ function admit(dir, cls = CLS, extra = {}) {
   const bytes = `${JSON.stringify({ codeHash: cls,
     provider: `npm:${RELEASE.name}@${RELEASE.version}`,
     debug: { binding: 'pinned-package', pin: { name: RELEASE.name, version: RELEASE.version,
-      integrity: RELEASE.integrity }, ...extra } }, null, 1)}\n`;
+      integrity: RELEASE.integrity }, ...extra },
+    // Every producer writes `sources`; this path and text occur in no recording here.
+    sources: { '/contracts/admitted/src/lib.nr': { content: 'fn of_the_admitted_bundle() {}' } } }, null, 1)}\n`;
   const id = createHash('sha1').update(bytes).digest('hex');
   put(dir, `src/${CHAIN}/${cls}/current.json`,
     { chain: CHAIN, codeHash: cls, sourceBundleId: `sha1:${id}`, bundle: `src/${CHAIN}/${cls}/${id}.json` });
@@ -2097,6 +2099,67 @@ for (const [name, edit, list, red] of [
   }
   ok(sourcesDigest() === SOURCES_DIGEST, `mutation "${name}": the sources and data files are unchanged (sha256)`);
 }
+// ── A WITHHELD CLASS'S SOURCE BUNDLES CAN BE READ ────────────────────────────
+// Its bundles say what a recording may not show, so one that cannot be read, or carries no
+// sources, is refused by its name, in the site and in the served tree. A class without any
+// bundle is the ordinary withheld class, and a shown class's bundles are not asked here.
+const KEPT_BUNDLE = `src/${CHAIN}/${CLS}/${hex('kept-bundle', 40)}.json`;
+const KEPT_TEXT = 'let only_in_the_kept_bundle = 1;';
+const WHOLE_BUNDLE = JSON.stringify({ codeHash: CLS, sources: { '/contracts/kept/src/main.nr': { content: `fn kept() {\n    ${KEPT_TEXT}\n}\n` } } });
+const BUNDLE_WHY = 'this source bundle of a withheld class ';
+const BUNDLE_FORMS = [
+  ['cut off', WHOLE_BUNDLE.slice(0, -4), 'is not JSON'],
+  ['not JSON', `${KEPT_TEXT}\n`, 'is not JSON'],
+  ['without sources', JSON.stringify({ codeHash: CLS, note: KEPT_TEXT }), 'states no `sources`'],
+  ['with a list for its sources', JSON.stringify({ codeHash: CLS, sources: [KEPT_TEXT] }), 'states no `sources`'],
+  ['with empty sources', JSON.stringify({ codeHash: CLS, sources: {} }), 'names no file in its `sources`'],
+  ['with a file that has no text', JSON.stringify({ codeHash: CLS, sources: { '/a.nr': { content: KEPT_TEXT }, '/b.nr': {} } }), 'carries no text for 1 file(s) of its `sources`'],
+  ['with blank files only', JSON.stringify({ codeHash: CLS, sources: { '/a.nr': { content: ' \n' } } }), 'carries no text in its `sources`'],
+];
+const withBundles = (put_, over = { classWithheld: true }) => (t) => { sideBuild(over)(t); put_(t); };
+const BUNDLE_ARMS = BUNDLE_FORMS.flatMap(([what, bytes, why]) => [['site', 'the site\'s copy'], ['live', 'the served copy']].map(([where, copy]) => ({
+  name: `a withheld class's bundle ${what}, ${copy}`, build: withBundles((t) => put(t[where], KEPT_BUNDLE, bytes)), obj: KEPT_BUNDLE, why,
+  needle: `[source-bundle] ${KEPT_BUNDLE}: ${BUNDLE_WHY}${why} (${copy})` })));
+BUNDLE_ARMS.push({ name: 'a withheld class\'s bundle whole in the site and cut off in the served tree', obj: KEPT_BUNDLE, why: 'is not JSON',
+  build: withBundles((t) => { put(t.site, KEPT_BUNDLE, WHOLE_BUNDLE); put(t.live, KEPT_BUNDLE, WHOLE_BUNDLE.slice(0, -4)); }),
+  needle: `[source-bundle] ${KEPT_BUNDLE}: ${BUNDLE_WHY}is not JSON (the served copy)` });
+BUNDLE_ARMS.push({ name: 'a bundle cut off, of a class a withheld transaction ran', obj: KEPT_BUNDLE, why: 'is not JSON',
+  build: withBundles((t) => put(t.live, KEPT_BUNDLE, WHOLE_BUNDLE.slice(0, -4)), { txWithheld: B2D }),
+  needle: `[source-bundle] ${KEPT_BUNDLE}: ${BUNDLE_WHY}is not JSON (the served copy)` });
+const BUNDLE_CLEAN = [
+  ['a withheld class without any bundle', withBundles(() => {})],
+  ['a withheld class\'s bundle, whole, in the site', withBundles((t) => put(t.site, KEPT_BUNDLE, WHOLE_BUNDLE))],
+  ['a withheld class\'s bundle, whole, in the served tree', withBundles((t) => put(t.live, KEPT_BUNDLE, WHOLE_BUNDLE))],
+  ['a shown class with a further bundle cut off', withBundles((t) => put(t.live, KEPT_BUNDLE, WHOLE_BUNDLE.slice(0, -4)), {})],
+];
+for (const a of BUNDLE_ARMS) {
+  const r = await run(scenario(a.build));
+  ok(failsWith(r, a.needle) && !r.text.includes('only_in_the_kept_bundle'), `${a.name}: FAILS naming it, and quotes nothing of it`, r.text);
+}
+for (const [what, build] of BUNDLE_CLEAN) await passes(what, build);
+{
+  const t = scenario(BUNDLE_CLEAN[2][1]);
+  chmodSync(join(t.live, KEPT_BUNDLE), 0o000);
+  const r = await run(t);
+  chmodSync(join(t.live, KEPT_BUNDLE), 0o600);
+  ok(failsWith(r, `[source-bundle] ${KEPT_BUNDLE}: ${BUNDLE_WHY}cannot be read (the served copy)`), 'a withheld class\'s bundle that cannot be read: FAILS naming it', r.text);
+  // What a refused bundle does carry is still compared.
+  const PART = '/contracts/kept/src/main.nr';
+  const both = await run(scenario((x) => {
+    servedMarked(x, { ...bytecodeOnly, body: bytecodeOnly.body.map((b, i) => (i === 3 ? { ...b, values: [{ name: 'opcode', value: { string: `at ${PART}:5` } }] } : b)) });
+    put(x.live, KEPT_BUNDLE, { codeHash: CLS, sources: { [PART]: { content: KEPT_TEXT }, '/b.nr': {} } });
+  }));
+  ok(failsWith(both, '[source-bundle]') && both.text.includes(`names the path '${PART}'`), 'a bundle with one file without text: refused, and its other file is still compared', both.text);
+}
+{
+  const name = 'an unreadable source bundle passed over';
+  const bin = buildMutant(name, [[HS, 'for (obj, what) in refsOfClass[k].unusable: fail("source-bundle", chain, obj, what)', 'discard']]);
+  for (const a of BUNDLE_ARMS) {
+    const r = await run(scenario(a.build), [], { helper: bin, cache: join(WORK, 'cache-mutant') });
+    ok(r.code === 0, `mutation "${name}": ${a.name}: it passes (the arm goes red)`, r.text);
+  }
+  ok(sourcesDigest() === SOURCES_DIGEST, `mutation "${name}": the sources and data files are unchanged (sha256)`);
+}
 await mutantLoses({ name: 'the side files not matched against the patterns', edits: [[HS, '  sideFilePathFindings()\n\n', '  if false: sideFilePathFindings()\n\n']],
   arms: [0, 1, 2, 3, 4, 17].map((i) => SIDE_ARMS[i].name) }, SIDE_ARMS);
 await mutantLoses({ name: 'files of no known kind not refused', edits: [[HS, '    for rel in unknownTraceFiles: failSide(', '    for rel in unknownTraceFiles: (if false: failSide('],
@@ -2640,6 +2703,32 @@ console.log('the publisher scans the containers it serves in process, with no ve
     const ro = bare(oldRule);
     ok(ro.status === 1 && ro.stderr.includes('a position stream is published beside its container') && servedGen(oldRule.live) === '1',
       'a rule that refused before still refuses an object already served', ro.stderr);
+    // A withheld class's source bundles, in the tree and in the origin.
+    const bundleSaid = (a) => `${a.obj}: [source-bundle] ${BUNDLE_WHY}${a.why}`;
+    for (const a of BUNDLE_ARMS) {
+      const t = scenario(a.build);
+      const before = storeOf(t.live);
+      const r = bare(t);
+      ok(r.status === 1 && r.stderr.includes(bundleSaid(a)) && !r.stderr.includes('only_in_the_kept_bundle') && storeOf(t.live) === before,
+        `${a.name}: the publisher refuses it, quotes nothing of it and writes nothing`, r.stderr);
+    }
+    const shut = scenario(BUNDLE_CLEAN[2][1]);
+    chmodSync(join(shut.live, KEPT_BUNDLE), 0o000);
+    const rshut = bare(shut);
+    chmodSync(join(shut.live, KEPT_BUNDLE), 0o600);
+    ok(rshut.status === 1 && rshut.stderr.includes(`${KEPT_BUNDLE}: [source-bundle] ${BUNDLE_WHY}cannot be read back`) && servedGen(shut.live) === '1',
+      'a withheld class\'s bundle that the origin holds and does not return: refused', rshut.stderr);
+    for (const [what, build] of BUNDLE_CLEAN) {
+      const t = scenario(build);
+      const r = bare(t);
+      ok(r.status === 0 && servedGen(t.live) === '2', `CONTROL: ${what}: the chain switches`, r.stderr);
+    }
+    const passedOver = mutantPublisher('an unreadable source bundle passed over', PS, 'if not unusableNamed.containsOrIncl(key): fail(key, what)', 'discard unusableNamed.containsOrIncl(key)');
+    for (const a of BUNDLE_ARMS) {
+      const t = scenario(a.build);
+      const r = bare(t, passedOver);
+      ok(r.status === 0 && servedGen(t.live) === '2', `MUTANT (an unreadable source bundle passed over): ${a.name}: the chain switches (the arm goes red)`, r.stderr);
+    }
     for (const [name, file, from, to, arm, more] of [
       ['side files the patterns match', SFR, '    if plain > 0:\n', '    if false:\n', 0],
       ['the names of members', SFR, '      for k, x in node:\n        text(k, false)\n', '      for k, x in node:\n', 3,
@@ -3198,6 +3287,11 @@ const tally = (18 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 4
   // The side files, by the publisher: the same arms and controls, eleven about objects already
   // served, and sixteen mutants.
   + 31 + 7 + 11 + 16
+  // A withheld class's source bundles, by the check: sixteen arms, four controls, one that
+  // cannot be read, one that is refused and still compared, and the
+  // mutant (its target found once, all sixteen red, its sources unchanged); by the publisher:
+  // the same arms and controls, one the origin does not return, and the mutant.
+  + 16 + 4 + 2 + (1 + 16 + 1) + 16 + 1 + 4 + 16
   // The scan's inputs: three refusals, the unknown option, scanned-publish, and the mutant.
   + 6
   // A stored container that differs from the tree's: refused, its control, the mutant.

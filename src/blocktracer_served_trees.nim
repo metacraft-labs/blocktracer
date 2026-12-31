@@ -39,7 +39,8 @@
 ##   withheld class's path, function name or source line — known from the
 ##   container and from every source bundle either tree holds for that class
 ##   (`src/<chain>/<class>/*.json`) — or holds a text one of the private-path
-##   patterns matches. A verdict is cached under (container hash,
+##   patterns matches. A bundle kept for a withheld class that cannot be read, or is no
+##   bundle with sources, fails by its own name (`addSourceBundle`). A verdict is cached under (container hash,
 ##   displayDecisionId, checker version with the patterns file's sha256, digest of
 ##   those bundle references, digest of the transaction's address-to-class map) and
 ##   reused only when all five are equal;
@@ -172,30 +173,32 @@ proc isSynthetic(roots: openArray[string], chain: string): bool =
   let s = readJsonAt(roots, "d" / chain / "g" / cur{"generation"}.getStr / "summary.json")
   s != nil and s{"provenance"}{"kind"}.getStr == "synthetic"
 
-proc bundleReferences(store: ObjectStore, chain, cls: string): ValueReferences =
+type BundleReferences = tuple[refs: ValueReferences, unusable: seq[tuple[obj, what: string]]]
+
+proc bundleReferences(roots: openArray[string], chain, cls: string): BundleReferences =
   ## What the trees know of a class's debug data from its source bundles: every
   ## bundle object either tree holds under `src/<chain>/<class>/` (the pointer,
-  ## `current.json`, is not one), whatever the pointer says now. Each bundle's
-  ## `sources` keys are paths, and the lines of their `content` are source lines
-  ## (`sourceLinesOf`). An object that does not parse names nothing.
+  ## `current.json`, is not one), whatever the pointer says now, as `addSourceBundle` reads
+  ## it. Both copies of one that both trees hold are read, because the upload leaves a
+  ## stored bundle in place. Each copy that `addSourceBundle` refuses, or that cannot be
+  ## read, is named.
   let prefix = "src/" & chain & "/" & cls & "/"
   var lines = initHashSet[string]()
-  for key in store.list(prefix):
-    if not key.endsWith(".json") or key.endsWith("/current.json"): continue
-    let (data, ok) = store.get(key)
-    if not ok: continue
-    var b: JsonNode
-    try: b = parseJson(data)
-    except CatchableError: continue
-    let srcs = (if b.kind == JObject: b{"sources"} else: nil)
-    if srcs == nil or srcs.kind != JObject: continue
-    for path, entry in srcs:
-      if path.len > 0 and path notin result.paths: result.paths.add path
-      if entry.kind == JObject and entry{"content"} != nil and entry{"content"}.kind == JString:
-        for l in sourceLinesOf(entry{"content"}.getStr): lines.incl l
-  for l in lines: result.sourceLines.add l
-  result.paths.sort()
-  result.sourceLines.sort()
+  for i, root in roots:
+    if root.len == 0: continue
+    let held = newLocalObjectStore(root)
+    for key in held.list(prefix):
+      if not key.endsWith(".json") or key == prefix & "current.json": continue
+      let (data, outcome) = held.fetch(key)
+      let refused = (if outcome != foFound: "cannot be read"
+                     else: result.refs.addSourceBundle(lines, data))
+      if refused.len > 0:
+        result.unusable.add (key, unusableBundle(refused) &
+          (if i == 0: " (the site's copy)" else: " (the served copy)"))
+  for l in lines: result.refs.sourceLines.add l
+  result.refs.paths.sort()
+  result.refs.sourceLines.sort()
+  result.unusable.sort()
 
 proc referencesDigest(r: ValueReferences): string =
   ## The fourth half of a verdict's cache key: the bundle references the verdict
@@ -354,7 +357,7 @@ proc main(): int =
                  "cacheHits": 0, "containerBytes": 0, "scanMicros": 0,
                  "peakRssKiB": 0, "checkerVersion": checkerVersion}
   var perContainer = newJArray()
-  var refsOfClass = initTable[string, ValueReferences]()
+  var refsOfClass = initTable[string, BundleReferences]()
   var excused = 0
 
   # ── THE SITE'S REGISTRY, read once: how each chain writes its identifiers and which
@@ -648,10 +651,12 @@ proc main(): int =
       for cls in codeHashes:
         if cls notin subject.withheld: continue
         let k = chain & "/" & cls
-        if k notin refsOfClass: refsOfClass[k] = bundleReferences(store, chain, cls)
-        for p in refsOfClass[k].paths:
+        if k notin refsOfClass:
+          refsOfClass[k] = bundleReferences(roots, chain, cls)
+          for (obj, what) in refsOfClass[k].unusable: fail("source-bundle", chain, obj, what)
+        for p in refsOfClass[k].refs.paths:
           if p notin subject.references.paths: subject.references.paths.add p
-        for l in refsOfClass[k].sourceLines: subject.references.sourceLines.add l
+        for l in refsOfClass[k].refs.sourceLines: subject.references.sourceLines.add l
       subject.references.paths.sort()
       subject.references.sourceLines.sort()
       let refDigest = referencesDigest(subject.references)

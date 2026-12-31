@@ -78,6 +78,8 @@
 //     and the upload leaves as it is is named as an ALARM and does not fail the check.
 //     Where a transaction's or a class's source is withheld, these files hold only the
 //     members their writers write (`served_trace_rules`); any other is refused by name.
+//     A source bundle that either tree keeps for a withheld class and that cannot be read,
+//     or is no bundle whose `sources` carry text, is refused by name too.
 //  4. THE TRACES AND THE FACTS (the same helper): every trace directory holds a
 //     manifest stating a chain and a tx that derive a key and naming a container the
 //     directory holds; every facts object sits at the path its tx derives

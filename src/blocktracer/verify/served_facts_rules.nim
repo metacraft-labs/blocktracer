@@ -22,6 +22,10 @@
 ##   only where a recording carries its source paths, and only when it would be excused in
 ##   the path table of the trace's own container. The file's bytes are matched as well as
 ##   what they parse to, and a file that is not plain JSON is refused.
+## * EVERY SOURCE BUNDLE OF A WITHHELD CLASS CAN BE READ (`addSourceBundle`): each one kept
+##   under the class's folder is JSON whose `sources` name at least one file, each with its
+##   text, and at least one of them not empty. A class without any bundle is the ordinary
+##   withheld class, for which no artifact was ever published: it is no finding.
 ##
 ## Each caller supplies how it reads the origin as the upload or publish leaves it.
 
@@ -36,6 +40,35 @@ type
 
   FactsFinding* = tuple[chain, obj, what: string]
     ## One finding: the chain, the object (a tree-relative key) and what is wrong.
+
+proc addSourceBundle*(refs: var ValueReferences, lines: var HashSet[string],
+                      data: string): string =
+  ## Adds the paths and source lines of one source bundle, given as its bytes, to `refs` and
+  ## `lines`: the keys of its `sources`, and the lines of each `content` (`sourceLinesOf`).
+  ## Returns why the object is not a bundle with sources, or "". What it does carry is added
+  ## either way. The words never quote the object.
+  var b: JsonNode
+  try: b = parseJson(data)
+  except CatchableError: return "is not JSON"
+  let srcs = (if b.kind == JObject: b{"sources"} else: nil)
+  if srcs == nil or srcs.kind != JObject: return "states no `sources`"
+  if srcs.len == 0: return "names no file in its `sources`"
+  var textless = 0
+  var someText = false
+  for path, entry in srcs:
+    if path.len > 0 and path notin refs.paths: refs.paths.add path
+    let content = (if entry.kind == JObject: entry{"content"} else: nil)
+    if content == nil or content.kind != JString:
+      inc textless
+      continue
+    if content.getStr.strip.len > 0: someText = true
+    for l in sourceLinesOf(content.getStr): lines.incl l
+  if textless > 0: return "carries no text for " & $textless & " file(s) of its `sources`"
+  if not someText: return "carries no text in its `sources`"
+
+proc unusableBundle*(why: string): string =
+  ## The finding about a withheld class's source bundle that `addSourceBundle` refuses.
+  "this source bundle of a withheld class " & why
 
 proc txKeyOf*(row: JsonNode, chain, tx: string): TxKey =
   ## Where the producers key transaction `tx` of `chain`, whose registry row is `row`

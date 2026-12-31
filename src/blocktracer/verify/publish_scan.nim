@@ -22,6 +22,8 @@
 ##   served-tree check excuses it (`upstream_paths.replayExcuseWhyNot`, a transaction
 ##   the served generation does not withhold, and a decision that does not withhold the
 ##   entry's class);
+## * a source bundle kept for a class so withheld that cannot be read back, or is no bundle
+##   with sources, fails by its own name (`served_facts_rules.addSourceBundle`);
 ## * where the transaction's facts withhold its source (`native.replay.sourceWithheld`,
 ##   or an artifact's `bindingRefusal`), the container holds no path but the
 ##   recorder's own, no function name but the recorder's frames and no source view.
@@ -94,11 +96,12 @@ proc reader(v: ServedView): PublishedRead =
     try: (true, parseJson(data), "", data)
     except CatchableError: (true, nil, rel & " is not JSON", data)
 
-proc bundleReferences(v: ServedView, chain, cls: string): ValueReferences =
+proc bundleReferences(v: ServedView, chain, cls: string):
+    tuple[refs: ValueReferences, unusable: seq[ServedObjectFinding]] =
   ## What the origin knows of a class's debug data from its source bundles: every
   ## bundle object under `src/<chain>/<class>/` in the tree or the store (the pointer is
-  ## not one). Each bundle's `sources` keys are paths and the lines of their `content`
-  ## are source lines (`sourceLinesOf`), as the served-tree check reads them.
+  ## not one), as `addSourceBundle` reads it, and each one that it refuses or that cannot be
+  ## read back.
   let prefix = "src/" & chain & "/" & cls & "/"
   var keys = initHashSet[string]()
   if dirExists(v.tree / prefix):
@@ -107,17 +110,15 @@ proc bundleReferences(v: ServedView, chain, cls: string): ValueReferences =
   for k in v.store.list(prefix): keys.incl k
   var lines = initHashSet[string]()
   for key in keys:
-    if not key.endsWith(".json") or key.endsWith("/current.json"): continue
-    let b = v.jsonAt(key)
-    let srcs = (if b != nil and b.kind == JObject: b{"sources"} else: nil)
-    if srcs == nil or srcs.kind != JObject: continue
-    for path, entry in srcs:
-      if path.len > 0 and path notin result.paths: result.paths.add path
-      if entry.kind == JObject and entry{"content"} != nil and entry{"content"}.kind == JString:
-        for l in sourceLinesOf(entry{"content"}.getStr): lines.incl l
-  for l in lines: result.sourceLines.add l
-  result.paths.sort()
-  result.sourceLines.sort()
+    if not key.endsWith(".json") or key == prefix & "current.json": continue
+    let (found, data, why) = v.fetchRel(key)
+    let refused = (if not found or why.len > 0: "cannot be read back"
+                   else: result.refs.addSourceBundle(lines, data))
+    if refused.len > 0: result.unusable.add (key, "[source-bundle] " & unusableBundle(refused))
+  for l in lines: result.refs.sourceLines.add l
+  result.refs.paths.sort()
+  result.refs.sourceLines.sort()
+  result.unusable.sort()
 
 type
   PublishScanInputs* = object
@@ -162,6 +163,7 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
     if reg != nil and reg.kind == JObject and reg{"chains"} != nil and
        reg{"chains"}.kind == JObject: reg{"chains"}{chain} else: nil
   template fail(crel, what: string) = result.add crel & ": " & what
+  var unusableNamed = initHashSet[string]()   # a class's bundles are read once per container
   var ownVersions = initTable[string, tuple[versionOf: Table[string, string], error: string]]()
   proc asServed(facts: JsonNode, chain, tx: string,
                 enc: ChainIdentifierEncoding): tuple[facts: JsonNode, error: string] =
@@ -287,7 +289,9 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
         continue
       for cls in codeHashes:
         if cls notin subject.withheld: continue
-        let r = v.bundleReferences(chain, cls)
+        let (r, unusable) = v.bundleReferences(chain, cls)
+        for (key, what) in unusable:
+          if not unusableNamed.containsOrIncl(key): fail(key, what)
         for p in r.paths:
           if p notin subject.references.paths: subject.references.paths.add p
         for l in r.sourceLines: subject.references.sourceLines.add l
