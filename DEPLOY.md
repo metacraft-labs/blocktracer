@@ -43,7 +43,8 @@
 > gap, not an edge one — a rewrite cannot add a header the object never had.
 > See the correction under Step 2.
 
-> **None of this is production, and none of it has been done.** blocktracer.org is
+> **SUPERSEDED, see the top of this file and `docs/PRODUCTION-DATA-PLANE.md`.** It said:
+> None of this is production, and none of it has been done. blocktracer.org is
 > served by the **`blocktracer` Cloudflare Pages project**, with the apex as a
 > custom domain on it and `live` as its production branch — see
 > [`AGENTS.md`](./AGENTS.md). Promoting production means fast-forwarding `live`,

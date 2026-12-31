@@ -16,28 +16,28 @@ trace/chain data the site renders.
 **To change site content and ship it, follow
 [`metacraft-dev-guidelines/policies/managing-web-site-content.md`](../metacraft-dev-guidelines/policies/managing-web-site-content.md).**
 Edit `client/src/`, test locally (§4), open a PR to the target branch, and merge.
-**Merging auto-deploys — there is no manual deploy step.**
+**Merging to `staging` publishes by itself, and to `dev` when the repository variable
+`ENABLE_BUCKET_PUBLISH` is `true` (previews of pull requests too). `live` does not:**
+blocktracer.org is published by dispatching `publish-r2.yml`.
 
-Branch → Cloudflare Pages project (one project per env; see
-`.github/workflows/deploy.yml`). This publishes the **demo / static explorer**;
-CI builds hermetically via `nix build .#default` and deploys with
-flake-pinned `wrangler pages deploy`:
+Branch → where it is served (see `.github/workflows/deploy.yml`). Nothing is
+deployed to Cloudflare Pages any more:
 
 | Branch | Pages project | Preview alias |
 |--------|---------------|---------------|
-| `live` | `blocktracer` | — (production) |
+| `live` | — (blocktracer.org is served from the R2 bucket `blocktracer`, published by `publish-r2.yml` on a dispatch; the `blocktracer` Pages deploy was retired 2026-12-31) | — |
 | `staging` | — (served from R2 at `staging.blocktracer.org` by `r2-staging.yml`; the `blocktracer-staging` Pages deploy was retired 2026-10-25) | — |
 | `dev` | — (served from R2 at `dev.blocktracer.org`, bucket `blocktracer-dev`, by `deploy.yml` → `publish-r2-site.yml`; the `blocktracer-dev` Pages deploy was retired 2026-12-03, when the site passed Pages' 20,000-file cap) | — |
 | same-repo PR | — (R2 at `preview.blocktracer.org`, bucket `blocktracer-preview`: ONE slot every PR shares; `/build-id.txt` names the PR and commit it shows. Fork PRs do not publish) | — |
 
-**blocktracer.org is the `blocktracer` Pages project in the table above** — the
-apex is a custom domain on it, added out-of-band, and the `live` branch is its
-production branch. To promote production, fast-forward `live`; there is no other
-lever and no credential to obtain.
+**blocktracer.org is served from the `blocktracer` R2 bucket**
+(`docs/PRODUCTION-DATA-PLANE.md`). `blocktracer.pages.dev` keeps the last site that
+was deployed there and does not change any more: a comparison with it says nothing
+about the apex. A push to `live` publishes nothing.
 
-> **SUPERSEDED IN PART — MEASURED 2026-10-14.** The paragraph above is this
-> file's own answer to "what serves blocktracer.org", and the byte check it
-> prescribes two paragraphs down now answers DIVERGENT:
+> **HISTORY — MEASURED 2026-10-14, when a push to `live` still deployed to Pages.**
+> This file then named the `blocktracer` Pages project as what serves
+> blocktracer.org, and comparing the two hosts answered DIVERGENT:
 >
 > ```
 > blocktracer.org        110d053644f26ec6f0da5c11a08cc519e2b87c54cd19bfdc6da142835f8354cd
@@ -45,8 +45,8 @@ lever and no credential to obtain.
 > ```
 >
 > Divergent means two producers — so the apex is **no longer** the `blocktracer`
-> Pages project. The paragraph below, which says the R2 path "was never built",
-> is stale in every one of its four clauses: `publish-r2.yml` exists on `agents`
+> Pages project. What this file said below, that the R2 path "was never built",
+> was stale in every one of its four clauses: `publish-r2.yml` exists on `agents`
 > and has published end to end (run 38504065692), and the repository holds
 > `R2_ACCESS_KEY_ID`, `R2_BUCKET`, `R2_ENDPOINT` and `R2_SECRET_ACCESS_KEY`, all
 > set 2026-10-12.
@@ -60,8 +60,8 @@ lever and no credential to obtain.
 > records the binding. `origin/live` is **251 commits behind `agents`** and
 > carries none of `client/src/assets/ct-icons/` (0 of 9 paths), which is why
 > `blocktracer.pages.dev` 404s those icons — while `blocktracer-dev.pages.dev`,
-> built from a current branch, serves them 200. The Pages table above is still
-> right about the projects; it is wrong about the apex.
+> built from a current branch, serves them 200. The table above
+> then named the Pages projects.
 >
 > **AND THE APEX STILL 404s THE ICONS, WHICH IS NOT EXPLAINED BY EITHER.**
 > Measured against the bucket the publisher writes to, with exact-key
@@ -118,19 +118,13 @@ lever and no credential to obtain.
 > FAIL on the `url()` arm for a reason that is NOT a publishing defect, and that
 > sentence is the one to read before chasing it.
 
-[`DEPLOY.md`](./DEPLOY.md) describes an **R2 delta-publisher path that was never
-built.** None of its four steps were carried out: `data.json` declares no
-`blocktracer` R2 bucket, `r2_custom_domains` is empty, the repository holds no
-`R2_*` secret, and no publishing workflow has existed on any branch. Read it as a
-plan, never as a description of production. The claim that it *is* production
-stood in this file, in both deploy workflows and in DEPLOY.md's own opening for
-long enough to make "what serves blocktracer.org" unanswerable to several
-readers; the byte check that settles it is one command:
+[`DEPLOY.md`](./DEPLOY.md) is the plan the R2 path was built from, with its
+corrections. What the apex serves is measured in `docs/PRODUCTION-DATA-PLANE.md`.
+An object of the bucket is recognised by its `accept-ranges: bytes`, which no Pages
+host sends (the table above):
 
 ```sh
-# identical => one store, i.e. Pages; divergent => two producers
-curl -s https://blocktracer.org/ | shasum -a 256
-curl -s https://blocktracer.pages.dev/ | shasum -a 256
+curl -sI https://blocktracer.org/ | grep -i '^accept-ranges'
 ```
 
 **If a deploy is starved by the runner pool, it re-enqueues itself.**
@@ -284,8 +278,7 @@ a re-run.
 ### The artefact you photograph is not the artefact the visitor loads
 
 `cd client && just export` writes `client/dist` and it contains **zero
-JavaScript**. `flake.nix`'s `packages.default` — which is what
-`.github/workflows/deploy-cloudflare-pages.yml` builds and uploads — runs the
+JavaScript**. `flake.nix`'s `packages.default`, the packaged site, runs the
 same exporter with `-d:hydrationBundle=/assets/hydrate.js`. `debugLayout` emits
 that `<script>`; `pageLayout` does not. So **every `debugger*` route and every
 transaction serving a session diverge between the two builds**, and the

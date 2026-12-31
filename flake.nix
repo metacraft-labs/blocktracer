@@ -1098,9 +1098,8 @@
 
         # The site with the STAGING-ONLY chains added: `default` plus the Ethereum
         # (mainnet and Sepolia), Flow, Solana, Starknet and Sui trees, and Aptos on x86_64-linux, placed where the exporter already looks for a live-chain capture.
-        # deploy.yml builds this for every deploy except `live`, so `live` (the
-        # production Pages project) keeps `default` and carries no chain the
-        # operator has not cleared for production; Chain-Expansion's environment
+        # deploy.yml and r2-staging.yml build this for dev, previews and staging. `default`
+        # carries no chain the operator has not cleared for production; Chain-Expansion's environment
         # target is that only Aztec goes there. `postPatch` and not `preBuild`,
         # because `default`'s custom buildPhase never runs the preBuild hook.
         packages.site-staging = self.packages.${system}.default.overrideAttrs (old: {

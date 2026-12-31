@@ -24,7 +24,7 @@
 // Neither is visible from inside the decision function, and both read as
 // perfectly healthy in the checks UI.
 
-import { readFileSync } from "node:fs";
+import { readFileSync, readdirSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { dirname, resolve } from "node:path";
 import {
@@ -423,6 +423,8 @@ const ciCode = ciYml.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
 // two-space keys and would join the job list — a required job could then be
 // "found" in the trigger block. That is the wrong-universe failure this
 // repository names in ci-coverage.sh, in miniature.
+/** The text of one job of a workflow, "" when it has none of that id. */
+const jobOf = (code, id) => new RegExp(`^ {2}${id}:\\n((?: {4,}.*\\n|\\s*\\n)*)`, "m").exec(`${code}\n`)?.[1] ?? "";
 const jobsAt = ciCode.search(/^jobs:$/m);
 const ciJobKeys =
   jobsAt < 0
@@ -446,13 +448,13 @@ check(
 
 check(
   "D3  the publishing job DEPENDS on the gate — needs: ci-verdict",
-  /needs:\s*(\[\s*)?ci-verdict/.test(deployCode),
+  /^ {4}needs:\s*(\[\s*)?ci-verdict/m.test(jobOf(deployCode, "deploy-r2")),
   "without `needs:` the gate reports a verdict beside a deploy that ignores it",
 );
 
 check(
   "D4  the publishing job is CONDITIONAL on the gate's answer",
-  /needs\.ci-verdict\.outputs\.publish/.test(deployCode),
+  /needs\.ci-verdict\.outputs\.publish == 'true'/.test(jobOf(deployCode, "deploy-r2")),
   "`needs:` alone would let a skipped/advisory gate imply consent",
 );
 
@@ -469,7 +471,7 @@ check(
 );
 
 check(
-  "D7  deploy.yml still deploys on push to every publishing branch",
+  "D7  deploy.yml still runs, with its gate, on push to every publishing branch",
   PUBLISH_BRANCHES.every((b) => new RegExp(`branches:.*${b}`).test(deployCode)),
 );
 
@@ -477,6 +479,56 @@ check(
   "D8  deploy.yml still triggers on pull_request (previews are preserved)",
   /^\s*pull_request:\s*$/m.test(deployCode),
 );
+
+// A PUSH TO `live` RUNS NO PAGES DEPLOY. Two ways could bring one: a job that calls the Pages
+// workflow, and a wrangler line of its own. No workflow may have either, whatever starts it; the
+// Pages workflow itself holds the one wrangler line, and starts only when it is called.
+const PAGES = "deploy-cloudflare-pages.yml";
+const workflowDir = resolve(repoRoot, ".github/workflows");
+const codeOf = (text) => text.split("\n").filter((l) => !/^\s*#/.test(l)).join("\n");
+const workflowCode = Object.fromEntries(
+  readdirSync(workflowDir)
+    .filter((f) => /\.ya?ml$/.test(f))
+    .map((f) => [f, codeOf(readFileSync(resolve(workflowDir, f), "utf8"))]),
+);
+const pagesDeploys = (files) =>
+  Object.entries(files)
+    .filter(([f, code]) => (f !== PAGES && /wrangler[\s\S]{0,200}?pages\s+(deploy|publish)|uses:\s*cloudflare\/(pages|wrangler)-action/.test(code)) || code.includes(`workflows/${PAGES}`))
+    .map(([f]) => f);
+const triggersOf = (code) => {
+  const on = /^on:\n((?: .*\n|\n)*)/m.exec(`${code}\n`)?.[1] ?? "";
+  return [...on.matchAll(/^ {2}([a-z_]+):/gm)].map((m) => m[1]);
+};
+
+check(
+  "D9  no workflow deploys to Pages, so a push to live does not",
+  workflowCode["deploy.yml"] !== undefined && pagesDeploys(workflowCode).length === 0,
+  `found in: ${pagesDeploys(workflowCode).join(", ")}`,
+);
+check(
+  "D9a CONTROL: a job that calls the Pages workflow, or runs wrangler itself, is found",
+  ["\n  x:\n    uses: ./.github/workflows/deploy-cloudflare-pages.yml\n", "\n  x:\n    steps:\n      - run: npx wrangler pages deploy site\n",
+   "\n  x:\n    steps:\n      - run: npx wrangler pages publish site\n", "\n  x:\n    steps:\n      - uses: cloudflare/pages-action@v1\n"].every(
+    (job) => pagesDeploys({ ...workflowCode, "deploy.yml": workflowCode["deploy.yml"] + job }).join() === "deploy.yml",
+  ),
+);
+check(
+  "D10 the Pages workflow starts only when it is called",
+  triggersOf(workflowCode[PAGES] ?? "").join() === "workflow_call",
+  `triggers: ${triggersOf(workflowCode[PAGES] ?? "").join(", ")}`,
+);
+{
+  const job = jobOf(workflowCode["deploy.yml"] ?? "", "deploy");
+  check(
+    "D11 a push to live runs the job `deploy`, which waits for the gate, only says where the apex comes from, and holds no permission",
+    /^ {4}needs: ci-verdict$/m.test(job) &&
+      /^ {4}if: github\.event_name == 'push' && github\.ref_name == 'live'$/m.test(job) &&
+      /^ {4}permissions: \{\}$/m.test(job) &&
+      [...job.matchAll(/^ +(?:- )?([A-Za-z-]+):/gm)].map((m) => m[1]).join() === "needs,if,runs-on,permissions,steps,name,run" &&
+      /run: echo "[^"$`]*the bucket[^"$`]*"$/m.test(job),
+    job,
+  );
+}
 
 // ── verdict ────────────────────────────────────────────────────────────────
 

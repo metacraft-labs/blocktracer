@@ -3131,7 +3131,7 @@ jobs:
   # `client/hydrate/hydrate.js` re-rendering every pane on top of it.
   #
   # WHY IT BUILDS WITH NIX RATHER THAN WITH `just export-hydrated`. `nix build
-  # .#default` is what `deploy-cloudflare-pages.yml` uploads. Running the local
+  # .#default` is the packaged site. Running the local
   # exporter here would test a build no visitor is served, and this repository
   # has already been bitten by driving the wrong one of the two.
   #
