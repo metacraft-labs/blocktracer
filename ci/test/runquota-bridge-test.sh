@@ -23,15 +23,18 @@
 #     the recorded pids that are alive. It is not read back from anyone's log.
 #
 # WHAT IS MOCKED, AND WHY. `nim` and `node` are STUB executables placed first
-# on PATH, and `ci/test/client-sdk-boundary*.sh` are stubbed to exit 0 in the
-# staged checkouts. The real `just test` is hours of compilation (one suite
-# alone is ~37 minutes) and needs the full dev shell, so running it three times
-# over to measure scheduling would measure the compiler. The property under
-# test is which commands the Justfiles hand to the bridge and that the bridge
-# bounds them; the stub `nim` stands in for "a process that holds one
-# compile/test slot for 0.5 s" and logs the argv and RUNQUOTA_RUN_WIDTH it was
-# started with. It never forks, so its pid is the whole of it, which is why it
-# waits with a timed `read` on a FIFO instead of `sleep`.
+# on PATH, and the scripts `just test` calls
+# (`ci/test/client-sdk-boundary*.sh`, `tests/publish-sigterm-selftest.sh` and
+# the executed-class mutation sweep) are stubbed in the staged checkouts: to
+# exit 0, or, where the recipe gives them a lease, to hold a slot like the
+# stub `nim`. The real `just test` is hours of compilation (one suite alone is
+# ~37 minutes) and needs the full dev shell, so running it three times over to
+# measure scheduling would measure the compiler. The property under test is
+# which commands the Justfiles hand to the bridge and that the bridge bounds
+# them; the stub `nim` stands in for "a process that holds one compile/test
+# slot for 0.5 s" and logs the argv and RUNQUOTA_RUN_WIDTH it was started
+# with. It never forks, so its pid is the whole of it, which is why it waits
+# with a timed `read` on a FIFO instead of `sleep`.
 #
 # THE FALSIFYING MUTATION is built in: `--mutate-drop-bridge` strips `{{rq}} `
 # from the staged Justfiles. The run must then FAIL (three sessions run at
@@ -143,12 +146,15 @@ chmod +x "${stubs}/nim" "${stubs}/node"
 # --- three staged checkouts of this repository's Justfiles -------------------
 stage() {
 	local dir="$1"
-	mkdir -p "${dir}/client" "${dir}/ci/test"
+	mkdir -p "${dir}/client" "${dir}/ci/test" "${dir}/tests" "${dir}/tools/chain"
 	cp "${repo_root}/Justfile" "${repo_root}/runquota.just" "${dir}/"
 	cp "${repo_root}/client/Justfile" "${dir}/client/"
 	printf '#!/bin/sh\nexit 0\n' >"${dir}/ci/test/client-sdk-boundary.sh"
 	cp "${dir}/ci/test/client-sdk-boundary.sh" "${dir}/ci/test/client-sdk-boundary-test.sh"
-	chmod +x "${dir}/ci/test/"*.sh
+	# These two take a lease like a suite, so they hold a slot and log like one.
+	printf '#!/usr/bin/env bash\nexec "%s" "$0" "$@"\n' "${stubs}/nim" >"${dir}/tests/publish-sigterm-selftest.sh"
+	cp "${dir}/tests/publish-sigterm-selftest.sh" "${dir}/tools/chain/executed-class-gate-mutation-test.sh"
+	chmod +x "${dir}/ci/test/"*.sh "${dir}/tests/"*.sh "${dir}/tools/chain/"*.sh
 	if [ "${mutate}" -eq 1 ]; then
 		# The falsifying mutation: no bridge in any recipe.
 		sed -i 's/{{rq}} //' "${dir}/Justfile" "${dir}/client/Justfile"
@@ -315,7 +321,7 @@ overtaken="$(printf '%s\n' "${order}" | awk '
 		if ($i == "hi") { seen = 1; run = 0; last = i }
 		else if (seen) { run++; if (run > 1) bad_after[i] = 1 }
 	} }
-	END { n = 0; for (i in bad_after) if (i < last) n++; print n }')"
+	END { n = 0; for (i in bad_after) if (i + 0 < last) n++; print n }')"
 if [ -n "${order}" ] && [ "${order}" != "${order#*hi}" ] && [ "${overtaken}" -eq 0 ]; then
 	ok "the high-priority session was never passed over twice in a row once it was queued"
 else

@@ -2332,9 +2332,10 @@ test-publish-sigterm:
     #!/usr/bin/env bash
     set -euo pipefail
     w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
-    nim c --hints:off --warnings:off -o:"$w/blocktracer-publish" src/blocktracer_publish.nim
-    nim c -r --hints:off --warnings:off -o:"$w/gen" src/blocktracer_demo_gen.nim --out:"$w/tree" --seed:sigterm >/dev/null
-    tests/publish-sigterm-selftest.sh --mutants "$w/blocktracer-publish" "$w/tree"
+    {{rq}} nim c --hints:off --warnings:off -o:"$w/blocktracer-publish" src/blocktracer_publish.nim
+    {{rq}} nim c -r --hints:off --warnings:off -o:"$w/gen" src/blocktracer_demo_gen.nim --out:"$w/tree" --seed:sigterm >/dev/null
+    # It compiles two variants of the publisher itself.
+    {{rq}} tests/publish-sigterm-selftest.sh --mutants "$w/blocktracer-publish" "$w/tree"
 
 # Behind the container scan of the tree over the store (`tools/chain/scanned-publish.mjs`):
 # the publisher switches no chain without that scan's passing verdict.
