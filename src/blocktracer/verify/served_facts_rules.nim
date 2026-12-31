@@ -24,7 +24,8 @@
 ##   what they parse to, and a file that is not plain JSON is refused.
 ## * EVERY SOURCE BUNDLE OF A WITHHELD CLASS CAN BE READ (`addSourceBundle`): each one kept
 ##   under the class's folder is JSON whose `sources` name at least one file, each with its
-##   text, and at least one of them not empty. A class without any bundle is the ordinary
+##   text, and at least one of them not empty; it holds no comment, no zero byte and no member
+##   given twice. A class without any bundle is the ordinary
 ##   withheld class, for which no artifact was ever published: it is no finding.
 ##
 ## Each caller supplies how it reads the origin as the upload or publish leaves it.
@@ -40,6 +41,8 @@ type
 
   FactsFinding* = tuple[chain, obj, what: string]
     ## One finding: the chain, the object (a tree-relative key) and what is wrong.
+
+proc hiddenPart*(data: string): string
 
 proc addSourceBundle*(refs: var ValueReferences, lines: var HashSet[string],
                       data: string): string =
@@ -63,6 +66,10 @@ proc addSourceBundle*(refs: var ValueReferences, lines: var HashSet[string],
       continue
     if content.getStr.strip.len > 0: someText = true
     for l in sourceLinesOf(content.getStr): lines.incl l
+  # Members are taken as they parse: the last of two with one name, and nothing of a comment
+  # or behind a zero byte. A bundle that holds more than that does not say all it holds.
+  let hidden = hiddenPart(data)
+  if hidden.len > 0: return "holds " & hidden
   if textless > 0: return "carries no text for " & $textless & " file(s) of its `sources`"
   if not someText: return "carries no text in its `sources`"
 

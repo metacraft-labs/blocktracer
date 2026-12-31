@@ -2160,6 +2160,109 @@ for (const [what, build] of BUNDLE_CLEAN) await passes(what, build);
   }
   ok(sourcesDigest() === SOURCES_DIGEST, `mutation "${name}": the sources and data files are unchanged (sha256)`);
 }
+// ── A FORM THE RULE DOES NOT KNOW IS REFUSED BY NAME ─────────────────────────
+// The replay in the facts, in every kind its writer does not write, stated by the facts and
+// by a trace record; and a call's contract address that is not one text.
+const SIDE_FACTS_AT = `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`;
+const factsWith = (native) => ({ chain: CHAIN, codeEdges: [{ address: A, codeHash: CLS }], native });
+const FORM_WHY = (why) => `states its replay in a form the rule does not know: ${why}`;
+const FORM_ARMS = [
+  ['a replay that is a text', { replay: 'any' }, 'native.replay is not an object'],
+  ['a replay that is a list', { replay: [{ sourceWithheld: B2D }] }, 'native.replay is not an object'],
+  ['a native member that is a list', [{ replay: { sourceWithheld: B2D } }], 'native is not an object'],
+  ['artifacts that are an object', { replay: { artifacts: { a: { bindingRefusal: B2D } } } }, 'native.replay.artifacts is not a list'],
+  ['an artifact that is a text', { replay: { artifacts: [{ address: A, contractClassId: CLS }, 'any'] } }, 'native.replay.artifacts[1] is not an object'],
+].map(([name, native, why]) => ({ name, build: sideBuild({ facts: factsWith(native) }), why: FORM_WHY(why), needle: `[executed-class] ${SIDE_FACTS_AT}: ${FORM_WHY(why)}` }));
+const recordStates = (replay) => (t) => {
+  sideBuild()(t);
+  inRecord(() => {}, { native: { replay }, codeEdges: [{ address: A, codeHash: CLS }] })(t);
+  // The generation the site switches to names the record as well.
+  const state = `d/${CHAIN}/g/2/txstate/${TX.slice(2, 6)}/${TX}.json`;
+  const root = JSON.parse(readFileSync(join(t.site, `d/${CHAIN}/g/2/root.json`), 'utf8'));
+  root.maps.txstate = [state];
+  put(t.site, `d/${CHAIN}/g/2/root.json`, root);
+  put(t.site, state, { ...JSON.parse(readFileSync(join(t.site, state), 'utf8')), traceVersion: RECORD.split('/')[3] });
+};
+FORM_ARMS.push({ name: 'artifacts that are an object, in the trace record', build: recordStates({ artifacts: { a: { bindingRefusal: B2D } } }),
+  why: FORM_WHY('native.replay.artifacts is not a list (with its trace record)'),
+  needle: `[executed-class] ${SIDE_FACTS_AT}: ${FORM_WHY('native.replay.artifacts is not a list (with its trace record)')}` });
+// The facts as they are stored are judged too, where a record replaces what they say; and so
+// are facts of a transaction that has no trace.
+FORM_ARMS.push({ name: 'a replay that is a text, in facts whose trace record states another', why: FORM_WHY('native.replay is not an object'),
+  build: (t) => { recordStates({ artifacts: [] })(t); put(t.live, SIDE_FACTS_AT, { chain: CHAIN, codeEdges: [], native: { replay: 'any' } }); },
+  needle: `[executed-class] ${SIDE_FACTS_AT}: ${FORM_WHY('native.replay is not an object')}` });
+const LONE_TX = `0x${hex('a transaction without a trace')}`;
+const LONE_FACTS = `d/${CHAIN}/tx/${LONE_TX.slice(2, 6)}/${LONE_TX}.json`;
+FORM_ARMS.push({ name: 'a replay that is a text, in facts the site brings without a trace', why: FORM_WHY('native.replay is not an object'), at: LONE_FACTS,
+  build: (t) => { sideBuild()(t); put(t.site, LONE_FACTS, { chain: CHAIN, codeEdges: [], native: { replay: 'any' } }); },
+  needle: `[executed-class] ${LONE_FACTS}: ${FORM_WHY('native.replay is not an object')}` });
+const FORM_CLEAN = [
+  ['facts the site brings without a trace', (t) => { sideBuild()(t); put(t.site, LONE_FACTS, { chain: CHAIN, codeEdges: [], native: { replay: null } }); }],
+  ['facts with a native member and no replay', sideBuild({ facts: factsWith({}) })],
+  ['facts whose replay is null', sideBuild({ facts: factsWith({ replay: null }) })],
+  ['facts whose replay states no artifacts', sideBuild({ facts: factsWith({ replay: { steps: 3 } }) })],
+  ['facts whose replay states its artifacts as a list', sideBuild({ facts: factsWith({ replay: { artifacts: [{ address: A, contractClassId: CLS, bindingRefusal: null }] } }) })],
+  ['a trace record that states its artifacts as a list', recordStates({ artifacts: [{ address: A, contractClassId: CLS }] })],
+];
+const ADDRESS_WHY = 'calls: call 1 states its contract address in a form the rule does not know';
+const calledWith = (args, address) => (t) => {
+  sideBuild()(t);
+  trace(t.site, { ...bytecodeOnly, body: bytecodeOnly.body.map((b, i) => (i === 2 ? { call: 1, ...(address ? { address } : {}), args } : b)) });
+};
+const ADDRESS_ARMS = [
+  ['a call whose contract address is a number', calledWith([{ name: 'contractAddress', value: { int: 5 } }])],
+  ['a call whose contract address is an empty text', calledWith([{ name: 'contractAddress', value: { string: '' } }])],
+  ['a call whose contract address is a list', calledWith([{ name: 'contractAddress', value: { seq: [{ string: A }] } }])],
+  ['a call that states its contract address twice', calledWith([{ name: 'contractAddress', value: { string: A } }], A)],
+].map(([name, build]) => ({ name, build, needle: ADDRESS_WHY }));
+const ADDRESS_CLEAN = [
+  ['a call whose contract address is a text', calledWith([{ name: 'contractAddress', value: { string: A } }])],
+  ['a call without a contract address', calledWith([])],
+];
+// A bundle that holds more than its members say as they parse.
+const HIDDEN_ARMS = [
+  ['its sources twice', `{"codeHash":"${CLS}","sources":{"/a.nr":{"content":"${KEPT_TEXT}"}},"sources":{"/b.nr":{"content":"fn b() {}"}}}`, 'a member given twice'],
+  ['a file twice', `{"codeHash":"${CLS}","sources":{"/a.nr":{"content":"${KEPT_TEXT}"},"/a.nr":{"content":"fn b() {}"}}}`, 'a member given twice'],
+  ['a comment', `{"codeHash":"${CLS}",/* ${KEPT_TEXT} */"sources":{"/b.nr":{"content":"fn b() {}"}}}`, 'a comment'],
+  ['a zero byte', `{"codeHash":"${CLS}","sources":{"/b.nr":{"content":"fn b() {}"}}}\0${KEPT_TEXT}`, 'a zero byte'],
+].map(([name, bytes, what]) => ({ name: `a withheld class's bundle with ${name}`, obj: KEPT_BUNDLE, why: `holds ${what}`,
+  build: withBundles((t) => put(t.live, KEPT_BUNDLE, bytes)), needle: `[source-bundle] ${KEPT_BUNDLE}: ${BUNDLE_WHY}holds ${what} (the served copy)` }));
+// A transaction that its facts alone withhold: the state entry states nothing against it, and
+// its class is admitted through other transactions.
+const factsAlone = (more = () => {}) => (t) => {
+  sideBuild({ facts: factsWith({ replay: { sourceWithheld: B2D, artifacts: [{ address: A, contractClassId: CLS }] } }) })(t);
+  more(t);
+};
+const KEPT_PATH = '/contracts/kept/src/main.nr';
+const valueSays = (text) => ({ ...bytecodeOnly, body: bytecodeOnly.body.map((b, i) => (i === 3 ? { ...b, values: [{ name: 'opcode', value: { string: text } }] } : b)) });
+const FACTS_ARMS = [
+  { name: 'a bundle cut off, of a class of a transaction its facts alone withhold', needle: `${BUNDLE_WHY}is not JSON`,
+    build: factsAlone((t) => put(t.live, KEPT_BUNDLE, WHOLE_BUNDLE.slice(0, -4))) },
+  { name: 'a value naming a path of that class\'s bundle', needle: `names the path '${KEPT_PATH}'`,
+    build: factsAlone((t) => { put(t.live, KEPT_BUNDLE, WHOLE_BUNDLE); trace(t.site, valueSays(`at ${KEPT_PATH}:5`)); }) },
+];
+const FACTS_CLEAN = [
+  ['a transaction its facts alone withhold, with its class\'s bundles whole', factsAlone((t) => put(t.live, KEPT_BUNDLE, WHOLE_BUNDLE))],
+  ['the same value where nothing withholds the transaction', (t) => { sideBuild()(t); put(t.live, KEPT_BUNDLE, WHOLE_BUNDLE); trace(t.site, valueSays(`at ${KEPT_PATH}:5`)); }],
+];
+await arms(FORM_ARMS);
+await arms(ADDRESS_ARMS);
+await arms(HIDDEN_ARMS);
+await arms(FACTS_ARMS);
+for (const [what, build] of [...FORM_CLEAN, ...ADDRESS_CLEAN, ...FACTS_CLEAN]) await passes(what, build);
+const NO_FORM = [STR, '  if why.len > 0:\n    result.add (factsRel, ', '  if false:\n    result.add (factsRel, '];
+const NO_ADDRESS = [CS, '    if c.addressUnknown:\n', '    if false:\n'];
+const NO_HIDDEN = [SFR, '  if hidden.len > 0: return "holds " & hidden\n', '  discard hidden\n'];
+const FACTS_ASIDE = (file) => [file, 'if a.admitted and not factsWithhold:', 'if a.admitted:'];
+for (const [name, edit, list] of [['a replay in an unknown form passed over', NO_FORM, FORM_ARMS], ['an address in an unknown form passed over', NO_ADDRESS, ADDRESS_ARMS],
+  ['a hidden part of a bundle passed over', NO_HIDDEN, HIDDEN_ARMS], ['the facts\' withholding not asked for the classes', FACTS_ASIDE(HS), FACTS_ARMS]]) {
+  const bin = buildMutant(name, [edit]);
+  for (const a of list) {
+    const r = await run(scenario(a.build), [], { helper: bin, cache: join(WORK, 'cache-mutant') });
+    ok(r.code === 0, `mutation "${name}": ${a.name}: it passes (the arm goes red)`, r.text);
+  }
+  ok(sourcesDigest() === SOURCES_DIGEST, `mutation "${name}": the sources and data files are unchanged (sha256)`);
+}
 await mutantLoses({ name: 'the side files not matched against the patterns', edits: [[HS, '  sideFilePathFindings()\n\n', '  if false: sideFilePathFindings()\n\n']],
   arms: [0, 1, 2, 3, 4, 17].map((i) => SIDE_ARMS[i].name) }, SIDE_ARMS);
 await mutantLoses({ name: 'files of no known kind not refused', edits: [[HS, '    for rel in unknownTraceFiles: failSide(', '    for rel in unknownTraceFiles: (if false: failSide('],
@@ -2729,6 +2832,28 @@ console.log('the publisher scans the containers it serves in process, with no ve
       const r = bare(t, passedOver);
       ok(r.status === 0 && servedGen(t.live) === '2', `MUTANT (an unreadable source bundle passed over): ${a.name}: the chain switches (the arm goes red)`, r.stderr);
     }
+    // A form the rule does not know, by the publisher.
+    for (const a of [...FORM_ARMS.map((x) => ({ ...x, said: `${x.at ?? SIDE_FACTS_AT}: [executed-class] ${x.why}` })), ...ADDRESS_ARMS.map((x) => ({ ...x, said: ADDRESS_WHY })),
+      ...HIDDEN_ARMS.map((x) => ({ ...x, said: bundleSaid(x) })), ...FACTS_ARMS.map((x) => ({ ...x, said: x.needle }))]) {
+      const t = scenario(a.build);
+      const before = storeOf(t.live);
+      const r = bare(t);
+      ok(r.status === 1 && r.stderr.includes(a.said) && storeOf(t.live) === before, `${a.name}: the publisher refuses it and writes nothing`, r.stderr);
+    }
+    for (const [what, build] of [...FORM_CLEAN, ...ADDRESS_CLEAN, ...FACTS_CLEAN]) {
+      const t = scenario(build);
+      const r = bare(t);
+      ok(r.status === 0 && servedGen(t.live) === '2', `CONTROL: ${what}: the chain switches`, r.stderr);
+    }
+    for (const [name, [file, from, to], list] of [['a replay in an unknown form passed over', NO_FORM, FORM_ARMS], ['an address in an unknown form passed over', NO_ADDRESS, ADDRESS_ARMS],
+      ['a hidden part of a bundle passed over', NO_HIDDEN, HIDDEN_ARMS], ['the facts\' withholding not asked for the classes', FACTS_ASIDE(PS), FACTS_ARMS]]) {
+      const bin = mutantPublisher(name, file, from, to);
+      for (const a of list) {
+        const t = scenario(a.build);
+        const r = bare(t, bin);
+        ok(r.status === 0 && servedGen(t.live) === '2', `MUTANT (${name}): ${a.name}: the chain switches (the arm goes red)`, r.stderr);
+      }
+    }
     for (const [name, file, from, to, arm, more] of [
       ['side files the patterns match', SFR, '    if plain > 0:\n', '    if false:\n', 0],
       ['the names of members', SFR, '      for k, x in node:\n        text(k, false)\n', '      for k, x in node:\n', 3,
@@ -3292,6 +3417,11 @@ const tally = (18 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 4
   // mutant (its target found once, all sixteen red, its sources unchanged); by the publisher:
   // the same arms and controls, one the origin does not return, and the mutant.
   + 16 + 4 + 2 + (1 + 16 + 1) + 16 + 1 + 4 + 16
+  // A form the rule does not know, by the check: eight arms about the replay, four about an
+  // address, four about a bundle's hidden part and two about a transaction its facts alone
+  // withhold, ten controls, and a mutant for each kind (its target found once, all its arms
+  // red, its sources unchanged); by the publisher: the same arms, controls and mutants.
+  + (8 + 4 + 4 + 2) + (6 + 2 + 2) + (18 + 4 * 2) + (8 + 4 + 4 + 2) + (6 + 2 + 2) + (8 + 4 + 4 + 2)
   // The scan's inputs: three refusals, the unknown option, scanned-publish, and the mutant.
   + 6
   // A stored container that differs from the tree's: refused, its control, the mutant.

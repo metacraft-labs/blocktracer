@@ -87,7 +87,8 @@
 //     (`native.replay.sourceWithheld`, or any `artifacts[].bindingRefusal`) shows
 //     none anywhere: no bundle, position, source-level claim or source path, no
 //     debug data in its own containers, call trace or listing, and no refused
-//     class's pointer naming a bundle.
+//     class's pointer naming a bundle. Facts whose replay has a form the rule does not
+//     know are refused by name.
 //
 // THE VERDICT THE PUBLISH IS BOUND TO (`--verdict-out FILE`). Static-Site-Architecture
 // §2.1a, "The publish runs the container scan itself": `blocktracer-publish` switches a

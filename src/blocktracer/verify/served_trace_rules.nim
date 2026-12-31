@@ -433,6 +433,34 @@ proc factsWithholding*(facts: JsonNode): FactsWithholding =
 
 proc withholds*(w: FactsWithholding): bool = w.why.len > 0
 
+proc factsFormWhyNot*(facts: JsonNode): string =
+  ## Why the replay that `facts` state has a form `factsWithholding` does not know, or "".
+  ## Known: no `native`, no `replay` in it, no `artifacts` in that (absent or `null`), and
+  ## otherwise an object, an object, and a list of objects, as the ingest writes them.
+  if facts == nil or facts.kind != JObject: return "the facts are not an object"
+  let native = facts{"native"}
+  if native == nil or native.kind == JNull: return
+  if native.kind != JObject: return "native is not an object"
+  let replay = native{"replay"}
+  if replay == nil or replay.kind == JNull: return
+  if replay.kind != JObject: return "native.replay is not an object"
+  let arts = replay{"artifacts"}
+  if arts == nil or arts.kind == JNull: return
+  if arts.kind != JArray: return "native.replay.artifacts is not a list"
+  for i, a in arts.getElems:
+    if a.kind != JObject: return "native.replay.artifacts[" & $i & "] is not an object"
+
+proc factsFormFindings*(factsRel: string, stored, withRecord: JsonNode): seq[RuleFinding] =
+  ## The facts at `factsRel`, as they are stored and with what the transaction's trace record
+  ## adds: a replay in a form the rule does not know is refused by the object's name.
+  var why = factsFormWhyNot(stored)
+  if why.len == 0:
+    why = factsFormWhyNot(withRecord)
+    if why.len > 0: why.add " (with its trace record)"
+  if why.len > 0:
+    result.add (factsRel, "states its replay in a form the rule does not know: " & why &
+      ", so whether it withholds the transaction's source cannot be read")
+
 proc showsWhat(what, why: string): string =
   what & " for a transaction whose facts withhold source (" & why & ")"
 

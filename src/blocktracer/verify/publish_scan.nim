@@ -276,6 +276,8 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
           let cls = e{"codeHash"}.getStr
           if ad.len > 0 and cls.len > 0: subject.classOfAddress[ad] = cls
           if cls.len > 0 and cls notin codeHashes: codeHashes.add cls
+      # Facts that withhold the transaction show none of its classes either.
+      let factsWithhold = factsWithholding(facts).withholds
       var decisionError = ""
       for cls in codeHashes:
         if txWithheld.len > 0:
@@ -283,7 +285,7 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
           continue
         let a = admissionOf(chain, cls, true, synthetic, read)
         if a.error.len > 0: decisionError = a.error
-        if a.admitted: subject.shown.incl cls else: subject.withheld.incl cls
+        if a.admitted and not factsWithhold: subject.shown.incl cls else: subject.withheld.incl cls
       if decisionError.len > 0:
         fail(crel, "the current decision for its classes cannot be formed: " & decisionError)
         continue
@@ -439,6 +441,8 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
         finding(d / "manifest.json", "[trace] " & factsWhy &
           ", so what its trace directory serves cannot be judged")
       continue
+    for x in factsFormFindings(factsRel, factsNode, facts):
+      finding(x.obj, "[executed-class] " & x.what)
     let own = recorderOwnPath(row{"recorder"}{"id"}.getStr, tx)
     let judged = chainJudgedBySourceDisplay(treeDir, chain)
     let synthetic = generationSynthetic(chain)
@@ -530,6 +534,8 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
       continue
     let chain = k.split('/')[1]
     let tx = k.extractFilename.changeFileExt("")
+    if not isRecord:
+      for x in factsFormFindings(k, f, f): finding(x.obj, "[executed-class] " & x.what)
     if isRecord:
       if not addsReplay(f): continue
       let key = keyOf(chain, tx)
@@ -539,6 +545,8 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
           "serves cannot be judged")
         continue
       f = withReplay(facts, f)
+      for x in factsFormFindings(key.factsPath, facts, f):
+        finding(x.obj, "[executed-class] " & x.what)
     var withheld = ""
     let row = rowOf(chain)
     if row != nil and chainJudgedBySourceDisplay(treeDir, chain):

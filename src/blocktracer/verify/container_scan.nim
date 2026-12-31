@@ -100,6 +100,9 @@ type
     entryStep*, exitStep*: uint64
     depth*: int
     address*: string
+    addressUnknown*: bool
+      ## The argument is there and is not one text that says something: which class ran in
+      ## the call is not known. A call without the argument is the recorder's own frame.
 
   ValueText* = object
     ## One text a decoded variable value carries — a string, a raw or error text,
@@ -484,7 +487,10 @@ proc decodeContainerFacts*(raw: string): Result[ContainerFacts, string] =
       let name = ? r.varname(a.varnameId)
       if name == ContractAddressArg:
         let v = decodeValueBytesToJson(a.value)
-        call.address = (if v.kind == JObject: v{"text"}.getStr else: "")
+        let said = (if v.kind == JObject and v{"kind"}.getStr == "String": v{"text"}.getStr
+                    else: "")
+        if said.len == 0 or call.address.len > 0: call.addressUnknown = true
+        call.address = said
       ? facts.addValue(-1, ck, int(a.varnameId), "call " & $k & ", argument #" &
                        $a.varnameId, a.value)
     if c.returnValue.len > 0 and
@@ -679,8 +685,12 @@ proc withheldDebugFindings*(f: ContainerFacts, s: ScanSubject): seq[ScanFinding]
   ## object names no class at all shows nothing, so all of its debug data is judged.
   ##
   ## Whatever the decision, a call at an address the transaction maps to no class
-  ## fails: which class ran there is a doubt, and every doubt withholds.
+  ## fails: which class ran there is a doubt, and every doubt withholds. So does a call that
+  ## states its address in a form the rule does not know.
   for k, c in f.calls:
+    if c.addressUnknown:
+      result.add ScanFinding(member: "calls", what: "call " & $k & " states its contract " &
+        "address in a form the rule does not know, so which class ran there is not known")
     if c.address.len > 0 and c.address.toLowerAscii notin s.classOfAddress:
       result.add ScanFinding(member: "calls", what: "call " & $k & " ('" & c.function &
         "') runs at address " & c.address & ", which the transaction maps to no class")

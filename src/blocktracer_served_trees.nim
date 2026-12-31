@@ -640,6 +640,8 @@ proc main(): int =
             if ad.len == 0 or cls.len == 0: continue
             if ad notin subject.classOfAddress: subject.classOfAddress[ad] = cls
             if cls notin codeHashes: codeHashes.add cls
+      # Facts that withhold the transaction show none of its classes either.
+      let factsWithhold = factsWithholding(txObj).withholds
       var decisionError = ""
       for cls in codeHashes:
         if txWithheld.len > 0:
@@ -647,7 +649,7 @@ proc main(): int =
           continue
         let a = admissionOf(chain, cls, true, synthetic, read)
         if a.error.len > 0: decisionError = a.error
-        if a.admitted: subject.shown.incl cls else: subject.withheld.incl cls
+        if a.admitted and not factsWithhold: subject.shown.incl cls else: subject.withheld.incl cls
       for cls in codeHashes:
         if cls notin subject.withheld: continue
         let k = chain & "/" & cls
@@ -668,7 +670,7 @@ proc main(): int =
       addrLines.sort()
       let addrDigest = sha256Hex(addrLines.join("\n"))
       let decision = decisionFromPointers(chain,
-        (if txWithheld.len > 0: newSeq[string]() else: codeHashes), true, synthetic, read)
+        (if txWithheld.len > 0 or factsWithhold: newSeq[string]() else: codeHashes), true, synthetic, read)
       # …AND THE OBJECTS BESIDE EACH OF ITS CONTAINERS, in whichever tree holds them:
       # no recommended bundle, no source-level claim, no position stream, and no call
       # frame carrying a name, path, line or arguments from debug information.
@@ -678,7 +680,7 @@ proc main(): int =
         for x in txWithheldListingFindings(d, recorderOwnPath(recorderId, tx), tx, servedObject,
                                            txWithheldReason(tx, txWithheld)):
           failSide("withheld-trace", chain, x.obj, x.what)
-      elif not factsWithholding(txObj).withholds:
+      elif not factsWithhold:
         # …AND, where only some of its classes are withheld, nothing of one of those. Where
         # the facts withhold the transaction, `executedClassFindings` judges more strictly.
         for x in classWithheldTraceFindings(d, recorderOwnPath(recorderId, tx), tx, servedObject,
@@ -1004,6 +1006,7 @@ proc main(): int =
           "source is withheld cannot be read")
         continue
       let f = withReplay(stored, record.node)
+      for x in factsFormFindings(rel, stored, f): fail("executed-class", chain, x.obj, x.what)
       let w = factsWithholding(f)
       if not w.withholds: continue
       let why = w.why

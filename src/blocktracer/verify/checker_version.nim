@@ -15,7 +15,7 @@
 
 import std/os
 
-const ContainerScanVersion* = "container-scan/8"
+const ContainerScanVersion* = "container-scan/9"
   ## Part of every cache key a caller derives from this module's verdict: a change
   ## to what is decoded or how it is judged changes this, so no verdict reached by
   ## an older rule is reused (`verify/container_scan`'s rules). `/2`: variable values are decoded and judged. `/3`:
@@ -25,7 +25,8 @@ const ContainerScanVersion* = "container-scan/8"
   ## strings and every member's stored bytes are matched against the private-path
   ## patterns, and a path-table entry an upstream allow-list entry lists is marked
   ## excusable rather than reported outright. `/8`: an excusable text carries EVERY
-  ## allow-list entry that lists it (`excuseGroups`), not only the first.
+  ## allow-list entry that lists it (`excuseGroups`), not only the first. `/9`: a call whose
+  ## contract address is not one text is refused.
 
 const ServedTreesVersion* = "served-trees/12"
   ## /8: above both lines it joins, so no verdict cached by either is reused: the
@@ -40,7 +41,8 @@ const ServedTreesVersion* = "served-trees/12"
   ## /11: where source is withheld they hold only the members their writers write; their
   ## bytes are matched, one that is not plain JSON is refused, and so is a link under `t/`.
   ## /12: a source bundle of a withheld class that cannot be read, or carries no sources, is
-  ## refused, in either tree.
+  ## refused, in either tree, and so are facts whose replay has a form the rule does not know.
+  ## A transaction that its facts withhold is judged with every class withheld.
 const TraceFormatSrc* {.strdefine.} = ""
   ## The pinned library's source path the build was handed (its store path names
   ## its content), part of the checker version.
