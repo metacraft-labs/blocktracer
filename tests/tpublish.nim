@@ -885,6 +885,32 @@ method fetchTagged(s: DeafStore, key: string):
   if key == idxKey: ("", foUnreadable, "")
   else: procCall fetchTagged(LocalObjectStore(s), key)
 
+type TiredStore = ref object of LocalObjectStore
+  ## The real store, which cannot return a key of `tired` that many more times.
+  tired: Table[string, int]
+  asked: seq[string]
+
+method fetch(s: TiredStore, key: string): tuple[data: string, outcome: FetchOutcome] =
+  s.asked.add key
+  if s.tired.getOrDefault(key) > 0:
+    dec s.tired[key]
+    return ("", foUnreadable)
+  procCall fetch(LocalObjectStore(s), key)
+
+suite "a stored object is asked for three times":
+  test "one that comes at the third try is read, one that does not is named, one that is gone is neither":
+    let dir = tmp("read-back")
+    let plain = newLocalObjectStore(dir)
+    for k in ["at-once", "third", "never"]: plain.put(k, "bytes of " & k)
+    let s = TiredStore(root: dir, tired: {"third": 2, "never": 3}.toTable)
+    let (data, unreadable) = s.readBack(["at-once", "third", "never", "gone"].toHashSet, pauseMs = 0)
+    check data == {"at-once": "bytes of at-once", "third": "bytes of third"}.toTable
+    check unreadable == ["never"].toHashSet
+    check s.asked.count("at-once") == 1
+    check s.asked.count("third") == 3
+    check s.asked.count("never") == 3
+    check s.asked.count("gone") == 1
+
 proc layer(chain, dir: string): JsonNode =
   %*{"dir": dir, "chain": chain, "entryCount": 1, "shards": ["03"]}
 

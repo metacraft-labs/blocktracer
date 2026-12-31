@@ -11,13 +11,14 @@
 ##   Its manifest recommends no source bundle and claims no `execution.sourceLevel`, no
 ##   `positions.json` is served beside its container, no frame of its
 ##   `calltrace.json` carries a name, path, line or arguments from debug information
-##   (`source_display.frameFromDebug`), and its `instructions.json` places nothing in
-##   source; a call trace or listing that does not parse fails. `txWithheldTraceFindings`,
-##   `txWithheldListingFindings`.
+##   (`source_display.frameFromDebug`), and the call trace and `instructions.json` hold no
+##   member that their writers do not write; one that does not parse fails.
+##   `txWithheldTraceFindings`, `txWithheldListingFindings`.
 ## * THE CURRENT DECISION WITHHOLDS SOME OF ITS CLASSES, and not the transaction: no call
 ##   frame and no positioned step of such a class, or of a class that nothing states,
 ##   carries debug information, no path is named that a shown class does not use, and the
-##   listing places nothing in source. `classWithheldTraceFindings`. Where the facts
+##   listing places nothing in source. `classWithheldTraceFindings`. The members of the three
+##   files are the same closed list. Where the facts
 ##   withhold the transaction too, their rule (below) is the stricter one and judges alone.
 ## * ITS SERVED FACTS WITHHOLD IT (`native.replay.sourceWithheld`, or any
 ##   `native.replay.artifacts[].bindingRefusal`). The facts claim no source level and
@@ -95,18 +96,6 @@ proc txWithheldReason*(tx, reason: string): string =
   "transaction " & tx & " is withheld by the generation the chain will serve (" &
     reason & ")"
 
-proc listingInSource(j: JsonNode, own: string): tuple[path: bool, keys: seq[string]] =
-  ## What an instruction listing places in source: whether its `path` is another one than
-  ## `own`, the recorder's own path for the transaction ("" when it writes none), and the
-  ## key path of every other source-placing member it sets.
-  var keys: seq[string]
-  deepKeysSet(j, SourceKeys, "", keys)
-  for k in keys:
-    if k == "path":
-      let p = j{"path"}
-      result.path = p == nil or p.kind != JString or own.len == 0 or p.getStr.toLowerAscii != own
-    else: result.keys.add k
-
 proc txWithheldTraceFindings*(dir: string, manifest: JsonNode, read: ServedObjectRead,
                               why: string): seq[RuleFinding] =
   ## The objects of trace directory `dir` (its manifest `manifest`) of a transaction the
@@ -131,10 +120,158 @@ proc txWithheldTraceFindings*(dir: string, manifest: JsonNode, read: ServedObjec
       result.add (dir & "/calltrace.json", why & " and " & $fromDebug &
         " call frame(s) carry debug information")
 
-proc listingFindings(acc: var seq[RuleFinding], dir, own: string, read: ServedObjectRead,
+# ── The members a side file may hold where source is withheld ─────────────────────
+#
+# A CLOSED LIST, not a list of forbidden names: a member that is not here, or that has
+# another type, is refused by name. It applies where a transaction's or a class's source
+# is withheld.
+#
+# The list is what the writers write. `src/blocktracer/chain/ingest.nim` publishes
+# `instructions.json` and `calltrace.json` with every member the capture's file has, so
+# their writers are the tools that derive them from a recording; it writes
+# `positions.json` itself, from a fixed list. A tool that writes one more member has to add
+# it here, or withheld transactions are refused. `null` says nothing and is always let
+# through, and so is a member that is missing.
+
+const DerivedFoldRules = {
+  # `DEFAULT_FOLD_RULES` of `tools/chain/fold_rules.mjs`, word for word. The self-test
+  # publishes a withheld transaction with that file's own rules, so a changed sentence
+  # there fails here first.
+  "noir-stdlib": "Noir's standard library — hashing, comparison, Option and operator " &
+    "machinery that the contract calls but does not contain",
+  "vendored-crate": "a third-party crate vendored in through nargo — poseidon2 is here, " &
+    "and it is the single largest consumer of steps in a typical Aztec public call"}
+
+proc isListOf(n: JsonNode, kinds: set[JsonNodeKind]): bool =
+  if n.kind != JArray: return false
+  for x in n:
+    if x.kind notin kinds: return false
+  true
+
+proc isSchema(n: JsonNode, name: string): bool =
+  ## `<name>/<number>`: the writer's own name, whatever its version.
+  if n.kind != JString: return false
+  let parts = n.getStr.split('/')
+  parts.len == 2 and parts[0] == name and parts[1].len in 1 .. 4 and parts[1].allCharsInSet(Digits)
+
+proc isTx(n: JsonNode, tx: string): bool =
+  n.kind == JString and tx.len > 0 and cmpIgnoreCase(n.getStr, tx) == 0
+
+proc isMeasuredBy(n: JsonNode): bool =
+  ## `tools/chain/<tool>.mjs (read from the container)`, what every deriving tool states.
+  const head = "tools/chain/"
+  const tail = ".mjs (read from the container)"
+  if n.kind != JString: return false
+  let s = n.getStr
+  s.len > head.len + tail.len and s.startsWith(head) and s.endsWith(tail) and
+    s[head.len ..< s.len - tail.len].allCharsInSet({'a'..'z', '0'..'9', '-'})
+
+proc isTime(n: JsonNode): bool =
+  n.kind == JString and n.getStr.len <= 40 and
+    n.getStr.allCharsInSet(Digits + {'T', 'Z', ':', '-', '+', '.'})
+
+proc isFoldRules(n: JsonNode): bool =
+  if n.kind != JArray: return false
+  for r in n:
+    if r.kind != JObject or r.len != 2 or r{"id"} == nil or r{"why"} == nil: return false
+    if (r{"id"}.getStr, r{"why"}.getStr) notin DerivedFoldRules: return false
+  true
+
+proc listingMember(k: string, v: JsonNode, tx: string): bool =
+  ## Whether `instructions.json` may hold `k` with the value `v`. Written by
+  ## `tools/chain/derive-instructions.mjs` (its `payload`); `l2` is null when the gas meter
+  ## did not move. The value of `path` is judged on its own (`listingFindings`).
+  case k
+  of "schema": v.isSchema("avm-instructions")
+  of "tx": v.isTx(tx)
+  of "isa": v.kind == JString and v.getStr == "aztec-avm"
+  of "path": true
+  of "steps", "counters": v.kind == JInt
+  of "pc", "op", "l2", "ctx": v.isListOf({JInt, JNull})
+  else: false
+
+proc callTraceMember(k: string, v: JsonNode, tx: string): bool =
+  ## Whether `calltrace.json` may hold `k` with the value `v` beside its frames. Written by
+  ## `tools/chain/derive-calltrace.mjs` (its `out`): `readWithAcceptShiftedGlobalIndex` only
+  ## in a run with that option, and `foldRules` empty with `--no-fold`. The ingest recounts
+  ## `foldedFrames` and `foldedSteps` (`source_display.retallyFolds`).
+  case k
+  of "schema": v.isSchema("avm-call-frames")
+  of "tx": v.isTx(tx)
+  of "callsOpened", "frames", "steps", "foldedFrames", "foldedSteps": v.kind == JInt
+  of "foldRules": v.isFoldRules
+  of "measuredPostHoc", "readWithAcceptShiftedGlobalIndex": v.kind == JBool
+  of "measuredBy": v.isMeasuredBy
+  of "frame": v.kind == JArray
+  else: false
+
+proc bytecodeFrameMember(k: string, v: JsonNode): bool =
+  ## Whether a call frame that shows nothing in source may hold `k` with the value `v`.
+  ## Written by `tools/chain/lib/calltrace_frames.mjs` (`strip`); the ingest then takes out
+  ## the source (`source_display.stripDebugFromFrame`), the fold marks too, because which
+  ## frames are folded is decided from their paths.
+  case k
+  of "name": v.kind == JString and isRecorderFrameName(v.getStr)
+  of "depth", "step", "endStep": v.kind == JInt
+  of "args": v.kind == JArray and v.len == 0
+  of "contractAddress":
+    v.kind == JString and v.getStr.len in 3 .. 66 and v.getStr.startsWith("0x") and
+      v.getStr[2 .. ^1].allCharsInSet(HexDigits)
+  of "hiddenDescendants", "hiddenSteps": v.kind == JInt and v.getInt == 0
+  else: false     # `path`, `line`, `foldedBy` and `foldWhy` among them: null, or refused
+
+proc positionsMember(k: string, v: JsonNode, tx: string, none: bool): bool =
+  ## Whether `positions.json` may hold `k` with the value `v`. The ingest writes `schema`,
+  ## `tx`, `steps`, `positioned`, `artifactRung`, `measuredPostHoc`, `measuredAt`, `paths`,
+  ## `pathId`, `line` and `column`. `measuredBy` and `readWithAcceptShiftedGlobalIndex` are
+  ## in the capture's file (`tools/chain/derive-positions.mjs`), which the ingest does not
+  ## copy whole. Which paths and steps may be stated is judged on its own; `none`: no step.
+  case k
+  of "schema": v.isSchema("avm-source-positions")
+  of "tx": v.isTx(tx)
+  of "steps", "positioned", "artifactRung": v.kind == JInt
+  of "measuredPostHoc", "readWithAcceptShiftedGlobalIndex": v.kind == JBool
+  of "measuredAt": v.isTime
+  of "measuredBy": v.isMeasuredBy
+  of "paths": v.isListOf({JString})
+  of "pathId", "line", "column": v.isListOf(if none: {JNull} else: {JInt, JNull})
+  else: false
+
+template membersNot(n: JsonNode, at: string, allowed: untyped): seq[string] =
+  ## The members of the object `n` for which `allowed` (over `k` and `v`) does not hold,
+  ## as a finding names them. A name that is no plain identifier could itself be the text
+  ## that must not be shown, so it is not repeated.
+  var acc: seq[string]
+  for k {.inject.}, v {.inject.} in n:
+    if v.kind != JNull and not allowed:
+      acc.add at & (if k.len in 1 .. 40 and k.allCharsInSet(Letters + Digits + {'_'}): k
+                    else: "(a name that is no identifier)")
+  acc
+
+proc frameFromDebug(f: JsonNode): bool =
+  f.kind == JObject and frameFromDebug(f{"name"}, f{"path"}, f{"line"}, f{"args"})
+
+proc frameMembersNot(f: JsonNode): seq[string] =
+  ## What a frame that shows nothing in source may not hold, beyond what `frameFromDebug`
+  ## already says of it.
+  if f.kind != JObject: @["frame (no object)"]
+  elif frameFromDebug(f): @[]
+  else: membersNot(f, "frame.", bytecodeFrameMember(k, v))
+
+proc foreignMembers(acc: var seq[RuleFinding], at, why, what: string, foreign: seq[string]) =
+  if foreign.len == 0: return
+  var names: seq[string]
+  for f in foreign:
+    if names.len < 6 and f notin names: names.add f
+  acc.add (at, why & " and this " & what & " holds " & $foreign.len & " member(s) that its " &
+    "writers do not write, or not with this type: " & names[0 ..< min(5, names.len)].join(", ") &
+    (if names.len > 5: ", …" else: ""))
+
+proc listingFindings(acc: var seq[RuleFinding], dir, own, tx: string, read: ServedObjectRead,
                      why: string) =
-  ## The instruction listing of `dir`, where nothing of the transaction, or of one of its
-  ## classes, may be shown in source.
+  ## The instruction listing of `dir`, where nothing of the transaction `tx`, or of one of
+  ## its classes, may be shown in source: its `path` is `own`, the recorder's own path for
+  ## the transaction ("" when it writes none), and it holds no member but a listing's.
   let at = dir & "/instructions.json"
   let ins = read(at)
   if not ins.present: return
@@ -142,38 +279,21 @@ proc listingFindings(acc: var seq[RuleFinding], dir, own: string, read: ServedOb
     acc.add (at, why & " and this file does not parse as a JSON object, so what it shows " &
       "cannot be read")
     return
-  let placed = listingInSource(ins.node, own)
-  if placed.path:
+  let p = ins.node{"path"}
+  if p != nil and p.kind != JNull and
+     (p.kind != JString or own.len == 0 or p.getStr.toLowerAscii != own):
     acc.add (at, why & " and this listing names a path other than the transaction's own " &
       "instruction path")
-  if placed.keys.len > 0:
-    acc.add (at, why & " and this listing places " & $placed.keys.len & " item(s) in source")
+  acc.foreignMembers(at, why, "listing", membersNot(ins.node, "", listingMember(k, v, tx)))
 
-proc frameExtras(f: JsonNode): bool =
-  ## Whether a call frame carries what `frameFromDebug` does not look at: it is no object,
-  ## or sets a source-placing member other than its own `path` and `line`.
-  if f.kind != JObject: return true
-  var keys: seq[string]
-  deepKeysSet(f, SourceKeys, "", keys)
-  for k in keys:
-    if k notin ["path", "line"]: return true
-
-proc besideFrames(cf: JsonNode): int =
-  ## How many source-placing members a call trace sets outside its frames.
-  for k, v in cf:
-    if k == "frame": continue
-    var keys: seq[string]
-    deepKeysSet(%*{k: v}, SourceKeys, "", keys)
-    result += keys.len
-
-proc txWithheldListingFindings*(dir, own: string, read: ServedObjectRead,
+proc txWithheldListingFindings*(dir, own, tx: string, read: ServedObjectRead,
                                 why: string): seq[RuleFinding] =
-  ## The further rules for the same transaction (`why`): a call
-  ## trace or instruction listing that does not parse as an object, a listing that places
-  ## anything in source, and a call trace that does so by another member than a frame's
-  ## `path` or `line`. The listing's own `path` is `own`, the recorder's own path for the
-  ## transaction ("" for a recorder this check does not know: every path fails).
-  result.listingFindings(dir, own, read, why)
+  ## The further rules for the same transaction `tx` (`why`): a call
+  ## trace or instruction listing that does not parse as an object, a listing under another
+  ## path than `own`, the recorder's own path for the transaction ("" for a recorder this
+  ## check does not know: every path fails), and any member that the writers of the two
+  ## files do not write.
+  result.listingFindings(dir, own, tx, read, why)
   let at = dir & "/calltrace.json"
   let cf = read(at)
   if not cf.present: return
@@ -181,55 +301,66 @@ proc txWithheldListingFindings*(dir, own: string, read: ServedObjectRead,
     result.add (at, why & " and this file does not parse as a JSON object, so what it shows " &
       "cannot be read")
     return
-  var extra = besideFrames(cf.node)
-  let frames = cf.node{"frame"}
-  if frames != nil and frames.kind == JArray:
-    for f in frames:
-      if frameExtras(f): inc extra
-  if extra > 0:
-    result.add (at, why & " and " & $extra & " part(s) of this call trace name source in " &
-      "another member than a frame's path or line")
+  var foreign = membersNot(cf.node, "", callTraceMember(k, v, tx))
+  for f in cf.node{"frame"}.getElems: foreign.add frameMembersNot(f)
+  result.foreignMembers(at, why, "call trace", foreign)
 
 # ── The current decision withholds some of its classes ───────────────────────────
 
-proc classWithheldTraceFindings*(dir, own: string, read: ServedObjectRead,
+proc namesNoClass*(edges: JsonNode): bool =
+  ## Whether an executed contract of `codeEdges` is stated without its class. The ingest
+  ## writes such an edge for a contract whose class the capture could not resolve.
+  if edges != nil and edges.kind == JArray:
+    for e in edges:
+      if e{"codeHash"}.getStr.len == 0: return true
+
+proc classWithheldTraceFindings*(dir, own, tx: string, read: ServedObjectRead,
                                  classOfAddress: Table[string, string],
-                                 shown, withheld: HashSet[string]): seq[RuleFinding] =
-  ## The side files of trace directory `dir`, of a transaction that ran the classes `shown`
+                                 shown, withheld: HashSet[string],
+                                 edgeWithoutClass: bool): seq[RuleFinding] =
+  ## The side files of trace directory `dir`, of the transaction `tx` that ran the classes `shown`
   ## and `withheld` (the current decision for each) at the addresses `classOfAddress`, and
   ## whose recorder's own path is `own`. Unless every class is shown, a frame or a step that
   ## ran in another class than a shown one, or in a class that no recorded address states,
   ## carries nothing from debug information; the position stream names no path that no step
   ## of a shown class uses; and the listing places nothing in source. A transaction for which
-  ## no class is stated shows nothing.
-  if withheld.len == 0 and shown.len > 0: return
-  let why = "a class of this transaction is not shown in source by the current decision"
-  result.listingFindings(dir, own, read, why)
+  ## no class is stated shows nothing. A contract whose class nothing states is judged as a
+  ## withheld one: an edge without a class (`edgeWithoutClass`), or a frame at an address no
+  ## edge names. Where that is all that is withheld, a step no contract's frame spans keeps
+  ## its position, as in the ingest.
   let cfAt = dir & "/calltrace.json"
   let cf = read(cfAt)
+  let frames = (if cf.node != nil and cf.node.kind == JObject: cf.node{"frame"} else: nil)
+  var unstated = edgeWithoutClass
+  for f in frames.getElems:
+    let ad = (if f.kind == JObject: f{"contractAddress"}.getStr.toLowerAscii else: "")
+    if ad.len > 0 and ad notin classOfAddress: unstated = true
+  if withheld.len == 0 and shown.len > 0 and not unstated: return
+  let onlyUnstated = withheld.len == 0 and shown.len > 0
+  let why = "a class of this transaction is not shown in source by the current decision"
+  result.listingFindings(dir, own, tx, read, why)
   var spans: seq[FrameSpan]
   if cf.present:
     if cf.node == nil or cf.node.kind != JObject:
       result.add (cfAt, why & " and this file does not parse as a JSON object, so what it " &
         "shows cannot be read")
     else:
-      var unbound = besideFrames(cf.node)
-      let frames = cf.node{"frame"}
-      if frames != nil and frames.kind == JArray:
-        for f in frames:
-          if f.kind != JObject:
-            inc unbound
-            continue
+      var unbound = 0
+      var foreign = membersNot(cf.node, "", callTraceMember(k, v, tx))
+      for f in frames.getElems:
+        if f.kind == JObject:
           let e = f{"endStep"}
           spans.add FrameSpan(step: f{"step"}.getInt(0),
             endStep: (if e != nil and e.kind == JInt: e.getInt else: -1),
             depth: f{"depth"}.getInt(0), address: f{"contractAddress"}.getStr)
-          if (frameFromDebug(f{"name"}, f{"path"}, f{"line"}, f{"args"}) or frameExtras(f)) and
-             classOfAddress.getOrDefault(f{"contractAddress"}.getStr.toLowerAscii) notin shown:
-            inc unbound
+          if classOfAddress.getOrDefault(f{"contractAddress"}.getStr.toLowerAscii) in shown:
+            continue
+          if frameFromDebug(f): inc unbound
+        foreign.add frameMembersNot(f)
       if unbound > 0:
-        result.add (cfAt, $unbound & " call frame(s) or member(s) carry debug information " &
+        result.add (cfAt, $unbound & " call frame(s) carry debug information " &
           "of a class that the current decision shows at the bytecode level")
+      result.foreignMembers(cfAt, why, "call trace", foreign)
   let posAt = dir & "/positions.json"
   let pos = read(posAt)
   if not pos.present: return
@@ -237,6 +368,7 @@ proc classWithheldTraceFindings*(dir, own: string, read: ServedObjectRead,
     result.add (posAt, why & " and this file does not parse as a JSON object, so what it " &
       "positions cannot be read")
     return
+  result.foreignMembers(posAt, why, "stream", membersNot(pos.node, "", positionsMember(k, v, tx, false)))
   # A step is positioned when ANY of the three columns states something for it.
   var columns: array[3, seq[JsonNode]]
   for c, name in ["pathId", "line", "column"]:
@@ -249,10 +381,15 @@ proc classWithheldTraceFindings*(dir, own: string, read: ServedObjectRead,
     columns[c] = n.getElems
   let steps = max(columns[0].len, max(columns[1].len, columns[2].len))
   let stepClass = stepClasses(spans, steps, classOfAddress)
+  # The contract each step ran in, whether or not anything states its class.
+  var itself = initTable[string, string]()
+  if onlyUnstated:
+    for s in spans: itself[s.address.toLowerAscii] = s.address
+  let stepContract = stepClasses(spans, steps, itself)
   var unbound = 0
   var used = initHashSet[int]()
   for i in 0 ..< steps:
-    let isShown = stepClass[i] in shown
+    let isShown = stepClass[i] in shown or (onlyUnstated and stepContract[i].len == 0)
     for col in columns:
       if i < col.len and col[i].kind != JNull and not isShown:
         inc unbound
@@ -403,6 +540,26 @@ proc executedClassTraceFindings*(chain, dir: string, manifest: JsonNode, own: st
     if keys.len > 0:
       result.add (sRel, showsWhat("places " & $keys.len & " item(s) in source (" &
         keys[0 ..< min(3, keys.len)].join(", ") & (if keys.len > 3: ", …" else: "") & ")", why))
+
+proc executedClassMemberFindings*(dir, tx: string, read: ServedObjectRead,
+                                  w: FactsWithholding): seq[RuleFinding] =
+  ## The further rules for the same transaction `tx`, beside `executedClassTraceFindings`: any
+  ## member of its position stream, call trace or listing that the writers of these files do
+  ## not write, and any step the stream still states a line for.
+  if not w.withholds: return
+  let why = "the facts of this transaction withhold its source (" & w.why & ")"
+  proc objectAt(rel: string): JsonNode =
+    result = read(rel).node
+    if result == nil or result.kind != JObject: result = newJObject()   # judged there
+  let pos = objectAt(dir & "/positions.json")
+  result.foreignMembers(dir & "/positions.json", why, "stream",
+    membersNot(pos, "", positionsMember(k, v, tx, true)))
+  let cf = objectAt(dir & "/calltrace.json")
+  var foreign = membersNot(cf, "", callTraceMember(k, v, tx))
+  for f in cf{"frame"}.getElems: foreign.add frameMembersNot(f)
+  result.foreignMembers(dir & "/calltrace.json", why, "call trace", foreign)
+  result.foreignMembers(dir & "/instructions.json", why, "listing",
+    membersNot(objectAt(dir & "/instructions.json"), "", listingMember(k, v, tx)))
 
 proc executedClassPointerFindings*(chain, factsRel: string, facts: JsonNode,
                                    w: FactsWithholding,

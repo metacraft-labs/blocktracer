@@ -26,13 +26,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { main, resolveHelper, generationsReadBy, SOURCE_DECISION_RULE, treeIdentity } from './check-served-trees.mjs';
 import { main as listWithheld } from './list-withheld-served-objects.mjs';
+import { DEFAULT_FOLD_RULES } from './fold_rules.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '..', '..');
@@ -938,6 +939,22 @@ console.log('the withheld-objects lister names exactly what the check fails on, 
   ok(own.code === 1 && Object.keys(own.doc.listed).length === 0
      && own.doc.uncovered.some((f) => /the upload itself carries/.test(f.why)),
      'a trace directory the upload itself carries is never listed');
+  // What the check only names, because the origin serves it already, is listed too, apart.
+  const alarmed = () => scenario((t) => {
+    servedMarked(t);
+    for (const d of [t.live, t.origin]) generation(d, '1', { withheld: 'executed-class-unpinned' });
+    put(t.live, `${TRACE}/instructions.json`, { path: OWN, file: 'src/x.nr' });
+  });
+  const al = listed(alarmed(), [TX]);
+  ok(al.code === 0 && Object.keys(al.doc.listed).length === 0 && al.doc.otherAlarms.length === 0
+     && al.doc.alarms[TX]?.length === 1 && al.doc.alarms[TX][0].dir === TRACE
+     && al.doc.alarms[TX][0].keys.includes(`${TRACE}/instructions.json`)
+     && al.doc.alarms[TX][0].alarms.some((f) => f.startsWith(`[withheld-trace] ${TRACE}/instructions.json: `)),
+     'a withheld transaction\'s trace with nothing but an alarm: its directory and keys are listed as alarms');
+  const alOther = listed(alarmed(), [other]);
+  ok(alOther.code === 0 && Object.keys(alOther.doc.alarms).length === 0 && alOther.doc.otherAlarms.length === 1
+     && /not one of the named transactions/.test(alOther.doc.otherAlarms[0].why),
+     'an alarm of a transaction not named is said apart, and the run still passes');
   // MUTATION: a copy of the lister without the exclusion lists the upload's own directory,
   // which the arm above refuses, so the arm bites.
   const lister = readFileSync(join(HERE, 'list-withheld-served-objects.mjs'), 'utf8');
@@ -1861,9 +1878,10 @@ arms: WITHHELD_TX_ARMS.map((a) => a.name) }, WITHHELD_TX_ARMS);
 console.log('the side files of a trace are judged by the same rules (SEC-962)');
 const SIDE_HOST = '/home/example-user/project/src/x.nr';
 const SIDE_SRC = '/contracts/foo/src/main.nr';
-const sideBuild = ({ txWithheld = null, classWithheld = false, edges, files = {} } = {}) => (t) => {
+const sideBuild = ({ txWithheld = null, classWithheld = false, edges, facts = null, files = {} } = {}) => (t) => {
   generation(t.live, '1');
   txObject(t.live, edges);
+  if (facts) put(t.live, `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`, facts);
   if (classWithheld) withdraw(t.live); else admit(t.live);
   generation(t.site, '2', { withheld: txWithheld });
   trace(t.site, bytecodeOnly);
@@ -1871,9 +1889,14 @@ const sideBuild = ({ txWithheld = null, classWithheld = false, edges, files = {}
 };
 const sideFrame = (over = {}) => ({ name: 'enqueued-call-0', depth: 1, step: 0, endStep: 3, contractAddress: A,
   path: null, line: null, args: [], ...over });
+const sideFull = (over = {}) => sideFrame({ foldedBy: null, foldWhy: null, hiddenDescendants: 0, hiddenSteps: 0, ...over });
 const sideSteps = (over = {}) => ({ steps: 3, positioned: 2, pathId: [null, 0, 0], line: [null, 5, 6],
   column: [null, null, null], paths: [SIDE_SRC], ...over });
 const B2D = 'executed-class-unpinned';
+const SIDE_B = `0x${hex('address-b')}`;        // a contract whose class nothing states
+const SIDE_FACTS = { chain: CHAIN, codeEdges: [{ address: A, codeHash: CLS }], native: { replay: { sourceWithheld: B2D,
+  artifacts: [{ address: A, contractClassId: CLS, bindingRefusal: B2D }] } } };
+const FOREIGN = 'member(s) that its writers do not write, or not with this type: ';
 const SIDE = Object.fromEntries([
   ['a host path among a position stream\'s paths', { files: { 'positions.json': sideSteps({ paths: [SIDE_HOST] }) } },
     `[private-path] ${TRACE}/positions.json: 1 private-path-shaped text(s) (first: pattern home-linux)`],
@@ -1886,31 +1909,60 @@ const SIDE = Object.fromEntries([
   ['a call trace that does not parse', { files: { 'calltrace.json': '{"frame": [' } },
     `[private-path] ${TRACE}/calltrace.json: does not parse as JSON`],
   ['a listing naming a source file, for a withheld transaction', { txWithheld: B2D, files: { 'instructions.json': { path: OWN, file: 'src/x.nr' } } },
-    'this listing places 1 item(s) in source'],
+    `this listing holds 1 ${FOREIGN}file`],
   ['a listing under another path, for a withheld transaction', { txWithheld: B2D, files: { 'instructions.json': { path: SIDE_SRC } } },
     'this listing names a path other than the transaction\'s own instruction path'],
   ['a call trace that is no object, for a withheld transaction', { txWithheld: B2D, files: { 'calltrace.json': '[1]' } },
     'this file does not parse as a JSON object'],
   ['a call frame of a class only its pointer withholds', { classWithheld: true, files: { 'calltrace.json': { frame: [sideFrame({ name: 'Foo::bar', path: SIDE_SRC, line: 5 })] } } },
-    `[withheld-class] ${TRACE}/calltrace.json: 1 call frame(s) or member(s) carry debug information`],
+    `[withheld-class] ${TRACE}/calltrace.json: 1 call frame(s) carry debug information`],
   ['positioned steps of a class only its pointer withholds', { classWithheld: true, files: { 'calltrace.json': { frame: [sideFrame()] }, 'positions.json': sideSteps() } },
     `[withheld-class] ${TRACE}/positions.json: 2 step(s) of a class`],
   ['a listing naming a source file, for a class only its pointer withholds', { classWithheld: true, files: { 'instructions.json': { path: OWN, file: 'src/x.nr' } } },
-    `[withheld-class] ${TRACE}/instructions.json: a class of this transaction is not shown in source by the current decision and this listing places 1 item(s)`],
+    `[withheld-class] ${TRACE}/instructions.json: a class of this transaction is not shown in source by the current decision and this listing holds 1 ${FOREIGN}file`],
   ['source lines beside steps that name no path, for such a class', { classWithheld: true, files: { 'calltrace.json': { frame: [sideFrame()] }, 'positions.json': sideSteps({ positioned: 0, pathId: [null, null, null], paths: [] }) } },
     `[withheld-class] ${TRACE}/positions.json: 2 step(s) of a class`],
   ['a source path that no step uses, for such a class', { classWithheld: true, files: { 'calltrace.json': { frame: [sideFrame()] }, 'positions.json': sideSteps({ positioned: 0, pathId: [null, null, null], line: [null, null, null] }) } },
     'this stream names 1 path(s) that no step of a shown class uses'],
   ['source text in a call frame, for a withheld transaction', { txWithheld: B2D, files: { 'calltrace.json': { frame: [sideFrame({ sourceText: 'fn main() {}' })] } } },
-    '1 part(s) of this call trace name source'],
+    `this call trace holds 1 ${FOREIGN}frame.sourceText`],
   ['a named call frame of a transaction whose facts state no class', { edges: [], files: { 'calltrace.json': { frame: [sideFrame({ name: 'Foo::bar', path: SIDE_SRC, line: 5 })] } } },
-    `[withheld-class] ${TRACE}/calltrace.json: 1 call frame(s) or member(s) carry debug information`],
+    `[withheld-class] ${TRACE}/calltrace.json: 1 call frame(s) carry debug information`],
   ['a file of no known kind beside a good trace', { files: { 'notes.json': { a: 1 } } },
     `[trace-file] ${TRACE}/notes.json: is of no kind that a trace directory may serve`],
   ['a file with a known name in a folder below the trace', { files: { 'sub/positions.json': { positioned: 0, paths: [] } } },
     `[trace-file] ${TRACE}/sub/positions.json: is of no kind that a trace directory may serve`],
   ['a host path in the manifest', { files: { 'manifest.json': { schema: 1, chain: CHAIN, tx: TX, sourceBundles: {}, container: { file: 'trace.ct' }, note: SIDE_HOST } } },
     `[private-path] ${TRACE}/manifest.json: 1 private-path-shaped text(s)`],
+  // 18: members no writer of the file writes, or with another type.
+  ['function names in a listing, for a withheld transaction', { txWithheld: B2D, files: { 'instructions.json': { path: OWN, function: ['Foo::secret'] } } },
+    `this listing holds 1 ${FOREIGN}function`],
+  ['a text where a listing holds a number, for a withheld transaction', { txWithheld: B2D, files: { 'instructions.json': { path: OWN, steps: 'let k = 1;' } } },
+    `this listing holds 1 ${FOREIGN}steps`],
+  ['a function name in another member of a frame, for a withheld transaction', { txWithheld: B2D, files: { 'calltrace.json': { frame: [sideFrame({ function: 'Foo::secret' })] } } },
+    `this call trace holds 1 ${FOREIGN}frame.function`],
+  ['a list for a frame\'s name and an object for its arguments, for a withheld transaction', { txWithheld: B2D, files: { 'calltrace.json': { frame: [sideFrame({ name: ['Foo::secret'], args: { k: '7' } })] } } },
+    `this call trace holds 2 ${FOREIGN}frame.name, frame.args`],
+  ['the fold marks of a frame, for a withheld transaction', { txWithheld: B2D, files: { 'calltrace.json': { frame: [sideFrame({ foldedBy: 'noir-stdlib', foldWhy: 'x', hiddenSteps: 2 })] } } },
+    `this call trace holds 3 ${FOREIGN}frame.foldedBy, frame.foldWhy, frame.hiddenSteps`],
+  ['function names in a position stream, for a class only its pointer withholds', { classWithheld: true, files: { 'positions.json': sideSteps({ positioned: 0, pathId: [null, null, null], line: [null, null, null], paths: [], functions: ['Foo::secret'] }) } },
+    `this stream holds 1 ${FOREIGN}functions`],
+  ['function names in a listing, for a transaction whose facts withhold source', { classWithheld: true, facts: SIDE_FACTS, files: { 'instructions.json': { path: OWN, function: ['Foo::secret'] } } },
+    `[executed-class] ${TRACE}/instructions.json: the facts of this transaction withhold its source`],
+  // 25: a contract whose class nothing states, beside a shown class.
+  ['a named frame of a contract stated without its class', { edges: [{ address: A, codeHash: CLS }, { address: SIDE_B, codeHash: '' }], files: { 'calltrace.json': { frame: [sideFrame(), sideFrame({ contractAddress: SIDE_B, name: 'Secret::f', path: SIDE_SRC, line: 5 })] } } },
+    `[withheld-class] ${TRACE}/calltrace.json: 1 call frame(s) carry debug information`],
+  ['a named frame at an address the facts do not state', { files: { 'calltrace.json': { frame: [sideFrame(), sideFrame({ contractAddress: SIDE_B, name: 'Secret::f', path: SIDE_SRC, line: 5 })] } } },
+    `[withheld-class] ${TRACE}/calltrace.json: 1 call frame(s) carry debug information`],
+  // 27: files that are not plain JSON.
+  ['a host path in a comment', { files: { 'positions.json': `{"steps": 3, "paths": [] /* ${SIDE_HOST} */}` } },
+    `[private-path] ${TRACE}/positions.json: its stored bytes hold a private-path-shaped text (pattern home-linux)`],
+  ['source text in a comment, for a withheld transaction', { txWithheld: B2D, files: { 'instructions.json': `{"path": "${OWN}"} // let k = 7;` } },
+    `[private-path] ${TRACE}/instructions.json: holds a comment, which a plain JSON file does not`],
+  ['a member given twice, the first under an escaped name', { files: { 'positions.json': `{"p\\u0061ths": ["${SIDE_SRC}"], "steps": 3, "paths": []}` } },
+    `[private-path] ${TRACE}/positions.json: holds a member given twice`],
+  ['text after a zero byte', { files: { 'instructions.json': `{"path": "${OWN}"}\u0000 let k = 7;` } },
+    `[private-path] ${TRACE}/instructions.json: holds a zero byte`],
 ].map(([name, over, needle]) => [name, { name, over, needle, build: sideBuild(over) }]));
 const SIDE_ARMS = Object.values(SIDE);
 await arms(SIDE_ARMS);
@@ -1937,6 +1989,21 @@ const SIDE_CLEAN = [
   ['an admitted class with frames and positions in its source', { files: { 'calltrace.json': { frame: [sideFrame({ name: 'Foo::bar', path: SIDE_SRC, line: 5 })] }, 'positions.json': sideSteps(), 'instructions.json': { path: OWN } } }],
   ['a withheld transaction with its own listing and the recorder\'s frames', { txWithheld: B2D, files: { 'calltrace.json': { frame: [sideFrame()] }, 'instructions.json': { path: OWN } } }],
   ['a class withheld by its pointer, with the recorder\'s frames and no position', { classWithheld: true, files: { 'calltrace.json': { frame: [sideFrame()] }, 'positions.json': sideSteps({ positioned: 0, pathId: [null, null, null], line: [null, null, null], paths: [] }) } }],
+  // Every member the writers write: `derive-instructions.mjs`, `derive-calltrace.mjs` with
+  // the fold rules it uses today, `calltrace_frames.mjs` (`strip`), and the ingest.
+  ['a withheld transaction with every member its writers write', { txWithheld: B2D, files: {
+    'instructions.json': { schema: 'avm-instructions/2', tx: TX, isa: 'aztec-avm', path: OWN, steps: 3, counters: 2, pc: [0, 5, -1], op: [1, 2, 3], l2: null, ctx: [1, 1, 1] },
+    'calltrace.json': { schema: 'avm-call-frames/3', tx: TX, callsOpened: 1, frames: 2, steps: 3,
+      foldRules: DEFAULT_FOLD_RULES.map((r) => ({ id: r.id, why: r.why })), foldedFrames: 0, foldedSteps: 0, measuredPostHoc: false,
+      measuredBy: 'tools/chain/derive-calltrace.mjs (read from the container)', readWithAcceptShiftedGlobalIndex: true,
+      frame: [sideFull({ name: '<toplevel>', depth: 0, contractAddress: null, endStep: null }), sideFull({ name: '<internal call>' })] } } }],
+  ['a class withheld by its pointer, with the stream the ingest writes', { classWithheld: true, files: { 'calltrace.json': { frame: [sideFull()] },
+    'positions.json': { schema: 'avm-source-positions/1', tx: TX, steps: 3, positioned: 0, artifactRung: 1, measuredPostHoc: true,
+      measuredAt: '2026-12-20T10:11:12.345Z', paths: [], pathId: [null, null, null], line: [null, null, null], column: [null, null, null] } } }],
+  ['a shown class beside a contract without one, whose frame the ingest stripped', { edges: [{ address: A, codeHash: CLS }, { address: SIDE_B, codeHash: '' }],
+    files: { 'instructions.json': { path: OWN }, 'positions.json': sideSteps(),
+      'calltrace.json': { frame: [sideFrame({ name: 'Foo::bar', path: SIDE_SRC, line: 5 }), sideFull({ name: '<internal call>', step: 3, endStep: 3, contractAddress: SIDE_B })] } } }],
+  ['a listing with a further member, where every class is shown', { files: { 'instructions.json': { path: OWN, function: ['Foo::bar'] } } }],
 ];
 for (const [what, over] of SIDE_CLEAN) await passes(what, sideBuild(over));
 // A listed upstream path is excused beside a container as it is inside one: as a stream's
@@ -1965,14 +2032,45 @@ await mutantLoses({ name: 'files of no known kind not refused', edits: [[HS, '  
   [HS, '"trace-file", "", rel, unknownTraceFile)\n', '"trace-file", "", rel, unknownTraceFile))\n']],
 arms: [15, 16].map((i) => SIDE_ARMS[i].name) }, SIDE_ARMS);
 await mutantLoses({ name: 'the listing of a withheld transaction not judged', edits: [[HS,
-  '        for x in txWithheldListingFindings(d, recorderOwnPath(recorderId, tx), servedObject,\n                                           txWithheldReason(tx, txWithheld)):\n          failSide(',
-  '        for x in txWithheldListingFindings(d, recorderOwnPath(recorderId, tx), servedObject,\n                                           txWithheldReason(tx, txWithheld)):\n          if false: failSide(']],
+  '        for x in txWithheldListingFindings(d, recorderOwnPath(recorderId, tx), tx, servedObject,\n                                           txWithheldReason(tx, txWithheld)):\n          failSide(',
+  '        for x in txWithheldListingFindings(d, recorderOwnPath(recorderId, tx), tx, servedObject,\n                                           txWithheldReason(tx, txWithheld)):\n          if false: failSide(']],
 arms: [5, 6, 7, 13].map((i) => SIDE_ARMS[i].name) }, SIDE_ARMS);
 await mutantLoses({ name: 'a class withheld by its pointer not judged beside the container', edits: [[HS,
   '          failSide("withheld-class", chain, x.obj, x.what)\n', '          discard\n']],
 arms: [8, 9, 10, 11, 12, 14].map((i) => SIDE_ARMS[i].name) }, SIDE_ARMS);
 await mutantLoses({ name: 'a transaction whose facts state no class taken for a shown one', edits: [[STR,
-  '  if withheld.len == 0 and shown.len > 0: return\n', '  if withheld.len == 0: return\n']], arms: [SIDE_ARMS[14].name] }, SIDE_ARMS);
+  '  if withheld.len == 0 and shown.len > 0 and not unstated: return\n', '  if withheld.len == 0: return\n']],
+arms: [14, 25, 26].map((i) => SIDE_ARMS[i].name) }, SIDE_ARMS);
+await mutantLoses({ name: 'members no writer writes let through', edits: [[STR, '  if foreign.len == 0: return\n', '  if true: return\n']],
+  arms: [5, 10, 13, 18, 19, 20, 21, 22, 23, 24].map((i) => SIDE_ARMS[i].name) }, SIDE_ARMS);
+// A link under t/, to a file and to a folder, is refused by the check. The publisher uploads none.
+const linkArm = (name, to, dir) => ({ name, needle: `[trace-file] ${TRACE}/${dir ? 'more' : 'instructions.json'}: is a link`,
+  build: (t) => { sideBuild()(t); put(t.site, 'elsewhere/a.json', { path: OWN }); symlinkSync(to, join(t.site, TRACE, dir ? 'more' : 'instructions.json')); } });
+const LINK_ARMS = [linkArm('a side file that is a link', '../../../../elsewhere/a.json', false),
+  linkArm('a link to a folder beside a good trace', '../../../../elsewhere', true)];
+await arms(LINK_ARMS);
+await mutantLoses({ name: 'links under t/ let through', edits: [[HS, "          fail(\"trace-file\", \"\", \"t/\" & p", "          if false: fail(\"trace-file\", \"\", \"t/\" & p"]],
+  arms: LINK_ARMS.map((a) => a.name) }, LINK_ARMS);
+await arms([{ name: 'a schema that is not the writer\'s, for a withheld transaction',
+  build: sideBuild({ txWithheld: B2D, files: { 'instructions.json': { schema: 'secret-fn-instructions/1', path: OWN } } }),
+  needle: `this listing holds 1 ${FOREIGN}schema` }]);
+await mutantLoses({ name: 'a side file that is not plain JSON let through', edits: [[SFR, '    if hidden.len > 0:\n', '    if false:\n'],
+  [SFR, '      if stored.len > 0:\n', '      if false:\n']], arms: [27, 28, 29, 30].map((i) => SIDE_ARMS[i].name) }, SIDE_ARMS);
+// A side file only the served tree holds, in a trace the site carries without it: named, and
+// counted in the verdict. The publisher does the same further down.
+const onlyServed = () => scenario((t) => {
+  sideBuild({ files: { 'positions.json': sideSteps() } })(t);
+  cpSync(join(t.site, TRACE), join(t.live, TRACE), { recursive: true });
+  rmSync(join(t.site, TRACE, 'positions.json'));
+});
+const ONLY_SERVED = `[unchanged-trace] ${TRACE}/positions.json: present in the served tree only`;
+{
+  const out = join(WORK, 'only-served-verdict.json');
+  const r = await run(onlyServed(), ['--verdict-out', out]);
+  const v = JSON.parse(readFileSync(out, 'utf8'));
+  ok(r.code === 0 && r.text.includes('ALARM') && r.text.includes(ONLY_SERVED) && v.verdict === 'pass' && v.alarms === 1,
+    'a side file only the served tree holds: the check names it and passes, and its verdict counts one alarm', r.text);
+}
 
 // ── The publish runs behind this check's verdict (Static-Site-Architecture §2.1a) ──
 // The real scan, over containers the pinned writer wrote, into the real publisher
@@ -2394,11 +2492,13 @@ console.log('the publisher scans the containers it serves in process, with no ve
     const storeOf = (dir) => createHash('sha256').update(readdirSync(dir, { recursive: true, withFileTypes: true })
       .filter((e) => e.isFile()).map((e) => join(e.parentPath, e.name)).sort()
       .map((f) => `${f} ${createHash('sha256').update(readFileSync(f)).digest('hex')}`).join('\n')).digest('hex');
+    // The check prints `[rule] object: what`, the publisher `object: [rule] what`.
+    const said = (needle) => needle.replace(/^(\[[a-z-]+\]) (\S+): /, '$2: $1 ');
     for (const a of SIDE_ARMS) {
       const t = scenario(a.build);
       const before = storeOf(t.live);
       const r = bare(t);
-      ok(r.status === 1 && r.stderr.includes(a.needle) && !r.stderr.includes('ALARM') && storeOf(t.live) === before,
+      ok(r.status === 1 && r.stderr.includes(said(a.needle)) && !r.stderr.includes('ALARM') && storeOf(t.live) === before,
         `${a.name}: the publisher refuses it and writes nothing`, r.stderr);
     }
     for (const [what, over] of SIDE_CLEAN) {
@@ -2409,21 +2509,27 @@ console.log('the publisher scans the containers it serves in process, with no ve
     const HOST = SIDE['a host path among a position stream\'s paths'];
     const served = (over = HOST.over) => scenario((t) => { sideBuild(over)(t); cpSync(join(t.site, TRACE), join(t.live, TRACE), { recursive: true }); });
     const report = join(WORK, 'side-report.json');
-    const goesOn = (t, needle, bin = pubBin) => {
+    const goesOn = (t, needle, bin = pubBin, count = 1) => {
       const at = `${TRACE}/positions.json`;
       const kept = readFileSync(join(t.live, at), 'utf8');
       const r = spawnSync(bin, ['--tree', t.site, '--backend', 'local', '--dest', t.live, '--chain', CHAIN, '--no-lease', '--quiet',
         '--report', report], { encoding: 'utf8' });
       const named = r.status === 0 ? JSON.parse(readFileSync(report, 'utf8')).chains[0].sideFilesAlreadyServed : [];
-      return { r, good: r.status === 0 && servedGen(t.live) === '2' && r.stderr.includes('ALARM: already served') && r.stderr.includes(needle)
-        && !r.stderr.includes(SIDE_HOST) && named.length === 1 && named[0].includes(at) && readFileSync(join(t.live, at), 'utf8') === kept };
+      return { r, good: r.status === 0 && servedGen(t.live) === '2' && r.stderr.includes('ALARM: already served') && r.stderr.includes(said(needle))
+        && !r.stderr.includes(SIDE_HOST) && named.length === count && named.every((x) => x.includes(at)) && readFileSync(join(t.live, at), 'utf8') === kept };
     };
     const same = goesOn(served(), HOST.needle);
     ok(same.good, 'already served with the same bytes: named in stderr and the report, and the chain switches', same.r.stderr);
     const left = served();
     rmSync(join(left.site, TRACE, 'positions.json'));
-    const leftover = goesOn(left, HOST.needle);
+    // Two alarms: what it holds, and that only the origin holds it.
+    const leftChecked = await run(left);
+    ok(leftChecked.code === 0 && leftChecked.text.includes(ONLY_SERVED) && leftChecked.text.includes(HOST.needle),
+      'served by the origin and absent from the tree: the check names it and passes too', leftChecked.text);
+    const leftover = goesOn(left, HOST.needle, pubBin, 2);
     ok(leftover.good, 'served by the origin and absent from the tree: named in stderr and the report, and the chain switches', leftover.r.stderr);
+    const only = goesOn(onlyServed(), `${TRACE}/positions.json: [unchanged-trace] present in the served tree only`);
+    ok(only.good, 'only the origin holds it, and nothing in it is refused: named all the same, and the chain switches', only.r.stderr);
     const stray = served({ files: { 'notes.json': { a: 1 } } });
     const rs2 = bare(stray);
     ok(rs2.status === 0 && servedGen(stray.live) === '2' && rs2.stderr.includes(`ALARM: already served, not written again: ${TRACE}/notes.json: [trace-file]`),
@@ -2434,7 +2540,7 @@ console.log('the publisher scans the containers it serves in process, with no ve
     chmodSync(join(unread.live, TRACE, 'positions.json'), 0o000);
     const ru = bare(unread);
     chmodSync(join(unread.live, TRACE, 'positions.json'), 0o600);
-    ok(ru.status === 0 && servedGen(unread.live) === '2' && ru.stderr.includes('could not be read back, so a person has to look at it')
+    ok(ru.status === 0 && servedGen(unread.live) === '2' && ru.stderr.includes(`the origin holds this file of trace ${TRACE} and did not return it in three tries`)
       && !ru.stderr.includes('does not parse'), 'served by the origin and unreadable: named, and the chain switches', ru.stderr);
     // No name of an object makes its finding one about an object already served.
     const odd = scenario(sideBuild());
@@ -2444,7 +2550,7 @@ console.log('the publisher scans the containers it serves in process, with no ve
     const second = served();
     put(second.site, `${TRACE}/instructions.json`, { path: OWN, note: SIDE_HOST });
     const rn = bare(second);
-    ok(rn.status === 1 && rn.stderr.includes(SIDE['a host path in an instruction listing'].needle) && servedGen(second.live) === '1',
+    ok(rn.status === 1 && rn.stderr.includes(said(SIDE['a host path in an instruction listing'].needle)) && servedGen(second.live) === '1',
       'one already served and one new: the new one refuses the run', rn.stderr);
     const differs = served();
     put(differs.site, `${TRACE}/positions.json`, sideSteps({ paths: [SIDE_HOST, SIDE_HOST] }));
@@ -2457,17 +2563,18 @@ console.log('the publisher scans the containers it serves in process, with no ve
       'a rule that refused before still refuses an object already served', ro.stderr);
     for (const [name, file, from, to, arm, more] of [
       ['side files the patterns match', SFR, '    if plain > 0:\n', '    if false:\n', 0],
-      ['the names of members', SFR, '      for k, x in s.node:\n        text(k, false)\n', '      for k, x in s.node:\n', 3],
+      ['the names of members', SFR, '      for k, x in node:\n        text(k, false)\n', '      for k, x in node:\n', 3,
+        [['      if stored.len > 0:\n', '      if false:\n']]],
       ['side files that do not parse', SFR, '      result.add (chain, rel, "does not parse as JSON,', '      if false: result.add (chain, rel, "does not parse as JSON,', 4],
-      ['source members of a listing', STR, '  if placed.keys.len > 0:\n', '  if false:\n', 5],
-      ['the path of a listing', STR, '  if placed.path:\n', '  if false:\n', 6],
+      ['members of a listing', STR, '  acc.foreignMembers(at, why, "listing",', '  if false: acc.foreignMembers(at, why, "listing",', 5],
+      ['the path of a listing', STR, '     (p.kind != JString or own.len == 0 or p.getStr.toLowerAscii != own):\n    acc.add', '     false:\n    acc.add', 6],
       ['a call trace that is no object', STR, '    result.add (at, why & " and this file does not parse', '    if false: result.add (at, why & " and this file does not parse', 7],
       ['frames of a withheld class', STR, '      if unbound > 0:\n        result.add (cfAt,', '      if false:\n        result.add (cfAt,', 8],
       ['steps of a withheld class', STR, '  if unbound > 0:\n    result.add (posAt,', '  if false:\n    result.add (posAt,', 9,
         [['  if unused > 0:\n', '  if false:\n']]],
       ['lines of steps without a path', STR, '  for c, name in ["pathId", "line", "column"]:\n', '  for c, name in ["pathId", "-", "-"]:\n', 11],
       ['paths that no step uses', STR, '  if unused > 0:\n', '  if false:\n', 12],
-      ['other members of a frame', STR, '  if extra > 0:\n', '  if false:\n', 13],
+      ['other members of a call trace', STR, '  result.foreignMembers(at, why, "call trace", foreign)\n', '  discard foreign\n', 13],
       ['files of no known kind', PS, '    if k.startsWith("t/") and traceFileKind(k) == tfUnknown:\n', '    if false:\n', 15],
       ['the manifest\'s texts', SFR, 'const TraceJsonFiles* = ["manifest.json", ', 'const TraceJsonFiles* = [', 17],
       ['new objects taken for served ones', PS, '    if outcome != foFound: return false\n', '    if outcome != foFound: return true\n', 0],
@@ -2974,8 +3081,8 @@ assert.equal(n, 18 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // target found once, its control red, its sources unchanged.
   + 8 + 8
   // A transaction its served txstate withholds: stated, and not stated; and the
-  // withheld-objects lister (five arms and its mutant).
-  + 2 + 6
+  // withheld-objects lister (five arms, two about alarms, and its mutant).
+  + 2 + 8
   // No upstream-path excuse for a transaction its served txstate withholds: three
   // arms, and the mutant's: its target found once, its three arms red, its sources
   // unchanged.
@@ -2997,13 +3104,14 @@ assert.equal(n, 18 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // The objects beside a withheld transaction's container: four arms and a control per
   // withholding rule (one rule has three), and six mutants.
   + 5 + 4 + 6
-  // The side files, by the check: eighteen arms, three controls, two excused and two not,
-  // and five mutants (six, two, four, six and one arms red; each its target found once, its sources
-  // unchanged). A site checked against itself: two arms, a control and a mutant.
-  + 18 + 3 + 4 + (6 + 2 + 4 + 6 + 1 + 5 * 2 + 1) + (2 + 1 + 1 + 2)
-  // The side files, by the publisher: the same arms and controls, eight about objects already
+  // The side files, by the check: thirty-one arms, seven controls, two excused and two not,
+  // and seven mutants (six, two, four, six, three, ten and four arms red; each its target found
+  // once, two of them with two targets, its sources unchanged), a file only the served tree
+  // holds, two links and their mutant, and another writer's schema. A site checked against itself: two arms, a control and a mutant.
+  + 31 + 7 + 4 + (6 + 2 + 4 + 6 + 3 + 10 + 4 + 7 * 2 + 2) + 1 + (2 + 2 + 2) + 1 + (2 + 1 + 1 + 2)
+  // The side files, by the publisher: the same arms and controls, ten about objects already
   // served, and fifteen mutants.
-  + 18 + 3 + 8 + 15
+  + 31 + 7 + 10 + 15
   // The scan's inputs: three refusals, the unknown option, scanned-publish, and the mutant.
   + 6
   // A stored container that differs from the tree's: refused, its control, the mutant.

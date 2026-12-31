@@ -63,7 +63,7 @@
 ## keeps `putMany` on the same right side of that.
 
 import std/[os, osproc, strutils, posix, times, streams, hashes, tables, json, md5,
-            strtabs, sets]
+            strtabs, sets, sequtils]
 
 import ./cache_policy
 import ./folder_listing
@@ -237,6 +237,25 @@ method listMetaMany*(s: ObjectStore, prefixes: seq[string]): Table[string, Store
   for p in prefixes:
     for k, m in s.listMeta(p):
       result[k] = m
+
+proc readBack*(store: ObjectStore, keys: HashSet[string],
+               pauseMs = 1000): tuple[data: Table[string, string], unreadable: HashSet[string]] =
+  ## The bytes of `keys` as the store returns them. One it cannot return is asked for three
+  ## times in all, with one pause of `pauseMs` before each new round, however many are left.
+  ## A key the store says it does not hold (it was listed, and is gone) is in neither.
+  var left = toSeq(keys)
+  for round in 1 .. 3:
+    if round > 1: sleep(pauseMs)
+    var again: seq[string]
+    for k in left:
+      let (data, outcome) = store.fetch(k)
+      case outcome
+      of foFound: result.data[k] = data
+      of foAbsent: discard
+      of foUnreadable: again.add k
+    left = again
+    if left.len == 0: return
+  result.unreadable = left.toHashSet
 
 method getMany*(s: ObjectStore, keys: seq[string]):
     Table[string, tuple[data: string, ok: bool]] {.base.} =

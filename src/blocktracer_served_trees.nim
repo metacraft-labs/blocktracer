@@ -106,7 +106,6 @@ import blocktracer/verify/[checker_version, container_scan, private_paths, upstr
                            served_facts_rules]
 
 const ProgressEvery = 50_000
-const UnchangedTraceFiles = ["positions.json", "calltrace.json", "instructions.json"]
 
 type
   Finding = object
@@ -570,14 +569,14 @@ proc main(): int =
       stats["traces"] = %(stats["traces"].getInt + 1)
       # Unchanged traces: the same address in both trees is the same bytes.
       if rs.len == 2:
-        for f in UnchangedTraceFiles:
+        for f in SideStreamFiles:
           let a = site / d / f
           let b = live / d / f
           let ina = fileExists(a)
           let inb = fileExists(b)
-          if ina != inb:
-            fail("unchanged-trace", chain, d / f, "present in " &
-              (if ina: "the site" else: "the served tree") & " only")
+          # One that only the served tree holds is an alarm (`sideFilePathFindings`).
+          if ina and not inb:
+            fail("unchanged-trace", chain, d / f, "present in the site only")
           elif ina and readFile(a) != readFile(b):
             fail("unchanged-trace", chain, d / f, "differs from the served copy at the same address")
       let c = m{"container"}
@@ -671,15 +670,15 @@ proc main(): int =
       if txWithheld.len > 0:
         for x in txWithheldTraceFindings(d, m, servedObject, txWithheldReason(tx, txWithheld)):
           fail("withheld-trace", chain, x.obj, x.what)
-        for x in txWithheldListingFindings(d, recorderOwnPath(recorderId, tx), servedObject,
+        for x in txWithheldListingFindings(d, recorderOwnPath(recorderId, tx), tx, servedObject,
                                            txWithheldReason(tx, txWithheld)):
           failSide("withheld-trace", chain, x.obj, x.what)
       elif not factsWithholding(txObj).withholds:
         # …AND, where only some of its classes are withheld, nothing of one of those. Where
         # the facts withhold the transaction, `executedClassFindings` judges more strictly.
-        for x in classWithheldTraceFindings(d, recorderOwnPath(recorderId, tx), servedObject,
+        for x in classWithheldTraceFindings(d, recorderOwnPath(recorderId, tx), tx, servedObject,
                                             subject.classOfAddress, subject.shown,
-                                            subject.withheld):
+                                            subject.withheld, namesNoClass(edges)):
           failSide("withheld-class", chain, x.obj, x.what)
       if decisionError.len > 0 or decision.error.len > 0:
         fail("container", chain, crel, "the current decision of chain '" & chain &
@@ -1014,6 +1013,8 @@ proc main(): int =
         let own = recorderOwnPath(recorderId, manifest{"tx"}.getStr)
         for x in executedClassTraceFindings(chain, dir, manifest, own, servedObject, rel, w):
           fail("executed-class", chain, x.obj, x.what)
+        for x in executedClassMemberFindings(dir, manifest{"tx"}.getStr, servedObject, w):
+          failSide("executed-class", chain, x.obj, x.what)
         # The trace's own container, and every other container its directory holds.
         proc judgeContainer(crel: string, encoding: string) =
           var holderC = ""
@@ -1094,15 +1095,29 @@ proc main(): int =
   proc sideFilePathFindings() =
     # A FILE OF NO KNOWN KIND is refused by name (`served_facts_rules.TraceFileKind`).
     for rel in unknownTraceFiles: failSide("trace-file", "", rel, unknownTraceFile)
+    # NO LINK UNDER `t/`, nor `t` itself as one: what a link leads to can change after this.
+    for r in roots:
+      if r.len == 0: continue
+      if symlinkExists(r / "t"): fail("trace-file", "", "t", traceFileLink)
+      elif dirExists(r / "t"):
+        for p in walkDirRec(r / "t", yieldFilter = {pcLinkToFile, pcLinkToDir}, relative = true):
+          fail("trace-file", "", "t/" & p.replace('\\', '/'), traceFileLink)
     for d, rs in sideFileDirs:
       let m = readJsonAt(roots, d / "manifest.json")
       let chain = (if m != nil and m.kind == JObject: m{"chain"}.getStr else: "")
       let whyNotHere = proc (groups: seq[seq[string]]): string = excuseWhyNot(chain, m, groups)
+      # ONE THE SERVED TREE HOLDS IN A TRACE THE SITE ALSO CARRIES, WITHOUT IT, as the
+      # publisher judges it: refusing the upload would not take it away.
+      if site in traceDirs.getOrDefault(d):
+        for f in SideStreamFiles:
+          if fileExists(live / d / f) and not fileExists(site / d / f):
+            failSide("unchanged-trace", chain, d & "/" & f, servedTreeOnly)
       var seen = initHashSet[string]()
       for r in rs:
         let root = r
-        let own = proc (rel: string): tuple[present: bool, node: JsonNode] =
-          if fileExists(root / rel): (true, readJsonAt([root], rel)) else: (false, nil)
+        let own: SideFileRead = proc (rel: string): tuple[present: bool, data: string] =
+          if not fileExists(root / rel): return (false, "")
+          try: (true, readFile(root / rel)) except CatchableError: (true, "")
         if m == nil:
           for f in TraceJsonFiles:
             if f != "manifest.json" and fileExists(root / d / f) and

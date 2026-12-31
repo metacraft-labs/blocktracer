@@ -72,9 +72,12 @@
 //     never for a class the current decision withholds. The helper reads that file
 //     too, and refuses the run when it is missing or malformed.
 //     The manifest, position stream, call trace and instruction listing beside a container
-//     are matched too, and a file of any other kind in a trace directory fails by name; a listed path is excused there only as a stream's `paths` entry or a frame's
-//     `path`, under the same conditions. One of these files that the origin already
-//     serves and the upload leaves as it is is named as an ALARM and does not fail the check.
+//     are matched too, and a file of any other kind in a trace directory, or a link, fails
+//     by name; a listed path is excused there only as a stream's `paths` entry or a frame's
+//     `path`, under the same conditions. One of these files that the origin already serves
+//     and the upload leaves as it is is named as an ALARM and does not fail the check.
+//     Where a transaction's or a class's source is withheld, these files hold only the
+//     members their writers write (`served_trace_rules`); any other is refused by name.
 //  4. THE TRACES AND THE FACTS (the same helper): every trace directory holds a
 //     manifest stating a chain and a tx that derive a key and naming a container the
 //     directory holds; every facts object sits at the path its tx derives
@@ -89,7 +92,7 @@
 // chain only behind a passing scan verdict for exactly the generation it switches to
 // (`--container-scan-verdict FILE`, `publisher.containerScanVerdictFindings`). This
 // check writes that document when it completes, whether it passed or not:
-// `{format, verdict: "pass"|"fail", findings, checkerVersion,
+// `{format, verdict: "pass"|"fail", findings, alarms, checkerVersion,
 // privatePathPatternsSha256, privatePathAllowlistSha256, generations: {chain: gen},
 // containers: {key: "sha256:…"}}` — the generation each checked chain will serve, and
 // the digest of every container the scan judged. A refused run (exit 2) writes none,
@@ -636,6 +639,7 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
   }
   let stats = null;
   let judged = null;
+  let alarms = [];
   if (helper && chains.length) {
     const args = helperArgs({ site: o.site, live: o.live, chains, cacheDir, drops,
       patterns: o.patterns, allowlist: o.allowlist });
@@ -665,7 +669,8 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
       if (r.status === 1 && out.findings.length === 0) fail('', 'the tree check failed and named no finding');
       // Side files the origin already serves and this upload leaves as they are: named, and
       // not a reason to refuse (the refusal would not take them away).
-      for (const f of out.alreadyServed ?? []) {
+      alarms = out.alreadyServed ?? [];
+      for (const f of alarms) {
         console.error(`check-served-trees: ALARM, already served and left as it is: ${f.chain}: ${findingText(f)}`);
       }
       stats = out.stats;
@@ -688,6 +693,8 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
       format: CONTAINER_SCAN_VERDICT_FORMAT,
       verdict: findings.length === 0 ? 'pass' : 'fail',
       findings,
+      // Named above and not refused: how many there are, so a passing verdict shows them.
+      alarms: alarms.length,
       checkerVersion: stats?.checkerVersion ?? '',
       privatePathPatternsSha256: judged?.privatePathPatternsSha256 ?? '',
       privatePathAllowlistSha256: judged?.privatePathAllowlistSha256 ?? '',

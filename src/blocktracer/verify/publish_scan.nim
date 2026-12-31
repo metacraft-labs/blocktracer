@@ -329,11 +329,13 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
   # `executedClassPointerFindings`). Whatever the transaction, the side files carry no
   # private path (`sideFilePrivatePathFindings`) and nothing from the debug information of
   # a class the current decision withholds (`classWithheldTraceFindings`). A finding of
-  # these two, or of `txWithheldListingFindings`, on a side file the origin already serves
-  # and this run leaves as it is, goes to `alreadyServed`: it is reported and does
-  # not refuse the run. A directory whose manifest, chain, tx or facts
-  # cannot be read is refused, since what it may serve cannot be judged; one reached
-  # only through a container is the container pass's finding above.
+  # these two, or of `txWithheldListingFindings` or `executedClassMemberFindings`, on a side
+  # file the origin already serves and this run leaves as it is, goes to `alreadyServed`: it
+  # is reported and does not refuse the run. So does a side file only the origin holds, in a
+  # trace the tree carries, as in the served-tree check, and one the origin cannot return.
+  # A link is no key of a publish (`enumerateTree` yields plain files), so none is uploaded.
+  # A directory whose manifest, chain, tx or facts cannot be read is refused, since what it
+  # may serve cannot be judged; one reached only through a container is the container pass's finding above.
   let served: ServedObjectRead = proc (rel: string): tuple[present: bool, node: JsonNode] =
     let (found, data, why) = v.fetchRel(rel)
     if not found: return (false, nil)
@@ -357,17 +359,21 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
   for d, _ in dirs:
     for f in TraceJsonFiles:
       if not fileExists(v.tree / d / f): lacking.add d & "/" & f
-  var storedSide, unreadableSide = initHashSet[string]()
+  var storedSide = initHashSet[string]()
   if lacking.len > 0:
     let listed = v.store.listMetaMany(listingPrefixes(lacking))
     for k in lacking:
       if listed.hasKey(k): storedSide.incl k
-  for k in storedSide:
-    if v.store.fetch(k).outcome == foUnreadable: unreadableSide.incl k
+  let (storedData, unreadableSide) = v.store.readBack(storedSide)
+  let sideBytes: SideFileRead = proc (rel: string): tuple[present: bool, data: string] =
+    if rel in storedData: return (true, storedData[rel])
+    if not fileExists(v.tree / rel): return (false, "")
+    let (found, data, why) = v.fetchRel(rel)
+    (found, (if why.len > 0: "" else: data))
   let servedSide: ServedObjectRead = proc (rel: string): tuple[present: bool, node: JsonNode] =
-    if rel in unreadableSide: return (false, nil)
-    if not fileExists(v.tree / rel) and rel notin storedSide: return (false, nil)
-    served(rel)
+    let (present, data) = sideBytes(rel)
+    if not present: return (false, nil)
+    try: (true, parseJson(data)) except CatchableError: (true, nil)
   proc servedAlready(obj: string): bool =
     ## Whether the origin holds `obj` and the run leaves it as it is: no copy in the
     ## tree, or the same bytes. A copy that differs refuses the run by itself.
@@ -384,6 +390,13 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
     if k.startsWith("t/") and traceFileKind(k) == tfUnknown:
       sideFinding(k, "[trace-file] " & unknownTraceFile)
   for d, bySide in dirs:
+    for f in TraceJsonFiles:
+      let rel = d & "/" & f
+      if rel in unreadableSide:
+        alreadyServed.add (rel, "[trace] the origin holds this file of trace " & d &
+          " and did not return it in three tries, so a person has to look at it")
+      elif rel in storedSide and f in SideStreamFiles and fileExists(v.tree / d / "manifest.json"):
+        sideFinding(rel, "[unchanged-trace] " & servedTreeOnly)
     let m = v.jsonAt(d / "manifest.json")
     if m == nil or m.kind != JObject:
       if bySide:
@@ -422,10 +435,6 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
         finding(d / "manifest.json", "[trace] " & factsWhy &
           ", so what its trace directory serves cannot be judged")
       continue
-    for f in TraceJsonFiles:
-      if d & "/" & f in unreadableSide:
-        alreadyServed.add (d & "/" & f, "[trace] is held by the origin and could not be read " &
-          "back, so a person has to look at it")
     let own = recorderOwnPath(row{"recorder"}{"id"}.getStr, tx)
     let judged = chainJudgedBySourceDisplay(treeDir, chain)
     let synthetic = generationSynthetic(chain)
@@ -436,7 +445,7 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
       if withheld.len > 0:
         for x in txWithheldTraceFindings(d, m, served, txWithheldReason(tx, withheld)):
           finding(x.obj, "[withheld-trace] " & x.what)
-        for x in txWithheldListingFindings(d, own, servedSide, txWithheldReason(tx, withheld)):
+        for x in txWithheldListingFindings(d, own, tx, servedSide, txWithheldReason(tx, withheld)):
           sideFinding(x.obj, "[withheld-trace] " & x.what)
       elif not w.withholds:
         var classOfAddress = initTable[string, string]()
@@ -452,12 +461,13 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
             # A decision that cannot be formed shows nothing.
             let a = admissionOf(chain, cls, true, synthetic, read)
             if a.error.len == 0 and a.admitted: shown.incl cls else: hidden.incl cls
-        for x in classWithheldTraceFindings(d, own, servedSide, classOfAddress, shown, hidden):
+        for x in classWithheldTraceFindings(d, own, tx, servedSide, classOfAddress, shown, hidden,
+                                            namesNoClass(edges)):
           sideFinding(x.obj, "[withheld-class] " & x.what)
     let whyNotHere = proc (groups: seq[seq[string]]): string =
       listedPathWhyNot(chain, tx, factsRel, facts, withheld, judged, synthetic, groups)
     var excusedBeside = 0
-    for x in sideFilePrivatePathFindings(chain, d, servedSide, inputs.patterns, inputs.allow,
+    for x in sideFilePrivatePathFindings(chain, d, sideBytes, inputs.patterns, inputs.allow,
                                          whyNotHere, excusedBeside):
       sideFinding(x.obj, "[private-path] " & x.what)
     if w.withholds:
@@ -465,6 +475,8 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
         finding(x.obj, "[executed-class] " & x.what)
       for x in executedClassTraceFindings(chain, d, m, own, served, factsRel, w):
         finding(x.obj, "[executed-class] " & x.what)
+      for x in executedClassMemberFindings(d, tx, servedSide, w):
+        sideFinding(x.obj, "[executed-class] " & x.what)
       for x in executedClassPointerFindings(chain, factsRel, facts, w, served):
         finding(x.obj, "[executed-class] " & x.what)
 
