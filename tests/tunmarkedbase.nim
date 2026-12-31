@@ -223,7 +223,7 @@ suite "the first publish is cut off before its pointer":
     let root = genFile(s.store, "g1", "root.json")
     createDir root.parentDir
     copyFile(genFile(work / "t1", "g1", "root.json"), root)
-    edit(root, proc (n: JsonNode) = n["maps"]["height"][0] = %heightShardPath(Chain, "g0", 79))
+    edit(root, proc (n: JsonNode) = n["maps"]["height"].elems[0] = %heightShardPath(Chain, "g0", 79))
     let after = publish(s.store, work / "t1", "g0")
     checkpoint after.refusal
     check not after.flipped and served(s.store) == "g0"
