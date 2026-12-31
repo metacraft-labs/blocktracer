@@ -27,6 +27,7 @@ import * as bodyRecheck from './lib/body-recheck.mjs';
 import { REVERIFY_FORMAT, RecordPathRefused, writeReverifyRecord, readFloorHistory } from './lib/reverify-record.mjs';
 import { STATED_FACTS_FORMAT } from './lib/snapshot-format.mjs';
 import { sealRedecidedSet, REDECIDED_FORMAT } from './lib/redecided-set.mjs';
+import { archiveNames } from './lib/stated-bytes.mjs';
 import { userInfo } from 'node:os';
 
 const { retainedBodyReader, verifyStoreBodies } = bodyRecheck;
@@ -407,6 +408,39 @@ test('a full run refuses a verifier that SKIPPED a row, and records it');
   ck('skipped 1: a failed run (exit 66) for that reason, never green', rec.exitCode === 66 && rec.error === 'ReverifyRefused' && /the verifier skipped 1 row/.test(stderr));
 }
 
+test('a file of the archive that is not the bytes its row names fails the run, which would else cover a shorter site');
+{
+  const dir = newDir('archive'), snap = newDir('snap-archive');
+  const cap = join(dir, 'captures', 'aztec-testnet');
+  mkdirSync(cap, { recursive: true });
+  const { sourceBundles, ...row12 } = follower.transactions[2];
+  const stated = { ...row12, containerSha256: sha(`CT-${S2}`), containerBytes: 69 };
+  const f = { ...follower, transactions: [follower.transactions[0], follower.transactions[1], stated] };
+  writeFileSync(join(snap, 'snapshot.json'), JSON.stringify(f));
+  for (const tx of [NODE, S1]) writeFileSync(join(cap, `${tx}.ct`), `CT-${tx}`);
+  const file = join(cap, archiveNames(stated).ct);
+  const load = reverifyLoader(['--snapshot', snap, '--mirror', dir, '--instance', 'aztec-testnet', '--from-block', '10']);
+  const run = async (between = () => {}) => {
+    const rec = newDir('rec');
+    const r = await withStderr(() => runReverify({ chain: 'aztec-testnet', recordDir: rec, now: at(T0),
+      load: async () => { const reading = load(); between(); const x = await reading; return { ...x, gate: { ...x.gate, verify, fetchBody: store(GOOD, []) } }; } }));
+    return { ...r, report: reportAt(rec, NOW, ...T, '--expect-from-block', '10') };
+  };
+  writeFileSync(file, `CT-${S2}`);
+  const good = await run();
+  ck('CONTROL: with the bytes the row names the run covers block 12 and is GREEN', good.result.exitCode === 0 && good.result.range.toBlock === 12 && good.report.status === 0);
+  writeFileSync(file, `CX-${S2}`);
+  const bad = await run();
+  ck('two bytes changed: the run fails (66), names the transaction, and the reporter flags it', bad.result.exitCode === 66
+     && bad.stderr.includes(S2) && bad.report.status === 1 && /INCIDENT FAILED/.test(bad.report.stdout));
+  // The loader reads once before it first waits, so this stands between its two readings.
+  const mended = await run(() => writeFileSync(file, `CT-${S2}`));
+  ck('a file that was just being replaced is read once more, and the run covers all', mended.result.exitCode === 0 && mended.result.range.toBlock === 12);
+  rmSync(file);
+  const gone = await run();
+  ck('a file that is not there yet is no such failure: its row waits, as in a tick', gone.result.exitCode === 0);
+}
+
 test('a REAL sealed re-decided set through the real loader; and the start block is the one given');
 {
   const rows2 = [...follower.transactions,
@@ -655,6 +689,10 @@ test('RECORDED START: continuity from the follower record\'s start; never raised
 }
 
 const MUTANTS = [
+  ['a file that was just being replaced is not read once more',
+   'site-publish.mjs', 'if (!inputs.error && archiveFilesReplaced(inputs.d).length) inputs', 'if (false) inputs'],
+  ['the full run passes over a file that is not the bytes its row names',
+   'site-publish.mjs', '    if (other.length) {\n      throw new ReverifyRefused(', '    if (false) {\n      throw new ReverifyRefused('],
   ['the reporter ignores a refusal (a stale-only check)',
    'lib/reverify-record.mjs', "  if (r.refusalCount > 0) flag('REFUSED',", "  if (false) flag('REFUSED',"],
   ['the reporter ignores a non-zero exit (a stale-only check)',
@@ -832,7 +870,7 @@ if (!IN_MUTANT) {
 
 rmSync(tmp, { recursive: true, force: true });
 // Behaviour arms; plus one per source mutation, the previous:null mutant only where it can bite.
-const BASE_ARMS = 110;
+const BASE_ARMS = 114;
 const EXPECTED = BASE_ARMS + (IN_MUTANT ? 0 : MUTANTS.length);
 console.log(`\nassertion count: ${asserted}${asserted === EXPECTED ? ' (as declared)' : ''}`);
 if (asserted !== EXPECTED) {

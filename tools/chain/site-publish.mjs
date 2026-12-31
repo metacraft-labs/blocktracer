@@ -927,6 +927,9 @@ export function assertBlockContinuity(snapshot, from) {
   }
 }
 
+/** The transactions a computed delta holds because their files are there with other bytes than their rows name. */
+const archiveFilesReplaced = (d) => Object.keys(d?.manifest?.pending?.replacing ?? {});
+
 const setName = (dir) => basename(String(dir).replace(/\/+$/, '')).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128) || '_';
 
 /**
@@ -965,6 +968,14 @@ export async function runReverify({ chain, recordDir, load, now = () => new Date
     rec.generation = `r${sha256(JSON.stringify(d.snapshot, null, 1) + '\n').slice(0, 12)}`;
     rec.range = blockRange(d.snapshot);
     if (!rec.range) throw new ReverifyRefused('the computed site covers no block, so nothing was verified', 66);
+    // THE ARCHIVE'S FILES ARE THE BYTES THEIR ROWS NAME. The delta holds such a row back with every
+    // block above it, so the rest would verify, over a shorter site, and look green. This run is the one
+    // that reads every file in full (a tick with a read record doesn't), so it says so and fails.
+    const other = archiveFilesReplaced(d);
+    if (other.length) {
+      throw new ReverifyRefused(`${other.length} transaction(s) whose files in the archive are not the bytes their rows name: `
+        + other.slice(0, 8).join(' '), 66);
+    }
     if (!gate?.verify) throw new ReverifyRefused('no verifier (--runtime): a full re-verify cannot pass without one', 2);
     const pin = gate.verify.pin ?? {};
     const ident = (x) => String(x ?? '').replace(/[^A-Za-z0-9._/-]/g, '_').slice(0, 128) || '_';
@@ -1084,7 +1095,10 @@ export function reverifyLoader(rest) {
     if (!a.snapshot || !a.mirror || !a.instance) throw new ReverifyRefused('--snapshot, --mirror and --instance are required', 2);
     const concurrency = Number(a.concurrency ?? 6);
     if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 64) throw new ReverifyRefused('--concurrency is not 1..64', 2);
-    const inputs = await loadDeltaInputs(a, rest, null, { historyBodies: false });
+    const load = () => loadDeltaInputs(a, rest, null, { historyBodies: false });
+    let inputs = await load();
+    // A file being replaced just now (`archiveFilesReplaced`) is whole a moment later: read once more.
+    if (!inputs.error && archiveFilesReplaced(inputs.d).length) inputs = await load();
     if (inputs.error) throw new ReverifyRefused('an input flag was refused', inputs.error);
     return { ...inputs, fromBlock: Number(a['from-block'] ?? 0), gate: { ...inputs.gate, concurrency } };
   };
