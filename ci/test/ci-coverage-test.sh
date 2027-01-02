@@ -162,8 +162,13 @@ for i, ln in enumerate(lines):
         start = i
         while start > 0 and not lines[start].lstrip().startswith("- name:"):
             start -= 1
+        # Or to the end of its job: a line further left than the step belongs to
+        # whatever follows, and taking that away would mutate a second thing.
+        indent = len(lines[start]) - len(lines[start].lstrip())
         end = i + 1
         while end < len(lines) and not lines[end].lstrip().startswith("- name:"):
+            if lines[end].strip() and len(lines[end]) - len(lines[end].lstrip()) < indent:
+                break
             end += 1
         del lines[start:end]
         open(path, "w").writelines(lines)
@@ -244,10 +249,8 @@ arm "1b/a recipe outside the aggregate" "is run by NOTHING" mutate_recipe_outsid
 # way of not checking.
 #
 # So: leave the recipe exactly where it is and take the CI step away. `edit_line`
-# rather than `delete_step`, because this step is the last of its job and
-# deleting through to the next `- name:` would take the following job's header
-# with it — mutating a second thing, which is the arm measuring something it did
-# not aim at.
+# rather than `delete_step`, because the step's name and comments then stay and
+# only the command that counts is gone.
 mutate_unname_the_selftest_step() {
 	edit_line "${work}/arm/.github/workflows/ci.yml" \
 		'just test-selection-detail-selftest' 'just test-a-recipe-that-is-not-this-one' || return 1

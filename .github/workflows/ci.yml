@@ -558,6 +558,12 @@ jobs:
         # check that passed because it was looking at nothing.
         run: node tools/ci/check-runner-labels-selftest.mjs
 
+      - name: Is a refused download tried again, and nothing else?
+        # The builds of the site and of the recordings below run under
+        # `tools/ci/retry-refused-fetch.sh`. A wrapper that repeated a compile
+        # error could turn a real failure green, so both directions are driven.
+        run: bash tools/ci/retry-refused-fetch-selftest.sh
+
       # ── the production verifier's read-only boundary ────────────────────
       #
       # `blocktracer-verify-published` is the one tool here MEANT to be pointed
@@ -2034,7 +2040,8 @@ jobs:
       - name: Materialise the generated recordings these steps read
         run: |
           set -euo pipefail
-          nix build .#fixture-recordings --out-link "$RUNNER_TEMP/fixture-recordings"
+          bash tools/ci/retry-refused-fetch.sh \
+            nix build .#fixture-recordings --out-link "$RUNNER_TEMP/fixture-recordings"
           # --no-preserve=mode, NOT a chmod of named trees. A plain `cp` from
           # the store carries the store's 0555 with it, and a directory that
           # has no write bit cannot have anything unlinked from it -- so the
@@ -2383,7 +2390,8 @@ jobs:
       - name: Materialise the generated recordings these steps read
         run: |
           set -euo pipefail
-          nix build .#fixture-recordings --out-link "$RUNNER_TEMP/fixture-recordings"
+          bash tools/ci/retry-refused-fetch.sh \
+            nix build .#fixture-recordings --out-link "$RUNNER_TEMP/fixture-recordings"
           # --no-preserve=mode, NOT a chmod of named trees. A plain `cp` from
           # the store carries the store's 0555 with it, and a directory that
           # has no write bit cannot have anything unlinked from it -- so the
@@ -2767,7 +2775,8 @@ jobs:
       - name: Materialise the generated recordings these steps read
         run: |
           set -euo pipefail
-          nix build .#fixture-recordings --out-link "$RUNNER_TEMP/fixture-recordings"
+          bash tools/ci/retry-refused-fetch.sh \
+            nix build .#fixture-recordings --out-link "$RUNNER_TEMP/fixture-recordings"
           # --no-preserve=mode, NOT a chmod of named trees. A plain `cp` from
           # the store carries the store's 0555 with it, and a directory that
           # has no write bit cannot have anything unlinked from it -- so the
@@ -2822,6 +2831,11 @@ jobs:
     # Never for a pull request from a fork: this job runs on the self-hosted pool.
     # Pushes and manual runs have no pull_request payload and always run.
     if: ${{ github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository }}
+    # 600 and not the default 360: on the slow runner measured at the last step,
+    # the steps before it need about 160 minutes and that step may take 240 more.
+    # A job that reaches its own limit is CANCELLED and prints no RESULT line,
+    # which is what the step limits below are there to prevent.
+    timeout-minutes: 600
     runs-on: [self-hosted, linux, x64]
     # Read the repository, and nothing else: the token only checks out the tree
     # and lets Nix fetch flake inputs.
@@ -2937,62 +2951,6 @@ jobs:
           chmod -R u+w "$APTOS_REBUILD_SCRATCH" 2>/dev/null || true
           rm -rf -- "${APTOS_REBUILD_SCRATCH:?}"
 
-      # THE FIVE SUITES THAT RAN NOWHERE.
-      #
-      # `cd client && just test` names seven suites; this job ran two of them and
-      # no other job ran any. The five below were green locally and dark in CI —
-      # including `test-entry-state`, which exists specifically to stop the
-      # `Nargo.toml` defect coming back, and `test-chain-provenance`, which is
-      # what keeps synthetic data from asserting itself over a real capture.
-      #
-      # They are run as `just test` rather than five named steps, deliberately:
-      # a named list here would be a third place to add a suite to, and the
-      # second one is what went wrong. `ci-coverage.sh` reads the same aggregate
-      # this runs, so a suite added to it is covered on the next run by both.
-      #
-      # BOUNDED, AND THE BOUND IS SIZED BY ITS SLOWEST MEMBER. This aggregate
-      # contains `test-chain-provenance`, which is 141 assertions over the real
-      # producers and the committed corpus and takes about 37 MINUTES on its
-      # own — the only end-to-end check in this repository, and what caught the
-      # `captures` misattribution. Without `timeout-minutes` the step inherits
-      # the job's 360, and the `journeys` job beside this one states what that
-      # costs: a step that stalls burns six hours, is then CANCELLED, prints no
-      # RESULT line and reads in the log exactly like a step nobody ran. 75 is
-      # ~37 for that suite plus the rest of the aggregate plus headroom for a
-      # cold Nix shell; it is a stall detector, not a performance budget.
-      #
-      # If this ever fires, measure the suite before raising it — a
-      # provenance suite that has doubled is a finding.
-      #
-      # CT_PRINT: `test-solana-staging` drives the real Solana producer, which
-      # reads its containers with ct-print and finds none on a runner (no sibling
-      # trace-format checkout). Same remedy, same derivation, as the contract job.
-      # RAISED 75 -> 120 ON A MEASUREMENT, which is what the paragraph above asks
-      # for: "if this ever fires, measure the suite before raising it". It fired on
-      # #105 (job 133746457682), and the measurement says the suite has NOT doubled
-      # — the spread has.
-      #
-      # Same step, same suite list, two runners on 2026-11-17:
-      #   #108 job 133746032020   26.4 min   (of a 68.3 min job)
-      #   #105 job 133746457682  >75    min  TIMED OUT
-      #
-      # It died inside `nim c -r --mm:orc --hints:off tests/test_instruction_listing.nim`,
-      # still printing compiler warnings — a suite #105 does not touch, so this is
-      # not that branch's regression. The aggregate recompiles Nim per suite and the
-      # runners are ephemeral, so the cost swings with how much of that compile is
-      # already in a cache. 75 was sized as a stall detector for the warm case and
-      # happens to sit inside the cold one.
-      #
-      # It stays a stall detector, not a performance budget: 120 matches the longest
-      # non-journeys job in this file, and a suite that has genuinely doubled is
-      # still a finding. The real fix is caching the Nim compiles rather than paying
-      # for them per job, which is a larger change than this one.
-      - name: Every suite in `just test`, including the five that ran nowhere
-        timeout-minutes: 120
-        run: |
-          CT_PRINT="$(nix build --no-link --print-out-paths .#sol-ct-print)/bin/ct-print" \
-            nix develop .#ci --command bash -c 'cd client && just test'
-
       - name: The two vendored-layout gates no job named
         # `flow-layout-vendor.sh` and its self-test guard the Omniscience layout
         # arithmetic against upstream. `layout-model-vendor.sh` — the same
@@ -3026,7 +2984,7 @@ jobs:
       #     while matching zero elements.
       #
       # `client/src/components/ct_css_reach.txt` is the register, and the two
-      # halves read the same bytes: the Nim suite (run by the aggregate above)
+      # halves read the same bytes: the Nim suite (run by the aggregate below)
       # asserts it ACCOUNTS FOR every selector the port emits; this asserts it
       # is TRUE of the exported site.
       #
@@ -3091,13 +3049,14 @@ jobs:
       # and every arm recompiles the suite with nim.
       #
       # BOUNDED, for the reason the `journeys` job states beside its own bound:
-      # without `timeout-minutes` a step inherits the job's 360, and a sweep
-      # that stalls burns six hours and is then CANCELLED — which prints no
-      # RESULT line and reads, in the log, exactly like a step nobody ran. 60
+      # without `timeout-minutes` a step inherits the job's limit, and a sweep
+      # that stalls burns ten hours and is then CANCELLED — which prints no
+      # RESULT line and reads, in the log, exactly like a step nobody ran. 150
       # against 96 arms (79 negations + 17 planted product defects), each one a
-      # Nim compile of the suite.
+      # Nim compile of the suite: 16.5 minutes on a quick runner (job
+      # 164542844373), and a slow one has been measured at five times that pace.
       - name: Does the selection-detail suite bite? (79 negations, 17 planted defects)
-        timeout-minutes: 60
+        timeout-minutes: 150
         run: |
           nix develop .#ci --command bash -c \
             'cd client && just test-selection-detail-selftest'
@@ -3128,6 +3087,74 @@ jobs:
 
       - name: No chain-controlled byte becomes markup, over a hostile corpus
         run: nix develop .#ci --command ci/test/untrusted-text.sh
+
+      # THE FIVE SUITES THAT RAN NOWHERE.
+      #
+      # `cd client && just test` names seven suites; this job ran two of them and
+      # no other job ran any. The five below were green locally and dark in CI —
+      # including `test-entry-state`, which exists specifically to stop the
+      # `Nargo.toml` defect coming back, and `test-chain-provenance`, which is
+      # what keeps synthetic data from asserting itself over a real capture.
+      #
+      # They are run as `just test` rather than five named steps, deliberately:
+      # a named list here would be a third place to add a suite to, and the
+      # second one is what went wrong. `ci-coverage.sh` reads the same aggregate
+      # this runs, so a suite added to it is covered on the next run by both.
+      #
+      # BOUNDED, AND THE BOUND IS SIZED BY ITS SLOWEST MEMBER. This aggregate
+      # contains `test-chain-provenance`, which is 141 assertions over the real
+      # producers and the committed corpus and takes about 37 MINUTES on its
+      # own — the only end-to-end check in this repository, and what caught the
+      # `captures` misattribution. Without `timeout-minutes` the step inherits
+      # the job's limit, and the `journeys` job beside this one states what that
+      # costs: a step that stalls burns hours, is then CANCELLED, prints no
+      # RESULT line and reads in the log exactly like a step nobody ran. 75 is
+      # ~37 for that suite plus the rest of the aggregate plus headroom for a
+      # cold Nix shell; it is a stall detector, not a performance budget.
+      #
+      # If this ever fires, measure the suite before raising it — a
+      # provenance suite that has doubled is a finding.
+      #
+      # CT_PRINT: `test-solana-staging` drives the real Solana producer, which
+      # reads its containers with ct-print and finds none on a runner (no sibling
+      # trace-format checkout). Same remedy, same derivation, as the contract job.
+      # RAISED 75 -> 120 ON A MEASUREMENT, which is what the paragraph above asks
+      # for: "if this ever fires, measure the suite before raising it". It fired on
+      # #105 (job 133746457682), and the measurement says the suite has NOT doubled
+      # — the spread has.
+      #
+      # Same step, same suite list, two runners on 2026-11-17:
+      #   #108 job 133746032020   26.4 min   (of a 68.3 min job)
+      #   #105 job 133746457682  >75    min  TIMED OUT
+      #
+      # It died inside `nim c -r --mm:orc --hints:off tests/test_instruction_listing.nim`,
+      # still printing compiler warnings — a suite #105 does not touch, so this is
+      # not that branch's regression. The aggregate recompiles Nim per suite and the
+      # runners are ephemeral, so the cost swings with how much of that compile is
+      # already in a cache. 75 was sized as a stall detector for the warm case and
+      # happens to sit inside the cold one.
+      #
+      # RAISED 120 -> 240 ON THE SAME KIND OF MEASUREMENT. The same tree, twice:
+      #   job 164542844373   34 min   every suite green
+      #   job 164893788457  >120 min  TIMED OUT, with 20 of its 30 commands done
+      # Those 20 took 22 minutes in the first job and 108 in the second. Every one
+      # of them was slower, most of the long ones three to seven times, so the
+      # runner was slow and no suite had grown. At that rate all 30 need about 170
+      # minutes, and more if the rest is as slow as the command it died in.
+      #
+      # It stays a stall detector, not a performance budget, and a suite that has
+      # genuinely doubled is still a finding. The real fix is caching the Nim
+      # compiles rather than paying for them per job, which is a larger change.
+      #
+      # LAST IN THE JOB, because it is by far the longest step: when it ran out of
+      # time in the middle of the job, every gate after it was skipped. And it runs
+      # when a gate before it went red, so one red doesn't hide these suites.
+      - name: Every suite in `just test`, including the five that ran nowhere
+        if: ${{ !cancelled() }}
+        timeout-minutes: 240
+        run: |
+          CT_PRINT="$(nix build --no-link --print-out-paths .#sol-ct-print)/bin/ct-print" \
+            nix develop .#ci --command bash -c 'cd client && just test'
 
   # ── Journey conformance ────────────────────────────────────────────────────
   # Spec claims, judged in a browser, over the artefact this repository DEPLOYS.
@@ -3198,7 +3225,7 @@ jobs:
         # `.#default` and not the local exporter: hydrate/build.sh --require runs
         # first, so a tree that cannot produce the bundle fails HERE rather than
         # serving the pre-hydration page and passing.
-        run: nix build .#default
+        run: bash tools/ci/retry-refused-fetch.sh nix build .#default
 
       # ONE BUILD OF THE RECORDINGS FOR THE WHOLE SWEEP. `.#default` above has
       # them as an input, so this build is normally a store hit. The twelve shards used to
@@ -3210,7 +3237,8 @@ jobs:
         id: recordings
         run: |
           set -euo pipefail
-          nix build .#fixture-recordings --out-link "$RUNNER_TEMP/fixture-recordings"
+          bash tools/ci/retry-refused-fetch.sh \
+            nix build .#fixture-recordings --out-link "$RUNNER_TEMP/fixture-recordings"
           tar --mode=u+w -C "$RUNNER_TEMP/fixture-recordings/" -cf "$RUNNER_TEMP/fixture-recordings.tar" .
           sum="$(sha256sum "$RUNNER_TEMP/fixture-recordings.tar")"
           echo "sha256=${sum%% *}" >> "$GITHUB_OUTPUT"
@@ -3615,7 +3643,7 @@ jobs:
         run: nix develop .#capture --command npm --prefix tools/capture ci --no-audit --no-fund
 
       - name: Build the site with the Starknet capture
-        run: nix build .#site-starknet
+        run: bash tools/ci/retry-refused-fetch.sh nix build .#site-starknet
 
       - name: Fetch the replay engine into the cache
         run: |
@@ -3677,7 +3705,7 @@ jobs:
         run: nix develop .#capture --command npm --prefix tools/capture ci --no-audit --no-fund
 
       - name: Build the site with the Aptos and Sui captures
-        run: nix build .#site-aptos -L
+        run: bash tools/ci/retry-refused-fetch.sh nix build .#site-aptos -L
 
       - name: Fetch the replay engine into the cache
         run: |
