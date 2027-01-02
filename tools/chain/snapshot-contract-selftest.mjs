@@ -54,7 +54,7 @@
 import { readFileSync, writeFileSync, rmSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { extractReaderContract, flatten, readerShapeViolations, pathDefaultLiterals, snapshotFolderUses,
+import { extractReaderContract, flatten, readerShapeViolations, pathDefaultLiterals, snapshotFolderUses, jsonParses,
          chainVocabularyLiterals, nilAccessViolations, NIL_ACCESS_SHAPES,
          REQUIRED, OPTIONAL } from './lib/reader-contract.mjs';
 import { RECORDER, PRESTATE_STRATEGY, POSITION_LANGUAGE, POSITION_STREAM_SCHEMA,
@@ -331,25 +331,52 @@ test('§5 the reader touches no producer-internal state');
   // through a path expression this walk cannot see.
   ck(`the coverage ledger's format token appears nowhere in the reader`,
      !readerSrc.includes(contract.producerInternal.ledgerFormat));
-  // AND THE READS THAT ARE NOT SNAPSHOT-RELATIVE AT ALL, which the path census cannot
-  // see by construction: it only classifies `cfg.snapshotDir / …`. A read of the
-  // producer's bookkeeping by absolute path, or through a variable the walk resolves to
-  // no snapshot path, would be invisible above and is enumerated here instead. The
-  // reader has exactly six, and every one is a read of a PUBLISHED tree, never of the
-  // producer's bookkeeping: `assertSlugAvailable` asking what the output tree already
-  // publishes under a slug (`cur`), and — since 2026-12-03 — `baseListing` reading the
-  // delta base's pointer and the root it names (`cur`, `rootP`), which is what I1 carries
-  // unchanged shards forward from (Publishing-And-Caching §2.5). A fourth since SEC-962:
-  // `baseStatesSourceDecision` reads the delta base's pointer (`cur`) to learn whether
-  // the base generation states the source-decision rule (Static-Site-Architecture
-  // §2.1a), which decides whether the delta may state it too. A fifth and a sixth:
-  // `baseRenderLayer` reads the delta base's pointer and the root it names (`cur`,
-  // `rootP`) to carry the base generation's entry-page render layer into the delta's
-  // root, as `baseListing` reads the same two files for its shards.
-  const vias = live.outsideReads.map((r) => r.via).sort();
-  ck(`the reader parses exactly six files that are not snapshot-relative, all published `
-     + `trees — ${live.outsideReads.map((r) => `${r.line}:${r.via}`).join(', ') || 'none'}`,
-     JSON.stringify(vias) === JSON.stringify(['cur', 'cur', 'cur', 'cur', 'rootP', 'rootP']));
+  // AND WHAT THE READER PARSES THAT IS NOT OF THE SNAPSHOT AT ALL, which the path census cannot
+  // see by construction: it only classifies `cfg.snapshotDir / …`. A read of the producer's
+  // bookkeeping by absolute path, or through a variable that is no snapshot path, would be
+  // invisible above and is enumerated here instead, proc by proc. Each is a read of a PUBLISHED
+  // tree: the output's own, or the one a delta is made over (`cfg.baseDir`).
+  //
+  // THE LIST IS EVERY PARSE IN THE TEXT, and the walk's list is held to be part of it: the walk
+  // meets a parse only where a statement begins with the binding (`jsonParses` says which it
+  // passes over).
+  // By name: what a listed variable holds is for people to read, and so are the other modules, and a
+  // file that is read and not parsed.
+  const PUBLISHED_READS = {
+    baseListing: ['cur', 'rootP'],             // the base's pointer and root, for its shards (Publishing-And-Caching §2.5)
+    baseTraceSelection: ['cur'],               // the version its trace records were sealed against
+    baseJson: ['cfg.baseDir / rel'],           // an object the base holds
+    baseRenderLayer: ['cur', 'rootP'],         // its entry-page render layer
+    baseStatesSourceDecision: ['cur', 'summary'], // whether it states the source-decision rule (Static-Site-Architecture §2.1a)
+    servedContainer: ['manifest'],             // the manifest of a trace it serves
+    servedBundleId: ['p'],                     // a class's pointer, in the output or the base
+    ownPointerFromServed: ['served'],          // the bundle such a pointer names
+    publishedProvenanceKind: ['cur', 'summary'], // what the output already publishes under a slug
+    ingestSnapshot: ['cfg.outDir / regRel'],   // the output's registry
+  };
+  const parses = jsonParses(readerSrc);
+  const outside = (text) => jsonParses(text).filter((p) => !p.snapshot).map((p) => `${p.proc}: ${p.what}`);
+  const statedReads = Object.entries(PUBLISHED_READS).flatMap(([proc, what]) => what.map((w) => `${proc}: ${w}`));
+  const sameReads = (text) => JSON.stringify(outside(text).sort()) === JSON.stringify([...statedReads].sort());
+  ck(`the reader parses exactly these ${statedReads.length} things that are not of the snapshot, all of published trees — `
+     + `${outside(readerSrc).filter((r) => !statedReads.includes(r)).join(', ') || 'none besides'}`,
+     sameReads(readerSrc) && live.outsideReads.every((r) => parses.some((p) => p.line === r.line && p.what === r.via && !p.snapshot)));
+  const READ_PLANTS = [
+    'proc more(p: string): JsonNode =\n  try: result = parseJson(readFile(p))\n  except CatchableError: discard',
+    'proc more(p: string): JsonNode =\n  if fileExists(p): result = parseJson(readFile(p))',
+    'proc more(p: string): JsonNode =\n  return parseJson(readFile(p))',
+    'proc more(p: string): string =\n  parseJson(readFile(p)){"generation"}.getStr',
+    'proc more(p: string): JsonNode = parseJson readFile(p)',
+    'proc more(p: string): JsonNode = readFile(p).parseJson',
+    'proc more(p: string): JsonNode = parseFile(p)',
+    'proc more(cfg: IngestConfig): JsonNode =\n  let p = cfg.snapshotDir / "snapshot.json"\n  proc inner(p: string): JsonNode = parseJson(readFile(p))\n  inner("/elsewhere.json")',
+    'proc more(cfg: IngestConfig): JsonNode =\n  let p = cfg.snapshotDir / "snapshot.json"\n  func inner(p, q: string): JsonNode = parseJson(readFile(p))\n  inner("/elsewhere.json", "")',
+    'proc more(cfg: IngestConfig): JsonNode =\n  var p = cfg.snapshotDir / "snapshot.json"\n  (result, p) = other()\n  result = parseJson(readFile(p))',
+    'proc more(cfg: IngestConfig): JsonNode =\n  let p = cfg.snapshotDir / "snapshot.json"\n  for p in others: result = parseJson(readFile(p))',
+    'proc more(cfg: IngestConfig): JsonNode =\n  var p = cfg.snapshotDir / "snapshot.json"\n  p = "/elsewhere.json"\n  parseJson(readFile(p))',
+  ];
+  ck(`a read of another file is met in each of ${READ_PLANTS.length} spellings, whatever statement it is part of`,
+     READ_PLANTS.every((code) => !sameReads(`${readerSrc}\n${code}\n`)));
 }
 
 // ═══════════════════════════════════════════════════════════════════════════════════════
@@ -1575,8 +1602,8 @@ test('§7 the census is well formed');
 }
 
 console.error(`\nassertion count: ${asserted} (as declared)`);
-if (asserted !== 124) {
-  console.error(`snapshot-contract-selftest: asserted ${asserted}, declared 124`);
+if (asserted !== 125) {
+  console.error(`snapshot-contract-selftest: asserted ${asserted}, declared 125`);
   process.exit(1);
 }
 if (failed) {

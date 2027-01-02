@@ -977,6 +977,48 @@ export function chainVocabularyLiterals(text, terms) {
 }
 
 /**
+ * EVERY PLACE A READER PARSES JSON, by the proc it stands in, whatever statement it is part of.
+ *
+ * The walk binds names, so it meets a parse in a `let` or a `var` that starts its line, and none
+ * behind `try:`, `if …:` or `return`, or inside a larger expression. This one binds
+ * nothing. It goes from `parseJson` to `parseJson`, and says what is parsed: the path, where the
+ * argument reads a file, else the argument. `snapshot` is whether that path is a variable which
+ * this proc binds to a path of the snapshot folder, each time it binds it with `=`, and which is
+ * nowhere in the proc a parameter, a loop's variable, one with a type, or added to. A spelling that is no plain
+ * call (`parseJson readFile(p)`, `parseFile`) is listed with its text, so it equals no stated one.
+ *
+ * @returns {{proc:string, line:number, what:string, snapshot:boolean}[]}
+ */
+export function jsonParses(text) {
+  const c = text.split('\n').map((l) => (/^\s*##?(\s|$)/.test(l) ? '' : stripComment(l))).join('\n');
+  const starts = [...c.matchAll(/^(?:proc|func|iterator|template|method|macro|converter)\s+`?([A-Za-z_]\w*)/gm)];
+  const out = [];
+  for (const m of c.matchAll(/\bparse_?json\w*|\bparse_?file\b/gi)) {
+    const k = starts.filter((s) => s.index < m.index).length;
+    const body = c.slice(k ? starts[k - 1].index : 0, starts[k]?.index ?? c.length);
+    const rest = c.slice(m.index + m[0].length);
+    let what = `${m[0]}${rest.split('\n')[0]}`.trim(), snapshot = false;
+    if (m[0] === 'parseJson' && rest[0] === '(') {
+      let depth = 0, end = 0;
+      do { if (rest[end] === '(') depth++; else if (rest[end] === ')') depth--; end++; } while (depth && end < rest.length);
+      what = rest.slice(1, end - 1).trim();
+      const read = /^readFile\((.*)\)$/s.exec(what) ?? /^readStated\([^,()]*,[^,()]*,\s*([A-Za-z_]\w*)\s*,.*\)$/s.exec(what);
+      if (read) what = read[1].trim();
+      if (read && /^[A-Za-z_]\w*$/.test(what)) {
+        const bound = [...body.matchAll(new RegExp(`\\b${what}\\s*=(?!=)\\s*(.*)`, 'g'))].map((b) => b[1]);
+        const otherwise = [`\\b${what}\\s*(?::|&=|\\.\\s*add\\b)`, `\\bfor\\b[^\\n]*\\b${what}\\b[^\\n]*\\bin\\b`,
+          `\\b(?:let|var)\\s*\\([^)]*\\b${what}\\b`, `\\([^()]*\\b${what}\\b[^()]*\\)\\s*=(?!=)`,
+          `\\b(?:proc|func|iterator|template|method|macro|converter)\\b[^\\n(]*\\([^)]*\\b${what}\\b`];
+        snapshot = bound.length > 0 && bound.every((b) => /^cfg\s*\.\s*snapshotDir\s*\//.test(b))
+          && !otherwise.some((o) => new RegExp(o).test(body));
+      }
+    }
+    out.push({ proc: k ? starts[k - 1][1] : '', line: lineAt(c, m.index), what, snapshot });
+  }
+  return out;
+}
+
+/**
  * What a set of modules does with the snapshot folder, use by use.
  *
  * The walk above follows ONE file. The folder is handed on, and a module that receives it can
