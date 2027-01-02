@@ -1484,8 +1484,7 @@ jobs:
         # recorded start (genesis once the history below it is complete) to its head, or whose
         # recorded start moved up, each refusal naming its reason; the floor is read from
         # every record (last.json and runs/) and fails closed; every block's transactions are
-        # present. Sixty-three source mutants (sixty-four where the tick's incremental skip has
-        # landed) must each redden the suite.
+        # present. Each of the suite's source mutants must redden it.
         run: node tools/chain/reverify-selftest.mjs
 
       - name: Does the one-time remake of a chain's re-decided sets keep each transaction in one set?
