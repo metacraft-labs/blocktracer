@@ -976,6 +976,88 @@ export function chainVocabularyLiterals(text, terms) {
   return { violations, commentOccurrences };
 }
 
+/**
+ * What a set of modules does with the snapshot folder, use by use.
+ *
+ * The walk above follows ONE file. The folder is handed on, and a module that receives it can
+ * open a file by a name nobody stated. So this reads every module and puts each use of the
+ * identifier `snapshotDir` into one of three lists, and the third is what a caller refuses:
+ *
+ *   fixed   `snapshotDir / "name"`, or a constant that is one literal: a file read by a fixed name;
+ *   named   `snapshotDir / variable`, `/ variable["member"].getStr`: the caller says what names it.
+ *           `literal` when the module gives that variable a text of its own;
+ *   odd     every other use: anything after the join, a constant that is no single literal or has
+ *           two values, the folder inside a string, a default in a proc's header. A declaration,
+ *           and handing the folder on as the parameter of the same name of a proc of these
+ *           modules, are no uses of their own.
+ *
+ * WHAT IT DOES NOT SEE: a path put together from another path (`snapPath.parentDir / "name"`);
+ * where a variable's value comes from, beyond the literal; and code behind `'#'`, or behind a raw
+ * string that ends in a backslash, on the same line.
+ *
+ * @param {Map<string,string>} files  the modules, path -> source
+ */
+export function snapshotFolderUses(files) {
+  const code = new Map(), masked = new Map(), constants = new Map(), takers = new Map();
+  const PROC = /\bproc\s+([A-Za-z_]\w*)\*?\s*(?:\[[^\]]*\]\s*)?\(([^)]*)\)/g;
+  const STRING = /"""[\s\S]*?"""|"(?:\\.|[^"\\\n])*"/g;
+  for (const [f, text] of files) {
+    // Nim reads `snapshot_dir` as the same identifier.
+    const c = text.split('\n').map((l) => (/^\s*##?(\s|$)/.test(l) ? '' : stripComment(l))).join('\n')
+      .replace(/\bs_?n_?a_?p_?s_?h_?o_?t_?d_?i_?r\b/gi, (m) => (m[0] === 's' ? 'snapshotDir' : m));
+    code.set(f, c);
+    // The same length, with nothing left inside a string.
+    masked.set(f, c.replace(STRING, (s) => `"${s.slice(1, -1).replace(/[^\n]/g, ' ')}"`));
+    for (const m of c.matchAll(/^\s*(?:const\s+)?([A-Z]\w*)\*?\s*(?::\s*\w+\s*)?=\s*(.*)$/gm)) {
+      const one = /^"([^"\\]*)"\s*$/.exec(m[2])?.[1];
+      constants.set(m[1], constants.has(m[1]) && constants.get(m[1]) !== one ? undefined : one);
+    }
+    for (const m of masked.get(f).matchAll(PROC)) {
+      const at = m[2].split(/[,;]/).findIndex((p) => /^\s*snapshotDir\b/.test(p));
+      if (at >= 0) takers.set(m[1], at);
+    }
+  }
+  /** the call whose bracket is open at `at`: its name, and which argument stands there */
+  const call = (s, at) => {
+    let depth = 0, argument = 0;
+    for (let i = at - 1; i >= 0; i--) {
+      if (/[)\]}]/.test(s[i])) depth++;
+      else if (/[[{]/.test(s[i])) depth--;
+      else if (s[i] === '(' && depth-- === 0) return { name: /([A-Za-z_]\w*)\s*$/.exec(s.slice(0, i))?.[1] ?? '', argument };
+      else if (s[i] === ',' && depth === 0) argument++;
+    }
+    return { name: '', argument };
+  };
+  const out = { fixed: [], named: [], odd: [] };
+  for (const [file, c] of code) {
+    const s = masked.get(file);
+    const odd = (at) => out.odd.push({ file, line: lineAt(c, at), text: c.split('\n')[lineAt(c, at) - 1].trim().slice(0, 100) });
+    for (const m of c.matchAll(STRING)) if (/\bsnapshotDir\b/.test(m[0])) odd(m.index);
+    const headers = [...s.matchAll(PROC)].map((m) => [m.index, m.index + m[0].length]);
+    for (const m of s.matchAll(/\b(?:cfg\s*\.\s*)?snapshotDir\b/g)) {
+      const at = m.index, end = at + m[0].length, line = lineAt(c, at), after = s.slice(end);
+      const declares = m[0] === 'snapshotDir'
+        && (/^\*?\s*:\s*string\b/.test(after) || (headers.some(([a, b]) => at > a && at < b) && /^\s*,/.test(after)));
+      if (declares) continue;
+      const join = /^\s*\/\s*("[^"\n]*"|[A-Za-z_]\w*(?:\s*[[{]\s*"[^"\n]*"\s*[\]}]\s*\.\s*getStr\b)?)/.exec(c.slice(end));
+      const inHeader = headers.some(([a, b]) => at > a && at < b);
+      if (join && !inHeader && !/^\s*[/&.[{(]/.test(c.slice(end + join[0].length))) {
+        const operand = join[1];
+        const name = operand.startsWith('"') ? operand.slice(1, -1) : constants.get(operand);
+        if (name !== undefined) out.fixed.push({ file, line, name });
+        else if (/^[a-z]/.test(operand)) {
+          const literal = new RegExp(`\\b${/^\w+/.exec(operand)[0]}\\s*(?::\\s*\\w+\\s*)?=\\s*\\w*"[^"]`).test(c);
+          out.named.push({ file, line, expr: operand, literal });
+        } else odd(at);
+      } else {
+        const { name, argument } = call(s, at);
+        if (join || inHeader || !/^\s*[,)]/.test(after) || takers.get(name) !== argument) odd(at);
+      }
+    }
+  }
+  return out;
+}
+
 /** the extraction as plain sorted data, for comparison and for printing */
 export function flatten(consumed) {
   const out = {};

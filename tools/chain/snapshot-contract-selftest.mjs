@@ -54,7 +54,7 @@
 import { readFileSync, writeFileSync, rmSync, existsSync, readdirSync, statSync } from 'node:fs';
 import { fileURLToPath } from 'node:url';
 import { dirname, join } from 'node:path';
-import { extractReaderContract, flatten, readerShapeViolations, pathDefaultLiterals,
+import { extractReaderContract, flatten, readerShapeViolations, pathDefaultLiterals, snapshotFolderUses,
          chainVocabularyLiterals, nilAccessViolations, NIL_ACCESS_SHAPES,
          REQUIRED, OPTIONAL } from './lib/reader-contract.mjs';
 import { RECORDER, PRESTATE_STRATEGY, POSITION_LANGUAGE, POSITION_STREAM_SCHEMA,
@@ -109,6 +109,34 @@ function readerMembers(consumed) {
     for (const [m, access] of Object.entries(members)) out.set(`${id}.${m}`, { id, m, access });
   }
   return out;
+}
+
+/** every module of the reader's directory, path -> source */
+const READER_MODULES = new Map(readdirSync(join(root, dirname(contract.reader)))
+  .filter((f) => f.endsWith('.nim')).sort()
+  .map((f) => [`${dirname(contract.reader)}/${f}`, readFileSync(join(root, dirname(contract.reader), f), 'utf8')]));
+
+/** §5.1 over all of them: what is done with the snapshot folder that the contract does not say, and what it says and nobody does */
+function folderProblems(contractDoc, files) {
+  const { fixed, named, odd } = snapshotFolderUses(files);
+  const { fixedNames, namedByMember } = contractDoc.snapshotFolder;
+  const problems = odd.map((o) => `odd: ${o.file}:${o.line} ${o.text}`);
+  const key = (file, name) => `${file} ${name}`;
+  const read = new Set(fixed.map((r) => key(r.file, r.name)));
+  const stated = new Set(Object.entries(fixedNames).map(([name, e]) => key(e.readBy, name)));
+  for (const r of fixed) if (!stated.has(key(r.file, r.name))) problems.push(`by a fixed name: ${r.file}:${r.line} reads "${r.name}", which the contract does not state`);
+  for (const k of stated) if (!read.has(k)) problems.push(`stated only: ${k} is read by a fixed name nowhere`);
+  // The reader's own paths are §4's and the walk's, which reads line by line: it has to have met them all.
+  const reader = contractDoc.reader;
+  const joined = named.filter((r) => r.file === reader).length;
+  const walked = walk(files.get(reader)).paths.filter((p) => p.named !== 'by-name').length;
+  if (joined !== walked) problems.push(`unwalked: ${reader} joins ${joined} variable path(s) to the folder, and the walk met ${walked}`);
+  const held = named.filter((r) => r.file !== reader);
+  const members = new Set(Object.entries(namedByMember).flatMap(([f, m]) => Object.keys(m).map((v) => key(f, v))));
+  for (const r of held) if (!members.has(key(r.file, r.expr))) problems.push(`unnamed: ${r.file}:${r.line} joins ${r.expr}, and the contract names no member for it`);
+  for (const k of new Set(held.filter((r) => r.literal).map((r) => key(r.file, r.expr)))) problems.push(`literal: ${k} is given a text of the module's own`);
+  for (const k of members) if (!held.some((r) => key(r.file, r.expr) === k)) problems.push(`stated only: ${k} is joined nowhere`);
+  return problems;
 }
 
 /** the whole comparison, as ONE function, so the control arms below call the same rule */
@@ -234,7 +262,7 @@ test('§4 no path in the snapshot tree is resolved by convention alone');
   const byConvention = live.paths.filter((p) => p.named === 'convention');
   const named = live.paths.filter((p) => p.named === 'row-member' || p.named === 'row-member-or-default');
   // §5.1's rule, and the ONE exception it states.
-  ck(`exactly one path is read by name — ${byName.map((p) => p.expr).join(', ')}`,
+  ck(`the reader itself reads exactly one path by name — ${byName.map((p) => p.expr).join(', ')}`,
      byName.length === 1 && byName[0].expr === '"snapshot.json"');
   ck(`no path is located by convention alone — ${byConvention.length}`, byConvention.length === 0);
   if (byConvention.length) console.error(`    ${byConvention.map((p) => `${p.line}: ${p.expr}`).join('\n    ')}`);
@@ -245,6 +273,22 @@ test('§4 no path in the snapshot tree is resolved by convention alone');
   const unnamed = named.filter((p) => p.member && !live.spec.has(p.member));
   ck(`…and every naming member is one §5 names — ${unnamed.length} unknown`, unnamed.length === 0);
   if (unnamed.length) console.error(`    ${unnamed.map((p) => `${p.line}: ${p.member}`).join('\n    ')}`);
+  // THE MODULES THE FOLDER IS HANDED TO, which the walk above does not enter. Every file they
+  // read by a fixed name is one the contract names.
+  const folder = folderProblems(contract, READER_MODULES);
+  ck(`every use of the snapshot folder in the ${READER_MODULES.size} modules of the reader's directory is one §5.1 states — `
+     + `${folder.length} problem(s)`, folder.length === 0);
+  if (folder.length) console.error(`    ${folder.join('\n    ')}`);
+  const fixedNames = Object.keys(contract.snapshotFolder.fixedNames);
+  ck(`the files read by a fixed name are these two — ${fixedNames.join(', ')}`,
+     fixedNames.join() === 'snapshot.json,containers.json');
+  const list = contract.snapshotFolder.fixedNames['containers.json'];
+  ck('…and the second is optional, and its writer and its reader both spell the name and the format token',
+     list.required === false
+     && [list.writtenBy, list.readBy].every((f) => {
+       const text = readFileSync(join(root, f), 'utf8');
+       return /['"]containers\.json['"]/.test(text) && text.includes(list.format);
+     }));
   // Every container the census declares a default for is one the reader actually reaches.
   //
   // THIS ARM CARRIED A HARD-CODED `id === 'container' ||` UNTIL 2026-09-17, which is the
@@ -373,6 +417,49 @@ test('§6 the check BITES — each side mutated in turn, each caught by the arm 
     '      let insFile = cfg.snapshotDir / "instructions" / txHash & ".json"\n'));
   ck('a sidecar returned to a bare conventional path is caught by the path census',
      conventional.paths.some((p) => p.named === 'convention'));
+
+  // ── 6h'. THE SNAPSHOT FOLDER, USED IN A WAY §5.1 DOES NOT STATE, in a module beside the reader.
+  const RAW = contract.snapshotFolder.fixedNames['containers.json'].readBy;
+  const REBUILD = 'src/blocktracer/chain/rebuild_records.nim';
+  const FOLDER_PLANTS = [
+    ['a third file by a literal', 'by a fixed name', '  let other = snapshotDir / "extra.json"'],
+    ['a third file by a constant', 'by a fixed name', '  const Extra = "extra.json"\n  let other = snapshotDir / Extra'],
+    ['a constant of another module', 'odd', '  let other = snapshotDir / ElsewhereName'],
+    ['a constant that is put together', 'odd', '  const Extra = "containers.json" & ".old"\n  let other = snapshotDir / Extra'],
+    ['a file below a fixed folder', 'odd', '  let other = snapshotDir / "ct" / name'],
+    ['a text behind a stated name', 'odd', '  let other = snapshotDir / ContainerListName & ".old"'],
+    ['a call on a stated name', 'odd', '  let other = snapshotDir / "containers.json".changeFileExt("old")'],
+    ['a variable the contract names no member for', 'unnamed', '  let other = snapshotDir / rel'],
+    ['a stated variable that is given a literal', 'literal', '  let path = "extra.json"', REBUILD],
+    ['the same with its type beside it', 'literal', '  let ownPath: string = "extra.json"', REBUILD],
+    ['a text behind a stated variable', 'odd', '  let other = snapshotDir / path & ".hash"', REBUILD],
+    ['the path put together as text', 'odd', '  let other = snapshotDir & "/extra.json"'],
+    ['the folder inside a string', 'odd', '  let other = fmt"{snapshotDir}/extra.json"'],
+    ['joinPath', 'odd', '  let other = joinPath(snapshotDir, "extra.json")'],
+    ['another name for the folder', 'odd', '  let d = snapshotDir'],
+    ['the other spelling of the same identifier', 'by a fixed name', '  let other = snapshot_dir / "extra.json"'],
+    ['handed on under another name', 'odd', '  discard listing(snapshotDir)'],
+    ['handed on as another parameter', 'odd', '  discard checkRebuildRecord(unit, snapshotDir, sha256, nil)'],
+    ["a default in a proc's header", 'odd', '  proc other(p = cfg.snapshotDir / "extra.json") = discard'],
+    ['a join of the reader that the walk misses', 'unwalked', '  let other = cfg.snapshotDir /\n    srcRel', contract.reader],
+  ];
+  const withLine = (line, file = RAW) => new Map([...READER_MODULES].map(([f, text]) => [f, f === file ? `${text}\n${line}\n` : text]));
+  const unseen = FOLDER_PLANTS.filter(([, kind, line, file]) => {
+    const p = folderProblems(contract, withLine(line, file));
+    return p.length !== 1 || !p[0].startsWith(`${kind}: `);
+  });
+  ck(`each of the ${FOLDER_PLANTS.length} other uses of the folder is reported once, as what it is — `
+     + `${unseen.map(([what]) => what).join(', ') || 'none missed'}`, unseen.length === 0);
+  const forgotten = JSON.parse(readFileSync(CONTRACT, 'utf8'));
+  delete forgotten.snapshotFolder.fixedNames['containers.json'];
+  const invented = JSON.parse(readFileSync(CONTRACT, 'utf8'));
+  invented.snapshotFolder.fixedNames['extra.json'] = { readBy: RAW, required: false };
+  ck('a file that is read by name and not stated is reported, and so is one that is stated and not read',
+     folderProblems(forgotten, READER_MODULES).some((p) => p.startsWith('by a fixed name') && p.includes('containers.json'))
+     && folderProblems(invented, READER_MODULES).some((p) => p.startsWith('stated only') && p.includes('extra.json')));
+  // THE RESIDUAL, MEASURED: a path derived from another path is not a use of the folder.
+  ck("…and one that starts from the snapshot's own path is MISSED, as the scan's header says",
+     folderProblems(contract, withLine('  let other = snapPath.parentDir / "extra.json"')).length === 0);
 
   // ── 6i. AND THE WALK ITSELF, EMPTIED. If `extractReaderContract` is handed a reader it
   // cannot resolve, every containment arm above is vacuously satisfied — so the floors in
@@ -1488,8 +1575,8 @@ test('§7 the census is well formed');
 }
 
 console.error(`\nassertion count: ${asserted} (as declared)`);
-if (asserted !== 118) {
-  console.error(`snapshot-contract-selftest: asserted ${asserted}, declared 115`);
+if (asserted !== 124) {
+  console.error(`snapshot-contract-selftest: asserted ${asserted}, declared 124`);
   process.exit(1);
 }
 if (failed) {

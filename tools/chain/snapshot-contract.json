@@ -39,7 +39,8 @@
     "",
     "── WHY `defaultPath` IS HERE AND NOT IN THE READER ───────────────────────────────────",
     "",
-    "§5.1's rule is that every path but `snapshot.json` is named by the row that owns it.",
+    "§5.1's rule is that every path but `snapshot.json` and `containers.json` (`snapshotFolder`)",
+    "is named by the row that owns it.",
     "FIVE of them carry a default for a capture whose row is silent — the four per-row",
     "sidecars and the one snapshot-wide one — and a row's `container` carries none, because",
     "it is required of every traced row and a row that names none is refused. A default",
@@ -56,7 +57,7 @@
   "rules": {
     "S5-SNAPSHOT-PRESENT": {
       "section": "§5.1",
-      "statement": "A snapshot is a directory holding `snapshot.json`; that one file is read by name."
+      "statement": "A snapshot is a directory holding `snapshot.json`; that file is read by name, and so is `containers.json`, which a delta may write beside it; every other file is named by a member, or by a default stated for that member."
     },
     "S5-FORMAT-UNKNOWN": {
       "section": "§5.2",
@@ -989,6 +990,41 @@
         "paths": {"required": false, "access": "optional", "holds": "the interned paths the columns index"},
         "positioned": {"required": false, "access": "optional", "holds": "how many steps this stream placed"},
         "artifactRung": {"required": false, "access": "optional", "holds": "the artifact's rung"}
+      }
+    }
+  },
+
+  "_snapshotFolderComment": [
+    "EVERY FILE OF THE SNAPSHOT FOLDER THAT IS READ BY A FIXED NAME, and by which module.",
+    "The walk that classifies paths follows the reader alone. The folder is also handed to",
+    "modules beside it, so `snapshot-contract-selftest.mjs` §4 goes through every `.nim` of the",
+    "reader's directory and through each use of the folder there: a path under a fixed name is",
+    "one of `fixedNames`, in the module it names; a path held by a variable, in another module",
+    "than the reader, is one of `namedByMember`, which says the member it comes from; and a use",
+    "that is none of these is reported. The comparison is an equality both ways. That a variable",
+    "really holds its member is read by people; the scan only sees that it is given no literal.",
+    "`snapshotFolderUses` names what else it can't see. The two command-line programs that take",
+    "the folder lie outside this directory. They ask whether a path is there, and open no file."
+  ],
+  "snapshotFolder": {
+    "fixedNames": {
+      "snapshot.json": {
+        "readBy": "src/blocktracer/chain/ingest.nim",
+        "required": true,
+        "holds": "the snapshot itself"
+      },
+      "containers.json": {
+        "readBy": "src/blocktracer/chain/raw_container.nim",
+        "required": false,
+        "writtenBy": "tools/chain/site-publish.mjs",
+        "format": "blocktracer/snapshot-containers@1",
+        "holds": "for containers that a delta did not copy into the folder: the file each one lies in, its sha256 and its length. Absent, every container is read from the folder. A producer writes none."
+      }
+    },
+    "namedByMember": {
+      "src/blocktracer/chain/rebuild_records.nim": {
+        "path": "snapshot.rebuildRecords[].path",
+        "ownPath": "snapshot.rebuildRecords[].artifacts[\"sourceMap:<unit>\"].path, or the listed record's own member of that name where the entry has none"
       }
     }
   },
