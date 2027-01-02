@@ -187,14 +187,17 @@ proc bundleReferences(roots: openArray[string], chain, cls: string): BundleRefer
   for i, root in roots:
     if root.len == 0: continue
     let held = newLocalObjectStore(root)
-    for key in held.list(prefix):
+    let copy = (if i == 0: " (the site's copy)" else: " (the served copy)")
+    var keys: seq[string]
+    try: keys = held.list(prefix)
+    except ObjectListError: result.unusable.add (prefix, UnlistableBundles & copy)
+    for key in keys:
       if not key.endsWith(".json") or key == prefix & "current.json": continue
       let (data, outcome) = held.fetch(key)
       let refused = (if outcome != foFound: "cannot be read"
                      else: result.refs.addSourceBundle(lines, data))
       if refused.len > 0:
-        result.unusable.add (key, unusableBundle(refused) &
-          (if i == 0: " (the site's copy)" else: " (the served copy)"))
+        result.unusable.add (key, unusableBundle(refused) & copy)
   for l in lines: result.refs.sourceLines.add l
   result.refs.paths.sort()
   result.refs.sourceLines.sort()

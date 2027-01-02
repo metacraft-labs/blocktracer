@@ -73,6 +73,9 @@ proc addSourceBundle*(refs: var ValueReferences, lines: var HashSet[string],
   if textless > 0: return "carries no text for " & $textless & " file(s) of its `sources`"
   if not someText: return "carries no text in its `sources`"
 
+const UnlistableBundles* = "this folder of a withheld class's source bundles cannot be listed"
+  ## The finding about a folder that does not say which bundles it holds.
+
 proc unusableBundle*(why: string): string =
   ## The finding about a withheld class's source bundle that `addSourceBundle` refuses.
   "this source bundle of a withheld class " & why

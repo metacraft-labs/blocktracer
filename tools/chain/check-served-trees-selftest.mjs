@@ -3215,6 +3215,39 @@ console.log('the publisher scans the containers it serves in process, with no ve
       'blocktracer-scan-site: a host path in a facts object fails, by name', f.stderr);
     const o = scanOf(wholeSite(bytecodeOnly), scanBin, ['--private-path-patterns', 'x.json']);
     ok(o.status === 2, 'blocktracer-scan-site: an option naming a scan input is refused (exit 2)', o.stderr);
+    // A folder below a withheld class's own that cannot be listed, by both programs.
+    const SHUT = `src/${CHAIN}/${CLS}/more`;
+    const withShut = (dir, use) => {
+      put(dir, `${SHUT}/kept.json`, WHOLE_BUNDLE);
+      chmodSync(join(dir, SHUT), 0o000);
+      try { return use(); } finally { chmodSync(join(dir, SHUT), 0o700); }
+    };
+    const FOLDER_WHY = `src/${CHAIN}/${CLS}/: [source-bundle] this folder of a withheld class's source bundles cannot be listed`;
+    const listable = wholeSite(bytecodeOnly, (t) => put(t.site, `${SHUT}/kept.json`, WHOLE_BUNDLE));
+    const open = scanOf(listable);
+    ok(open.status === 0, 'blocktracer-scan-site: CONTROL: a further folder of a withheld class that can be listed passes', open.stderr);
+    const shutSite = wholeSite(bytecodeOnly);
+    const shut = withShut(shutSite, () => scanOf(shutSite));
+    ok(shut.status === 1 && shut.stderr.includes(FOLDER_WHY), 'blocktracer-scan-site: one that cannot be listed fails, by name', shut.stderr);
+    const shutTree = scenario(BUNDLE_CLEAN[0][1]);
+    let checked;
+    put(shutTree.live, `${SHUT}/kept.json`, WHOLE_BUNDLE);
+    chmodSync(join(shutTree.live, SHUT), 0o000);
+    try { checked = await run(shutTree); } finally { chmodSync(join(shutTree.live, SHUT), 0o700); }
+    ok(failsWith(checked, `[source-bundle] src/${CHAIN}/${CLS}/: this folder of a withheld class's source bundles cannot be listed (the served copy)`),
+      'the check: one in the served tree that cannot be listed FAILS, by name', checked.text);
+    {
+      const r2 = join(WORK, 'scan-site-folder-mutant');
+      cpSync(join(REPO, 'src'), join(r2, 'src'), { recursive: true });
+      cpSync(HERE, join(r2, 'tools', 'chain'), { recursive: true, filter: (q) => !q.startsWith(join(HERE, 'fixtures')) });
+      const at = join(r2, 'src', 'blocktracer', 'verify', 'publish_scan.nim');
+      const text = readFileSync(at, 'utf8');
+      const target = '      result.unusable.add (prefix, "[source-bundle] " & UnlistableBundles)\n';
+      assert.equal(text.split(target).length, 2, 'the folder mutation has one target');
+      writeFileSync(at, text.replace(target, '      discard\n'));
+      const passes2 = withShut(shutSite, () => scanOf(shutSite, buildScanSite(r2, join(r2, 'scan-site'))));
+      ok(passes2.status === 0, 'MUTANT (a folder that cannot be listed passed over): it passes (the arm goes red)', passes2.stderr);
+    }
     const root = join(WORK, 'scan-site-mutant');
     cpSync(join(REPO, 'src'), join(root, 'src'), { recursive: true });
     cpSync(HERE, join(root, 'tools', 'chain'), { recursive: true, filter: (q) => !q.startsWith(join(HERE, 'fixtures')) });
@@ -3527,8 +3560,9 @@ const tally = (18 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 4
   // The publisher's own trace-manifest, facts-layout and facts private-path rules: three
   // arms, and a mutant each; and the same for what a trace record adds.
   + 3 + 3 + 2
-  // blocktracer-scan-site: its control, three refusals, and its mutant.
-  + 5
+  // blocktracer-scan-site: its control, three refusals, and its mutant; and a folder that
+  // cannot be listed: a control, one refusal by each program, and a mutant.
+  + 5 + 4
   // The fixture writer's determinism, and its mutant.
   + 2
   // The one-deploy excuse: the listing's identities and generation, the control, the

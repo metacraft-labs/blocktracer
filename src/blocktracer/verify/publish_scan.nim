@@ -43,7 +43,7 @@ import results
 
 import ../chain/[source_display, display_decision]
 import ../contract/[identifier_encoding, sha256, shards, trace_record]
-import ../publish/[objectstore, publisher]
+import ../publish/[folder_listing, objectstore, publisher]
 import ./[container_scan, private_paths, served_facts_rules, served_trace_rules, upstream_paths]
 
 const committedPatterns = staticRead("../../../tools/chain/private-path-patterns.json")
@@ -101,12 +101,16 @@ proc bundleReferences(v: ServedView, chain, cls: string):
   ## What the origin knows of a class's debug data from its source bundles: every
   ## bundle object under `src/<chain>/<class>/` in the tree or the store (the pointer is
   ## not one), as `addSourceBundle` reads it, and each one that it refuses or that cannot be
-  ## read back.
+  ## read back. So is the folder itself, where it or one below it cannot be listed.
   let prefix = "src/" & chain & "/" & cls & "/"
   var keys = initHashSet[string]()
-  if dirExists(v.tree / prefix):
-    for p in walkDirRec(v.tree / prefix, relative = true):
-      keys.incl prefix & p.replace('\\', '/')
+  let folder = v.tree / prefix[0 .. ^2]
+  if not isAbsent(folder):
+    try:
+      for (path, kind) in everythingBelow(folder):
+        if kind == ekFile: keys.incl prefix & path
+    except OSError:
+      result.unusable.add (prefix, "[source-bundle] " & UnlistableBundles)
   for k in v.store.list(prefix): keys.incl k
   var lines = initHashSet[string]()
   for key in keys:
