@@ -28,7 +28,7 @@ const ContainerScanVersion* = "container-scan/9"
   ## allow-list entry that lists it (`excuseGroups`), not only the first. `/9`: a call whose
   ## contract address is not one text is refused.
 
-const ServedTreesVersion* = "served-trees/12"
+const ServedTreesVersion* = "served-trees/13"
   ## /8: above both lines it joins, so no verdict cached by either is reused: the
   ## private-path checks (/7) and the per-transaction withholding (/4 on its own line).
   ## A transaction the served generation withholds is judged with every class
@@ -45,6 +45,7 @@ const ServedTreesVersion* = "served-trees/12"
   ## A transaction that its facts withhold is judged with every class withheld. A call frame's
   ## address, a refused artifact's class, the list of state entries and a state's trace version
   ## are refused in a form the rule does not know.
+  ## /13: a folder of either tree that cannot be listed is refused by its name.
 const TraceFormatSrc* {.strdefine.} = ""
   ## The pinned library's source path the build was handed (its store path names
   ## its content), part of the checker version.

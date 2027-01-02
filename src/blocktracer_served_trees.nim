@@ -24,6 +24,7 @@
 ##
 ## For each chain it is given it runs:
 ##
+## * EVERY FOLDER of either tree can be listed; one that cannot be is refused by its name;
 ## * THE SERVED POINTERS (the deploy-time check, `publisher.checkServedPointers`)
 ##   over that merged view, so a malformed pointer or an admitted pointer whose
 ##   bundle the one admission function does not admit fails before the upload;
@@ -102,7 +103,7 @@ import results
 
 import blocktracer/chain/[source_display, display_decision]
 import blocktracer/contract/[sha256, identifier_encoding, shards, container_encoding, trace_record]
-import blocktracer/publish/[objectstore, publisher, encoding]
+import blocktracer/publish/[folder_listing, objectstore, publisher, encoding]
 import blocktracer/verify/[checker_version, container_scan, private_paths, upstream_paths, served_trace_rules,
                            served_facts_rules]
 
@@ -323,14 +324,14 @@ proc main(): int =
   var unknownTraceFiles = initOrderedSet[string]()      # t/** files of no known kind
   var sideFileDirs = initOrderedTable[string, seq[string]]()  # t/** dir holding a side file -> roots
   let started = getMonoTime()
-  for r in roots:
-    for p in walkDirRec(r, relative = true):
+  for i, r in roots:
+    var unlisted: seq[string]
+    for rel in filesBelow(r, unlisted):
       inc objects
       if objects mod ProgressEvery == 0:
         stderr.writeLine "served-trees: " & $objects & " objects walked, " &
           $traceDirs.len & " trace directories, " &
           $((getMonoTime() - started).inMilliseconds) & " ms"
-      let rel = p.replace('\\', '/')
       if rel.endsWith(".ct") and rel notin allContainers:
         allContainers[rel] = r
       if rel.startsWith("t/") and rel.endsWith("/manifest.json"):
@@ -347,6 +348,10 @@ proc main(): int =
         if parts.len == 5 and parts[2] == "tx": factsFiles[rel] = r
       elif r == live and rel.startsWith("src/") and rel.endsWith("/current.json"):
         livePointers.add rel
+    for folder in unlisted:
+      fail("tree", "", (if folder.len > 0: folder else: ".") & "/",
+           "cannot be listed, so what it holds is not judged" &
+           (if i == 0: " (the site's copy)" else: " (the served copy)"))
 
   # The containers some manifest names, whatever its chain: the rest are judged
   # below as containers no manifest names.
@@ -765,7 +770,10 @@ proc main(): int =
     try:
       discard checkServedPointers(store, site, chain)
     except CatchableError as e:
-      fail("served-pointers", chain, "src/" & chain, e.msg)
+      # The names inside the trees, not where the trees lie.
+      fail("served-pointers", chain, "src/" & chain,
+           (roots & roots.mapIt(it.normalizedPath)).foldl(
+             a.replace(b.strip(leading = false, chars = {'/'}) & "/", ""), e.msg))
     if not judged:
       scanUnjudgedChain(chain)
       continue

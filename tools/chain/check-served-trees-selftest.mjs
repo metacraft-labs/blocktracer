@@ -2330,6 +2330,31 @@ for (const [name, edit, list] of [['a replay in an unknown form passed over', NO
   }
   ok(sourcesDigest() === SOURCES_DIGEST, `mutation "${name}": the sources and data files are unchanged (sha256)`);
 }
+// ── EVERY FOLDER OF EITHER TREE CAN BE LISTED ────────────────────────────────
+{
+  const FOLDER = 'idx/further/more';
+  const withFolder = () => scenario((t) => { sideBuild()(t); put(t.site, `${FOLDER}/a.json`, { a: 1 }); });
+  const closed = async (opts = {}) => {
+    const t = withFolder();
+    chmodSync(join(t.site, FOLDER), 0o000);
+    try { return await run(t, [], opts); } finally { chmodSync(join(t.site, FOLDER), 0o700); }
+  };
+  const open = await run(withFolder());
+  ok(open.code === 0, 'CONTROL: a tree whose every folder can be listed PASSES', open.text);
+  const r = await closed();
+  ok(failsWith(r, `[tree] ${FOLDER}/: cannot be listed, so what it holds is not judged (the site's copy)`) && !r.text.includes(`${WORK}/`),
+    'a folder that cannot be listed: FAILS, by its name in the tree', r.text);
+  // What is neither a file, a folder nor a link is seen by the walk too.
+  const piped = scenario(sideBuild());
+  assert.equal(spawnSync('mkfifo', [join(piped.site, TRACE, 'pipe')]).status, 0, 'a pipe can be made');
+  const p = await run(piped);
+  ok(failsWith(p, `[trace-file] ${TRACE}/pipe: `), 'a pipe in a trace directory: FAILS, by its name', p.text);
+  const name = 'a folder that cannot be listed passed over';
+  const bin = buildMutant(name, [[HS, '    for folder in unlisted:\n      fail(', '    for folder in unlisted:\n      if false: fail(']]);
+  const m = await closed({ helper: bin, cache: join(WORK, 'cache-mutant') });
+  ok(m.code === 0, `mutation "${name}": it passes (the arm goes red)`, m.text);
+  ok(sourcesDigest() === SOURCES_DIGEST, `mutation "${name}": the sources and data files are unchanged (sha256)`);
+}
 await mutantLoses({ name: 'the side files not matched against the patterns', edits: [[HS, '  sideFilePathFindings()\n\n', '  if false: sideFilePathFindings()\n\n']],
   arms: [0, 1, 2, 3, 4, 17].map((i) => SIDE_ARMS[i].name) }, SIDE_ARMS);
 await mutantLoses({ name: 'files of no known kind not refused', edits: [[HS, '    for rel in unknownTraceFiles: failSide(', '    for rel in unknownTraceFiles: (if false: failSide('],
@@ -3234,7 +3259,8 @@ console.log('the publisher scans the containers it serves in process, with no ve
     put(shutTree.live, `${SHUT}/kept.json`, WHOLE_BUNDLE);
     chmodSync(join(shutTree.live, SHUT), 0o000);
     try { checked = await run(shutTree); } finally { chmodSync(join(shutTree.live, SHUT), 0o700); }
-    ok(failsWith(checked, `[source-bundle] src/${CHAIN}/${CLS}/: this folder of a withheld class's source bundles cannot be listed (the served copy)`),
+    ok(failsWith(checked, `[source-bundle] src/${CHAIN}/${CLS}/: this folder of a withheld class's source bundles cannot be listed (the served copy)`)
+      && checked.text.includes('[served-pointers]') && !checked.text.includes(`${WORK}/`),
       'the check: one in the served tree that cannot be listed FAILS, by name', checked.text);
     {
       const r2 = join(WORK, 'scan-site-folder-mutant');
@@ -3547,6 +3573,9 @@ const tally = (18 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 4
   // red, the sources unchanged each time), by the check; by the publisher the same, less one
   // control and three mutant arms, which its generation gate answers first.
   + (3 + 3 + 5) + (3 + 1 + 5) + (11 + 4 + 3) + 11 + 8 + 8
+  // A folder of a tree that cannot be listed: a control, an arm, a pipe, and a mutant (its
+  // target found once, the arm red, its sources unchanged).
+  + 3 + 3
   // The scan's inputs: three refusals, the unknown option, scanned-publish, and the mutant.
   + 6
   // A stored container that differs from the tree's: refused, its control, the mutant.

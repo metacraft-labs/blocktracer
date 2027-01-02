@@ -76,3 +76,29 @@ proc everythingBelow*(dir: string): seq[tuple[path: string, kind: EntryKind]] =
         raise
       if kind == ekFolder: todo.add path
       else: result.add (path, kind)
+
+iterator filesBelow*(dir: string, unlisted: var seq[string]): string =
+  ## Every entry below `dir` that is neither a folder nor a link, by its path relative to it,
+  ## one after the other: the regular files, and a pipe, a socket or a device as well. A link
+  ## is left out and not followed. A folder that cannot be listed whole, or whose entries
+  ## cannot be told apart, is added to `unlisted` by the same kind of path ("" is `dir`
+  ## itself), and the walk goes on beside it. An entry removed while this runs is left out.
+  var todo = @[""]
+  while todo.len > 0:
+    let at = todo.pop()
+    var names: seq[string]
+    try: names = entriesOf(dir / at)
+    except OSError:
+      if at.len == 0 or not isAbsent(dir / at): unlisted.add at
+    for name in names:
+      let path = (if at.len > 0: at & "/" & name else: name)
+      var kind = ekOther
+      var known = true
+      try: kind = entryKind(dir / path)
+      except OSError: known = false
+      if not known:
+        if isAbsent(dir / path): continue
+        unlisted.add at
+        break
+      if kind == ekFolder: todo.add path
+      elif kind == ekFile or not symlinkExists(dir / path): yield path
