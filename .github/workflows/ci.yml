@@ -3153,6 +3153,9 @@ jobs:
   journeys:
     if: github.event_name != 'pull_request' || github.event.pull_request.head.repo.full_name == github.repository
     runs-on: [self-hosted, linux, x64]
+    outputs:
+      # The digest of the recordings archive this job hands to `journeys-bite`.
+      recordings-sha256: ${{ steps.recordings.outputs.sha256 }}
     steps:
       # BEFORE the checkout, because the checkout is what dies. A tree copied
       # out of the Nix store keeps the store's 0555, and nothing can be
@@ -3196,6 +3199,30 @@ jobs:
         # first, so a tree that cannot produce the bundle fails HERE rather than
         # serving the pre-hydration page and passing.
         run: nix build .#default
+
+      # ONE BUILD OF THE RECORDINGS FOR THE WHOLE SWEEP. `.#default` above has
+      # them as an input, so this build is normally a store hit. The twelve shards used to
+      # repeat it, each on an empty store, and a recording run that stopped there
+      # stopped the shard before its first arm.
+      # Writable in the archive: a 0555 directory unpacked into a runner's temp
+      # cannot be cleared afterwards.
+      - name: Pack the generated recordings for the sweep's shards
+        id: recordings
+        run: |
+          set -euo pipefail
+          nix build .#fixture-recordings --out-link "$RUNNER_TEMP/fixture-recordings"
+          tar --mode=u+w -C "$RUNNER_TEMP/fixture-recordings/" -cf "$RUNNER_TEMP/fixture-recordings.tar" .
+          sum="$(sha256sum "$RUNNER_TEMP/fixture-recordings.tar")"
+          echo "sha256=${sum%% *}" >> "$GITHUB_OUTPUT"
+      - name: Hand them over
+        uses: actions/upload-artifact@v4
+        with:
+          name: journey-fixture-recordings
+          path: ${{ runner.temp }}/fixture-recordings.tar
+          if-no-files-found: error
+          # A re-run of this job replaces the archive together with its digest.
+          overwrite: true
+          retention-days: 7
 
       - name: Fetch the replay engine into the cache
         # THE STAGING OF `.journey-site` USED TO BE THIS STEP TOO, AND IT HAD TO
@@ -3757,10 +3784,28 @@ jobs:
       # `cannot open: client/fixtures/chain/aztec/ct/0x00c67f…ct`. They were
       # invisible until now because this job `needs: journeys`, and `journeys`
       # was red, so every shard was SKIPPED rather than failing.
+      #
+      # THEY COME FROM `journeys`, which built them once for this run and commit.
+      # A shard builds none itself. The archive is refused unless it is the one
+      # that job named; its build fails if a recording of the inventory is missing.
+      # `.#sweep` below is `.#capture` without the tools that make recordings.
+      - name: Fetch the recordings the journeys job built
+        uses: actions/download-artifact@v4
+        with:
+          name: journey-fixture-recordings
+          path: ${{ runner.temp }}/recordings-archive
+
       - name: Materialise the generated recordings the mutation rebuilds read
+        env:
+          RECORDINGS_SHA256: ${{ needs.journeys.outputs.recordings-sha256 }}
         run: |
           set -euo pipefail
-          nix build .#fixture-recordings --out-link "$RUNNER_TEMP/fixture-recordings"
+          archive="$RUNNER_TEMP/recordings-archive/fixture-recordings.tar"
+          printf '%s  %s\n' "${RECORDINGS_SHA256:?journeys named no recordings archive}" "$archive" \
+            | sha256sum --check --strict -
+          into="$(mktemp -d "$RUNNER_TEMP/recordings.XXXXXX")"
+          tar --no-same-owner -C "$into" -xf "$archive"
+          # The archive is writable already; what follows is why it has to be.
           # --no-preserve=mode, NOT a chmod of named trees. A plain `cp` from
           # the store carries the store's 0555 with it, and a directory that
           # has no write bit cannot have anything unlinked from it -- so the
@@ -3771,7 +3816,7 @@ jobs:
           # fixtures/chain-artifacts, which is exactly how a runner was
           # poisoned. The copy itself has to be writable; a list of trees to
           # repair afterwards is a list that goes stale.
-          cp -r --no-preserve=mode,ownership "$RUNNER_TEMP/fixture-recordings"/. .
+          cp -r --no-preserve=mode,ownership "$into"/. .
 
       - name: What the pinned browser environment fixes
         run: nix run .#capture-env -- --print-pin
@@ -3779,7 +3824,7 @@ jobs:
       - name: Install the pinned Playwright npm package
         env:
           PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD: "1"
-        run: nix develop .#capture --command npm --prefix tools/capture ci --no-audit --no-fund
+        run: nix develop .#sweep --command npm --prefix tools/capture ci --no-audit --no-fund
 
       - name: Fetch the replay engine into the cache
         # The arms REBUILD into `client/dist`, and `lib/engine.mjs` copies this
@@ -3797,7 +3842,7 @@ jobs:
         # produces its bundle inside the derivation. Without this the control
         # arm correctly reports "the unmutated tree does not build; nothing
         # below would mean anything".
-        run: nix develop .#capture --command bash -c 'cd client && just hydrate'
+        run: nix develop .#sweep --command bash -c 'cd client && just hydrate'
 
       - name: Do the journeys bite? (shard ${{ matrix.shard }} of 8)
         # `--shard i/n` slices by STRIDE rather than by contiguous block,
@@ -3852,7 +3897,7 @@ jobs:
         # load, so the next slow shard says which runner it was on.
         timeout-minutes: 150
         run: |
-          nix develop .#capture --command \
+          nix develop .#sweep --command \
             vd0-capture-env node tools/journeys/selftest.mjs --shard ${{ matrix.shard }}/12
 
       - name: The shard's journal

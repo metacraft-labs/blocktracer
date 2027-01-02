@@ -1021,6 +1021,22 @@
           writerNimDeps = [ nim-stew nim-results nim-unittest2 ];
           blocktracerRoot = ./.;
         };
+
+        # The body of `devShells.capture` and `devShells.sweep` below, which say what
+        # the shell is for. They differ only in the environment they are given.
+        captureShell = env: pkgs.mkShell (env // {
+          buildInputs = [ captureEnv pkgs.nim pkgs.nimble pkgs.just followerNodejs pkgs.python3
+                          pkgs.brotli ];
+          shellHook = ''
+            echo "blocktracer VD.0 pinned capture environment"
+            echo "  vd0-capture-env --print-pin                       — what is pinned, and its id"
+            echo "  vd0-capture-env node tools/capture/check-canary.mjs --no-build"
+            echo ""
+            echo "On darwin this environment still rasterises through the host"
+            echo "compositor, so the canary verdict stays ADVISORY. Linux is where"
+            echo "a tier-1 verdict is producible."
+          '';
+        });
       in {
         # The larger, interactive default shell includes the ci shell (so a local
         # `nix develop` has the exact CI toolchain plus any interactive extras).
@@ -1412,19 +1428,16 @@
         # this one was missed, which is the whole class of defect a second
         # shell with its own package list produces: the dependency was declared
         # where the author was looking.
-        devShells.capture = pkgs.mkShell (srcEnv // {
-          buildInputs = [ captureEnv pkgs.nim pkgs.nimble pkgs.just followerNodejs pkgs.python3
-                          pkgs.brotli ];
-          shellHook = ''
-            echo "blocktracer VD.0 pinned capture environment"
-            echo "  vd0-capture-env --print-pin                       — what is pinned, and its id"
-            echo "  vd0-capture-env node tools/capture/check-canary.mjs --no-build"
-            echo ""
-            echo "On darwin this environment still rasterises through the host"
-            echo "compositor, so the canary verdict stays ADVISORY. Linux is where"
-            echo "a tier-1 verdict is producible."
-          '';
-        });
+        devShells.capture = captureShell srcEnv;
+
+        # THE SAME SHELL WITHOUT THE RECORDERS, for a job that is handed the
+        # generated recordings. `srcEnv` names every tool that makes them, so
+        # entering `.#capture` on an empty store first builds about 410 packages,
+        # one of them fetched with git while it builds. The bite sweep runs the
+        # exporter and a browser over finished recordings and makes none.
+        # Only the names in `fixtureEnv` are taken out. Run no suite here that
+        # needs a recorder: some of those say NOT MEASURED instead of failing.
+        devShells.sweep = captureShell (builtins.removeAttrs srcEnv (builtins.attrNames fixtureEnv));
 
         devShells.default = pkgs.mkShell (srcEnv // {
           inputsFrom = [ ci ];
