@@ -189,6 +189,20 @@ suite "subjectDigest (what a kept verdict was reached from)":
     one.references.paths = @["x"]; one.references.names = @[]
     two.references.paths = @[]; two.references.names = @["x"]
     check subjectDigest(one) != subjectDigest(two)
+    # Two lists that only the lengths tell apart.
+    (one, two) = (subject(), subject())
+    one.references.paths = @["/a.nr\n- b"]
+    two.references.paths = @["/a.nr", "b"]
+    check subjectDigest(one) != subjectDigest(two)
+    # Enough entries to collide, so that the order they came in shows in a set and in a map.
+    (one, two) = (subject(), subject())
+    for i in 0 ..< 40: one.withheld.incl $i
+    for i in countdown(39, 0): two.withheld.incl $i
+    check subjectDigest(one) == subjectDigest(two)
+    (one, two) = (subject(), subject())
+    for i in 0 ..< 40: one.classOfAddress[$i] = "0x0c"
+    for i in countdown(39, 0): two.classOfAddress[$i] = "0x0c"
+    check subjectDigest(one) == subjectDigest(two)
 
 suite "the upstream allow-list's loader":
   test "the committed list loads: its entries, their exact paths, their classes":
