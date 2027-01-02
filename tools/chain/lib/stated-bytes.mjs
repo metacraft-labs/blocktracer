@@ -20,15 +20,19 @@ export function readIfThere(path) {
 
 /** Why the bytes are not the row's (a sentence), or null. `ct`/`sources`: the bytes read, or null for no file. */
 export function statedBytesProblem(row, ct, sources) {
+  const digest = (bytes) => (bytes == null ? null : { sha256: sha256(bytes) });
+  return statedDigestProblem(row, digest(ct), digest(sources));
+}
+
+/** The same over digests (`{ sha256 }`, or null for a file that is not there), however they were got. */
+export function statedDigestProblem(row, ct, sources) {
   if (typeof row?.containerSha256 === 'string') {
     if (ct == null) return `states containerSha256 ${row.containerSha256} and there is no container`;
-    const got = sha256(ct);
-    if (got !== row.containerSha256) return `states containerSha256 ${row.containerSha256} and the container has sha256 ${got}`;
+    if (ct.sha256 !== row.containerSha256) return `states containerSha256 ${row.containerSha256} and the container has sha256 ${ct.sha256}`;
   }
   if (typeof row?.sourcesSha256 === 'string') {
     if (sources == null) return `states sourcesSha256 ${row.sourcesSha256} and there is no sources file`;
-    const got = sha256(sources);
-    if (got !== row.sourcesSha256) return `states sourcesSha256 ${row.sourcesSha256} and the sources file has sha256 ${got}`;
+    if (sources.sha256 !== row.sourcesSha256) return `states sourcesSha256 ${row.sourcesSha256} and the sources file has sha256 ${sources.sha256}`;
   } else if (typeof row?.containerSha256 === 'string' && sources != null) {
     return 'states its container\'s digest and no sources digest (it was decided with no sources file), and there is a sources file';
   }

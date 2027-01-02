@@ -54,10 +54,11 @@
 
 import { readFileSync, writeFileSync, mkdirSync, existsSync, readdirSync, renameSync } from 'node:fs';
 import { assertPublishableProvenance } from './lib/publishable.mjs';
-import { join, dirname, basename } from 'node:path';
+import { join, dirname, basename, resolve } from 'node:path';
 import { createHash } from 'node:crypto';
 import { readInputFile, needInputFile } from './lib/input-files.mjs';
-import { statedBytesProblem, archiveNames, REPLACING_NOTE, REPLACING_RUNS_ERROR, REPLACING_NOT_KEPT,
+import { openReadRecord, readEverything } from './lib/read-record.mjs';
+import { statedDigestProblem, archiveNames, REPLACING_NOTE, REPLACING_RUNS_ERROR, REPLACING_NOT_KEPT,
          readReplacingState, replacingCounts, writeReplacingState } from './lib/stated-bytes.mjs';
 
 import { historicStoreBodyNotReplayed, assertRefusalsAreClosed, TRACED_OUTCOMES,
@@ -299,7 +300,8 @@ export function oneRowPerTransaction(rows, sideOf) {
 }
 
 export function computeDelta({ follower, history = null, redecided = [], mirrorDir, instance,
-                               fromBlock = 0, base = null, slug = '', replacingState = null, lateLimit = null }) {
+                               fromBlock = 0, base = null, slug = '', replacingState = null, lateLimit = null,
+                               reader = readEverything }) {
   const histories = (Array.isArray(history) ? history : history ? [history] : []);
   for (const hs of histories) assertSameRollup(hs, follower, 'history and follower disagree');
   assertUsableRows(follower, 'the follower\'s snapshot');
@@ -420,14 +422,15 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
         const ct = join(capDir, names.ct);
         if (!existsSync(ct)) continue;
         // One whose files are not whole yet does not use up the limit; past the limit nobody asks.
-        if (left > 0 && statedBytesProblem(row, readInputFile(ct),
-          names.sources === null ? null : readInputFile(join(capDir, names.sources)))) continue;
+        if (left > 0 && statedDigestProblem(row, reader.digest(ct),
+          names.sources === null ? null : reader.digest(join(capDir, names.sources)))) continue;
       }
       if (left > 0) left -= 1; else deferred.add(t.txHash);
     }
   }
   const rows = [];
   const copiesOf = new Map(); // a row published with files -> its copies, so only a row that is kept brings any
+  const digestOf = new Map(); // the same rows -> who states the container's digest: its set's `seal`, the `row`, or nobody (`none`)
   let firstPending = Infinity;
   const noContainer = new Map(); // txHash -> its lowest block: a follower can repeat a row
   const wrongFiles = new Set();  // published without their traces: the files are there, and not the row's
@@ -446,10 +449,11 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     if (TRACED_OUTCOMES.includes(row.outcome)) {
       // As the seal was checked: what is copied later must be the same bytes (writeDelta).
       const ct = `ct/${row.txHash}.ct`, src = `sources/${row.txHash}.json`;
-      const copies = [[join(dir, ct), ct, files[ct].sha256]];
-      if (src in files) copies.push([join(dir, src), src, files[src].sha256]);
+      const copies = [[join(dir, ct), ct, files[ct].sha256, files[ct].bytes]];
+      if (src in files) copies.push([join(dir, src), src, files[src].sha256, files[src].bytes]);
       const t = { ...row, container: ct, containerBytes: files[ct].bytes };
       copiesOf.set(t, copies);
+      digestOf.set(t, 'seal');
       rows.push(t);
     } else {
       rows.push(row);
@@ -495,23 +499,25 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
       // (S5-CONTAINER-BYTES, lib/stated-bytes.mjs); held like a missing one. It is named as
       // REPLACING only when a file is there with other bytes, or a container is there without its
       // stated sources; a container that is not there is only missing.
-      const ctBytes = readInputFile(ct), srcBytes = src === null ? null : readInputFile(src);
-      const stale = statedBytesProblem(t0, ctBytes, srcBytes);
-      if (!traceIsServed(t0) && (ctBytes === null || deferred.has(t0.txHash) || (stale && t0.blockNumber <= baseHead))) {
-        if (stale && ctBytes !== null) wrongFiles.add(t0.txHash);
+      const ctFile = reader.digest(ct), srcFile = src === null ? null : reader.digest(src);
+      const stale = statedDigestProblem(t0, ctFile, srcFile);
+      if (!traceIsServed(t0) && (ctFile === null || deferred.has(t0.txHash) || (stale && t0.blockNumber <= baseHead))) {
+        if (stale && ctFile !== null) wrongFiles.add(t0.txHash);
         rows.push(traceOnItsWay(t0));
         continue;
       }
-      if (stale && ctBytes !== null) replacing.push({ tx: t0.txHash, blockHash: t0.blockHash ?? null });
-      if (ctBytes === null || stale) {
+      if (stale && ctFile !== null) replacing.push({ tx: t0.txHash, blockHash: t0.blockHash ?? null });
+      if (ctFile === null || stale) {
         firstPending = Math.min(firstPending, t0.blockNumber);
         noContainer.set(t0.txHash, Math.min(t0.blockNumber, noContainer.get(t0.txHash) ?? Infinity));
       }
-      const t = { ...t0, container: `ct/${t0.txHash}.ct`, containerBytes: ctBytes !== null
-        ? ctBytes.length : t0.containerBytes };
-      const copies = [[ct, t.container]];
-      if (src !== null && srcBytes !== null) copies.push([src, `sources/${t0.txHash}.json`]);
+      const t = { ...t0, container: `ct/${t0.txHash}.ct`, containerBytes: ctFile !== null
+        ? ctFile.bytes : t0.containerBytes };
+      // A file that isn't there is held above, so its row, and this copy, are not kept.
+      const copies = [[ct, t.container, ctFile?.sha256, ctFile?.bytes]];
+      if (srcFile !== null) copies.push([src, `sources/${t0.txHash}.json`, srcFile.sha256, srcFile.bytes]);
       copiesOf.set(t, copies);
+      digestOf.set(t, typeof t0.containerSha256 === 'string' ? 'row' : 'none');
       rows.push(t);
       continue;
     }
@@ -628,6 +634,11 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
   const onTheirWay = keptRows.filter((t) => t.outcome === TRACE_PENDING);
   const lateAdded = !servedTraces ? 0 : keptRows.filter((t) => t.blockNumber <= baseHead
     && TRACED_OUTCOMES.includes(t.outcome) && !servedTraces.has(t.txHash)).length;
+  // How many published containers are held to a digest, and by whom. `none`: the file is taken as it
+  // is, so nothing here can tell other bytes. (Such a row's `containerBytes` is no help: an older
+  // follower wrote it before the uploader converted the container.)
+  const traceDigests = { seal: 0, row: 0, none: 0 };
+  for (const t of keptRows) if (digestOf.has(t)) traceDigests[digestOf.get(t)] += 1;
   const manifest = {
     format: 'blocktracer/site-delta@1',
     instance,
@@ -652,6 +663,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
     awaitingRedecision: awaiting.filter((h) => keptHashes.has(h)).length,
     // The transactions this publish serves with a trace: the next one reads them (`traceIsServed`).
     traced: keptRows.filter((t) => TRACED_OUTCOMES.includes(t.outcome)).map((t) => t.txHash),
+    traceDigests,
     // Published without a trace that is recorded and not in the archive yet. One that stays here
     // is a trace that never arrives.
     tracesOnTheirWay: { count: onTheirWay.length,
@@ -694,7 +706,7 @@ export function computeDelta({ follower, history = null, redecided = [], mirrorD
  * HERE, by the pinned runtime's verifier (lib/body-recheck.mjs). This is the only writer of a
  * delta. `gate.verify` null (no runtime) refuses every such row, so the default is refusal.
  */
-export async function publishDelta(outDir, d, gate) {
+export async function publishDelta(outDir, d, gate, { listContainers = false } = {}) {
   // Incremental only against the previous verified run of THIS verifier (its manifest's
   // bodyVerifier); a missing, malformed or other-verifier manifest verifies every row.
   const previous = previousVerified(gate?.previousBodyVerifier, gate?.verify?.pin);
@@ -705,20 +717,34 @@ export async function publishDelta(outDir, d, gate) {
     generation: `r${sha256(JSON.stringify(d.snapshot, null, 1) + '\n').slice(0, 12)}`,
     checked: res.checked, skipped: res.skipped, rows: res.record,
   } : null;
-  writeDelta(outDir, d);
+  writeDelta(outDir, d, listContainers);
   return res;
 }
 
-function writeDelta(outDir, { snapshot, copies, manifest }) {
+/**
+ * With `listContainers` a container is not copied into the snapshot folder: `containers.json` names
+ * the file it lies in, its sha256 and its length, and the ingest reads it there when it needs the
+ * bytes, held to both (`src/blocktracer/chain/raw_container.nim`).
+ */
+function writeDelta(outDir, { snapshot, copies, manifest }, listContainers) {
+  const listed = {};
   const snapDir = join(outDir, 'snap');
   mkdirSync(join(snapDir, 'ct'), { recursive: true });
   mkdirSync(join(snapDir, 'sources'), { recursive: true });
-  for (const [src, rel, was] of copies) {
+  for (const [src, rel, was, length] of copies) {
+    if (listContainers && rel.startsWith('ct/')) {
+      if (was === undefined) throw new InputRefused(`${src} is not there, and a published row needs it`);
+      listed[rel] = { path: resolve(src), sha256: was, bytes: length };
+      continue;
+    }
     const bytes = readInputFile(src);
     if (was !== undefined && (bytes === null || sha256(bytes) !== was)) {
       throw new InputRefused(`${src} is not the file that was read a moment ago with sha256 ${was}`);
     }
     if (bytes !== null) writeFileSync(join(snapDir, rel), bytes);
+  }
+  if (listContainers) {
+    writeFileSync(join(snapDir, 'containers.json'), JSON.stringify({ format: 'blocktracer/snapshot-containers@1', containers: listed }) + '\n');
   }
   const tmp = join(snapDir, 'snapshot.json.tmp');
   assertPublishableProvenance(snapshot, 'tools/chain/site-publish.mjs'); // §4.9, the write-time gate
@@ -927,6 +953,9 @@ export function assertBlockContinuity(snapshot, from) {
   }
 }
 
+/** The transactions a computed delta holds because their files are there with other bytes than their rows name. */
+const archiveFilesReplaced = (d) => Object.keys(d?.manifest?.pending?.replacing ?? {});
+
 const setName = (dir) => basename(String(dir).replace(/\/+$/, '')).replace(/[^A-Za-z0-9._-]/g, '_').slice(0, 128) || '_';
 
 /**
@@ -944,7 +973,7 @@ export async function runReverify({ chain, recordDir, load, now = () => new Date
   const rec = { format: REVERIFY_FORMAT, chain, startedAt: now().toISOString(), endedAt: null,
                 exitCode: 1, error: null, generation: null, fromBlock: null, range: null,
                 sets: { history: [], redecided: [] }, verifier: null,
-                storeBodyRows: 0, refusalCount: 0, refusals: [],
+                traceFiles: null, storeBodyRows: 0, refusalCount: 0, refusals: [],
                 recordStart: null, recordStartOrigin: null, historyBelow: null, continuityFrom: null,
                 errorReason: null, floorInitialised: false };
   // THE FLOOR (lib/record-start.mjs, lib/reverify-record.mjs readFloorHistory), from EVERY record
@@ -964,7 +993,18 @@ export async function runReverify({ chain, recordDir, load, now = () => new Date
     rec.fromBlock = Number.isSafeInteger(fromBlock) && fromBlock >= 0 ? fromBlock : null;
     rec.generation = `r${sha256(JSON.stringify(d.snapshot, null, 1) + '\n').slice(0, 12)}`;
     rec.range = blockRange(d.snapshot);
+    // What this run could hold the archive's files to: `noDigest` of them it could NOT check.
+    const held = d.manifest?.traceDigests;
+    if (held) rec.traceFiles = { checked: held.seal + held.row, noDigest: held.none };
     if (!rec.range) throw new ReverifyRefused('the computed site covers no block, so nothing was verified', 66);
+    // THE ARCHIVE'S FILES ARE THE BYTES THEIR ROWS NAME. The delta holds such a row back with every
+    // block above it, so the rest would verify, over a shorter site, and look green. This run is the one
+    // that reads every file in full (a tick with a read record doesn't), so it says so and fails.
+    const other = archiveFilesReplaced(d);
+    if (other.length) {
+      throw new ReverifyRefused(`${other.length} transaction(s) whose files in the archive are not the bytes their rows name: `
+        + other.slice(0, 8).join(' '), 66);
+    }
     if (!gate?.verify) throw new ReverifyRefused('no verifier (--runtime): a full re-verify cannot pass without one', 2);
     const pin = gate.verify.pin ?? {};
     const ident = (x) => String(x ?? '').replace(/[^A-Za-z0-9._/-]/g, '_').slice(0, 128) || '_';
@@ -1078,13 +1118,16 @@ export function reverifyLoader(rest) {
       throw new ReverifyRefused(`the unit refused its inputs before the run: ${a['refused-input']}`, 66);
     }
     // FULL: no previous run's record may excuse a row, and nothing is written but the record.
-    for (const f of ['--base', '--recheck', '--out', '--bodies']) {
+    for (const f of ['--base', '--recheck', '--out', '--bodies', '--read-record']) {
       if (rest.includes(f)) throw new ReverifyRefused(`${f} is not accepted: a full re-verify ignores every earlier run, reads bodies only from the producers' own copies or the store, and writes only its record`, 2);
     }
     if (!a.snapshot || !a.mirror || !a.instance) throw new ReverifyRefused('--snapshot, --mirror and --instance are required', 2);
     const concurrency = Number(a.concurrency ?? 6);
     if (!Number.isSafeInteger(concurrency) || concurrency < 1 || concurrency > 64) throw new ReverifyRefused('--concurrency is not 1..64', 2);
-    const inputs = await loadDeltaInputs(a, rest, null, { historyBodies: false });
+    const load = () => loadDeltaInputs(a, rest, null, { historyBodies: false });
+    let inputs = await load();
+    // A file being replaced just now (`archiveFilesReplaced`) is whole a moment later: read once more.
+    if (!inputs.error && archiveFilesReplaced(inputs.d).length) inputs = await load();
     if (inputs.error) throw new ReverifyRefused('an input flag was refused', inputs.error);
     return { ...inputs, fromBlock: Number(a['from-block'] ?? 0), gate: { ...inputs.gate, concurrency } };
   };
@@ -1095,17 +1138,17 @@ export function reverifyLoader(rest) {
  * the computed delta, and the body gate (retained bodies, the store, the pinned verifier). Returns
  * `{ d, gate, error }`, `error` an exit code for a refused flag.
  */
-async function loadDeltaInputs(a, rest, base, { historyBodies = true, replacingState = null, lateLimit = null } = {}) {
+async function loadDeltaInputs(a, rest, base, { historyBodies = true, replacingState = null, lateLimit = null, reader = readEverything } = {}) {
   const follower = loadFollower(a.snapshot);
   // REPEATABLE: the history below the follower, then any sealed fill of its holes.
   const historyDirs = repeated(rest, '--history');
   const history = historyDirs.length
     ? historyDirs.map((dir) => readSealedHistory(dir).snap) : null;
-  const redecided = repeated(rest, '--redecided').map((dir) => readSealedRedecidedSet(dir));
+  const redecided = repeated(rest, '--redecided').map((dir) => readSealedRedecidedSet(dir, reader));
   const d = computeDelta({ follower, history, redecided, mirrorDir: a.mirror,
                            instance: a.instance,
                            fromBlock: Number(a['from-block'] ?? 0), base,
-                           slug: typeof a.slug === 'string' ? a.slug : '', replacingState, lateLimit });
+                           slug: typeof a.slug === 'string' ? a.slug : '', replacingState, lateLimit, reader });
   // Store bodies: the producers' retained copies first (the follower's and each set's
   // `bodies/`, plus any --bodies), then the store itself when --store-base is given.
   // A history's bodies/ is NOT part of its seal, so the full re-verify never reads it
@@ -1132,7 +1175,7 @@ export async function main(argv) {
     if (!a.snapshot || !a.mirror || !a.instance || !a.out) {
       console.error('usage: delta --snapshot DIR --mirror DIR --instance I --out DIR '
         + '[--history DIR]... [--redecided DIR]... [--runtime DIR] [--bodies DIR]... [--store-base URL] '
-        + '[--from-block N] [--base MANIFEST] [--replacing-state FILE] [--late-limit N]');
+        + '[--from-block N] [--base MANIFEST] [--replacing-state FILE] [--late-limit N] [--read-record FILE]');
       return 2;
     }
     const lateLimit = a['late-limit'] === undefined ? null : Number(a['late-limit']);
@@ -1152,12 +1195,19 @@ export async function main(argv) {
     // they are, whether or not this run publishes; a run that fails before them leaves it as it is.
     const statePath = typeof a['replacing-state'] === 'string' ? a['replacing-state'] : null;
     const state = statePath ? readReplacingState(statePath) : null;
-    const { d, gate, error } = await loadDeltaInputs(a, rest, base, { replacingState: state ? state.entries : null, lateLimit });
+    // WHAT WAS READ BEFORE isn't read again (lib/read-record.mjs), and the containers are listed for
+    // the ingest, not copied. Kept as soon as the inputs are read: a run that fails later has read them.
+    if (a['read-record'] === true) { console.error('site-publish: --read-record takes a file'); return 2; }
+    const record = typeof a['read-record'] === 'string' ? openReadRecord(a['read-record']) : null;
+    if (record?.problem) console.error(`site-publish: NOTICE: the read record ${record.problem}; every file is read`);
+    const { d, gate, error } = await loadDeltaInputs(a, rest, base, { replacingState: state ? state.entries : null, lateLimit,
+                                                                      reader: record ?? readEverything });
     if (error) return error;
     if (statePath) writeReplacingState(statePath, d.replacingNext);
+    record?.save();
     const replacingStateSaid = !statePath ? REPLACING_NOT_KEPT
       : state.problem ? `written fresh: ${state.problem}` : 'kept';
-    await publishDelta(a.out, d, { ...gate, previousBodyVerifier: base?.bodyVerifier });
+    await publishDelta(a.out, d, { ...gate, previousBodyVerifier: base?.bodyVerifier }, { listContainers: record !== null });
     const bv = d.manifest.bodyVerifier;
     console.log(JSON.stringify({ ...d.manifest,
                                  bodyVerifier: bv && { rev: bv.rev, generation: bv.generation, checked: bv.checked, skipped: bv.skipped },
@@ -1165,6 +1215,7 @@ export async function main(argv) {
                                  newBlocks: d.manifest.newBlocks.length,
                                  redecided: d.manifest.redecided.length,
                                  traced: d.manifest.traced.length,
+                                 ...(record ? { filesRead: record.count } : {}),
                                  replacingState: replacingStateSaid }));
     // AN UNREADABLE STATE FILE IS NAMED, never a silent new start; it has been written fresh, so the
     // next run counts again from this one.
@@ -1207,7 +1258,7 @@ export async function main(argv) {
     const rec = await runReverify({ chain: a.chain, recordDir: a.record, load: reverifyLoader(rest),
                                     initialiseFloor: rest.includes('--initialise-floor') });
     console.log(JSON.stringify({ chain: rec.chain, exitCode: rec.exitCode, error: rec.error,
-      generation: rec.generation, range: rec.range, storeBodyRows: rec.storeBodyRows,
+      generation: rec.generation, range: rec.range, traceFiles: rec.traceFiles, storeBodyRows: rec.storeBodyRows,
       refusalCount: rec.refusalCount }));
     return rec.exitCode;
   }

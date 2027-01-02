@@ -31,6 +31,14 @@ const
     ## Maximum. These objects are written once and fetched many times, and every measured
     ## figure the compressor was chosen on is `-q 11` — so anything else would make the
     ## published bytes a different measurement from the one that decided.
+    ##
+    ## The committed captures are built again on every deploy, and their containers already lie
+    ## in the store at the same addresses, where an object is never written over: so what
+    ## builds them stays at this quality.
+  FollowerBrotliQuality* = 9
+    ## What `blocktracer-chain-ingest` packs a followed chain's NEW containers with. A long
+    ## recording (19 MB) takes a minute at 11 and half a second at 9, for a tenth more bytes.
+    ## A container that is published already keeps the bytes it has (`chain/ingest.nim`).
 
 proc brotliPath*(): string =
   ## Where `brotli` is, or `""`. Resolved per call rather than cached, because a caller may
@@ -61,9 +69,9 @@ proc runBrotli(args: seq[string]): tuple[output: string, code: int] =
   p.close()
   (outp, code)
 
-proc encodeContainer*(bytes: string, enc: ContainerEncoding):
+proc encodeContainer*(bytes: string, enc: ContainerEncoding, quality = BrotliQuality):
     tuple[data: string, ok: bool, why: string] =
-  ## Raw container bytes -> the bytes to STORE.
+  ## Raw container bytes -> the bytes to STORE, the same ones for the same input and quality.
   ##
   ## Through temp FILES and not a pipe. The reason is recorded next door in
   ## `objectstore.nim`'s `putIfAbsent`: a blob handed to a tool through a non-seekable
@@ -80,9 +88,9 @@ proc encodeContainer*(bytes: string, enc: ContainerEncoding):
   let dst = src & "." & $enc
   try:
     writeFile(src, bytes)
-    let (outp, code) = runBrotli(@["-q", $BrotliQuality, "-f", "-o", dst, src])
+    let (outp, code) = runBrotli(@["-q", $quality, "-f", "-o", dst, src])
     if code != 0 or not fileExists(dst):
-      return ("", false, "brotli -q " & $BrotliQuality & " exited " & $code & ": " & outp.strip)
+      return ("", false, "brotli -q " & $quality & " exited " & $code & ": " & outp.strip)
     (readFile(dst), true, "")
   finally:
     removeFile(src)

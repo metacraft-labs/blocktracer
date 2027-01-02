@@ -6,9 +6,9 @@ number is a fetched byte count or a field out of a fetched object; nothing in
 this file is inferred from the repository.
 
 The apex is served from the **`blocktracer` R2 bucket**, which only
-`publish-r2.yml` writes. A Cloudflare Pages deploy of `live` updates
-`blocktracer.pages.dev` and does not touch blocktracer.org —
-`deploy-cloudflare-pages.yml`'s header says the opposite and is wrong.
+`publish-r2.yml` writes. A push to `live` publishes nothing: its Cloudflare Pages
+deploy was retired on 2026-12-31, and `blocktracer.pages.dev` keeps the last site
+that was deployed there. Nothing about blocktracer.org can be read from that host.
 
 ## 1. The pointer each chain serves
 

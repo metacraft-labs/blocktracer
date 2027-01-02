@@ -44,7 +44,9 @@ from ../contract/shards import txStateShardEpoch
 
 import ./objectstore
 import ./cache_policy
+import ./folder_listing
 export cache_policy
+import ../contract/accepted
 
 # ---------------------------------------------------------------------------
 # Object classification (§2.1) and ordering rank (§2.2).
@@ -301,6 +303,11 @@ type
     traceRecordsUncompared*: int   ## …stored trace records kept and not compared: the listing
                                    ## gave no MD5 ETag, and a compare would cost a read each
     pointerFlipped*: bool          ## did `current.json` get (re)written this run
+    accepted*: bool                ## was the generation appended to (or already in)
+                                   ## the chain's accepted-generations record
+    acceptDeferredToBootstrap*: bool ## a receipt was given, and the store holds this
+                                   ## chain from before the record existed, so the
+                                   ## bootstrap writes its first entries
     haltedBeforePointer*: bool     ## crash simulated before the visibility flip
     registryMerged*: bool          ## the registry row was merged into the stored one (§2.5)
     registryWritten*: bool         ## …and the merge changed it, so it was written
@@ -317,17 +324,32 @@ type
     pagesGuarded*: seq[string]     ## …and those skipped because the stored one is newer
     listedPrefixes*: seq[string]   ## the prefixes the store was listed under (§2.5)
     confirmed*: int                ## keys the post-upload listing compared before the flip
+    sideFilesAlreadyServed*: seq[string] ## findings about objects beside a container that the
+                                   ## origin served before this run, unchanged by it. The run
+                                   ## goes on; each needs a person (`ContainerScanReport`)
     pointersWithdrawn*: seq[string] ## served source pointers of classes this generation
                                     ## does not judge, withdrawn because the current
                                     ## source-display list no longer admits their bundle
 
+  ServedObjectFinding* = tuple[obj, what: string]
+    ## A finding about the object `obj` (a tree-relative key).
+
+  ContainerScanReport* = object
+    ## What a container scan found.
+    findings*: seq[string]  ## each refuses the run
+    alreadyServed*: seq[ServedObjectFinding]
+      ## findings about objects beside a container that the origin already serves and the
+      ## run would leave as they are. Refusing the run would not take such an object away,
+      ## and would stop every later publish of the chain with it: it is reported by name,
+      ## the run goes on, and the run never writes that object itself.
+
   ContainerScanner* = proc (store: ObjectStore, treeDir: string,
                             servedKeys: seq[string],
-                            fromStore: HashSet[string]): seq[string] {.closure.}
+                            fromStore: HashSet[string]): ContainerScanReport {.closure.}
     ## The container scan run IN THIS PROCESS, once per run and before the run writes
     ## anything (`assertRunScanned`): every finding over the keys `servedKeys` of
     ## `treeDir` that a publish into `store` serves (its containers, and the trace
-    ## directories it writes into), `[]` when they pass
+    ## directories it writes into), none when they pass
     ## (`verify/publish_scan.publishContainerScanner`). `fromStore` names the tree keys
     ## the origin already holds and the run leaves in place (`storedCopiesKept`): the
     ## scan reads those from the store, since the stored copy is what stays served. A
@@ -380,6 +402,12 @@ type
       ## patterns and upstream allow-list below, and lists every container the run
       ## serves from the tree with the bytes it judged (`containerScanVerdictFindings`).
       ## With no in-process scanner, "" (none given) refuses every run.
+    acceptReceipt*: JsonNode   ## the validator's receipt for this tree
+                               ## (`blocktracer-validate --receipt`), or nil. With
+                               ## one, each chain's generation is appended to its
+                               ## accepted-generations record before the flip
+                               ## (`acceptGeneration`); without one nothing is
+                               ## appended and the stored head is carried forward.
 
   ## ── `refreshContent`, and why "present ⇒ skip" is not enough on its own ────
   ##
@@ -590,6 +618,13 @@ proc recoverOwnLease*(store: ObjectStore, name, mine: string,
   ## `tryRecoverOwnLease`, answering only whether the lease was deleted.
   tryRecoverOwnLease(store, name, mine, currentBoot, pidAlive).recovered
 
+proc listed(store: ObjectStore, prefix: string): seq[string] =
+  ## `store.list`, whose failure refuses the publish by name.
+  try: store.list(prefix)
+  except CatchableError as e:
+    raise newException(PublishError, "the origin's keys under '" & prefix &
+      "' are not known, so nothing is decided from them: " & e.msg)
+
 proc breakStaleLeases*(store: ObjectStore): seq[tuple[key, holder: string]] =
   ## Delete EVERY lease under `_leases/`, whoever holds it, and return each key with the
   ## holder it named. This is the operator's "a lease present now is stale" step, for an
@@ -599,7 +634,7 @@ proc breakStaleLeases*(store: ObjectStore): seq[tuple[key, holder: string]] =
   ## why it is only ever an explicit choice (`blocktracer-publish --break-stale-leases`),
   ## and it runs only after the run's container scan has passed (`afterScan`), so a run
   ## the scan refuses deletes nothing (SEC-962).
-  for key in store.list(leasePrefix & "/"):
+  for key in listed(store, leasePrefix & "/"):
     if not key.endsWith(".lock"): continue
     let (data, ok) = store.get(key)
     store.del(key)
@@ -1098,7 +1133,7 @@ proc mergeSitemapIndexUnderLease*(store: ObjectStore, treeDir: string, treeParts
   try:
     var forgotten = initHashSet[string]()
     var inStore = initHashSet[string]()
-    for k in store.list("sitemap/"):
+    for k in listed(store, "sitemap/"):
       if k.startsWith(sitemapTombstonePrefix) and k.endsWith(".xml.json"):
         forgotten.incl k[sitemapTombstonePrefix.len ..< k.len - ".json".len]
       elif isSitemapPart(k) and not k.startsWith(sitemapTombstonePrefix):
@@ -1280,6 +1315,144 @@ proc storedIsAhead*(stored, ours: string): bool =
     if chain in o and h > o[chain]: return true
   false
 
+# ---------------------------------------------------------------------------
+# The accepted-generations record (Rendering-And-Delivery §4.2b): its ONE writer.
+# ---------------------------------------------------------------------------
+#
+# Append-only, enforced here and not by convention: the stored record is read, the
+# proposed one must extend it exactly (`accepted.mergeAppend`: no entry rewritten,
+# removed or reordered, the hash chain verifying), and the write is a
+# compare-and-set on the stored object, so a concurrent writer fails this one
+# instead of being overwritten. The publisher's flip and the bootstrap
+# (`blocktracer_accept_generations`) both write through `appendAccepted`.
+
+proc storedAccepted*(store: ObjectStore, chain: string):
+    tuple[record: AcceptedRecord, present: bool, etag: string] =
+  ## The chain's stored record. Raises `PublishError` when it cannot be read or is not
+  ## a record: an unreadable record is never treated as an absent one.
+  let key = acceptedPath(chain)
+  let (data, outcome, etag) = store.fetchTagged(key)
+  case outcome
+  of foAbsent: (AcceptedRecord(chain: chain), false, "")
+  of foUnreadable:
+    raise newException(PublishError, "cannot read " & key & "; nothing is appended")
+  of foFound:
+    let (rec, err) = parseAccepted(data, chain)
+    if err.len > 0:
+      raise newException(PublishError, key & " is not an accepted-generations " &
+        "record (" & err & "); nothing is appended")
+    let v = verifyChain(rec)
+    if v.error.len > 0:
+      raise newException(PublishError, key & "'s hash chain does not verify (" &
+        v.error & "); nothing is appended")
+    (rec, true, etag)
+
+proc appendAccepted*(store: ObjectStore, proposed: AcceptedRecord): AcceptedRecord =
+  ## Write `proposed` as the chain's record when it extends the stored one exactly.
+  ## Refuses (raises `PublishError`) a rewrite, a removal, a reorder, a chain that does
+  ## not verify, and a lost compare-and-set. Returns the record now stored.
+  let chain = proposed.chain
+  let key = acceptedPath(chain)
+  let (stored, present, etag) = storedAccepted(store, chain)
+  # THE STORED RECORD MUST STILL HOLD THE HEAD THE STORED POINTER RECORDS. A record
+  # cut back to an older prefix (a copy over it, a restore) verifies on its own, and
+  # appending to it would lose the entries after the cut without a word.
+  let ck = "d/" & chain & "/current.json"
+  let (pdata, poutcome, _) = store.fetchTagged(ck)
+  if poutcome == foUnreadable:
+    raise newException(PublishError, "cannot read " & ck & "; nothing is appended")
+  if poutcome == foFound:
+    var head = ""
+    try:
+      let pn = parseJson(pdata)
+      if pn.kind == JObject and pn{"acceptedHead"} != nil:
+        if pn{"acceptedHead"}.kind != JString:
+          raise newException(PublishError, ck & " records an acceptedHead that is not " &
+            "a string; nothing is appended")
+        head = pn["acceptedHead"].getStr
+    except JsonParsingError:
+      raise newException(PublishError, ck & " is not JSON; nothing is appended")
+    if head.len > 0:
+      if not present:
+        raise newException(PublishError, ck & " records acceptedHead " & head &
+          ", and there is no " & key & ": the record was removed. Nothing is " &
+          "appended; restore the record")
+      if head notin verifyChain(stored).hashes:
+        raise newException(PublishError, ck & " records acceptedHead " & head &
+          ", which is the hash of no entry of the stored " & key & ": the record was " &
+          "cut back or replaced. Nothing is appended; restore the record")
+  let (merged, err) = mergeAppend(stored, proposed)
+  if err.len > 0:
+    raise newException(PublishError, "refusing to write " & key & ": " & err)
+  # EVERY NEW ENTRY BY THE VALIDATOR'S OWN RULE, against the root this store serves:
+  # the root is there, it hashes to the entry's digest, and the entry may be accepted
+  # at the version that root declares (`accepted.entryWhyNot`).
+  for i in stored.entries.len ..< merged.entries.len:
+    let e = merged.entries[i]
+    let (rootBytes, ok) = store.get(rootPath(chain, e.generation))
+    if not ok:
+      raise newException(PublishError, "refusing to write " & key & ": generation '" &
+        e.generation & "' has no root in the store (" & rootPath(chain, e.generation) & ")")
+    if rootDigest(rootBytes) != e.rootSha256:
+      raise newException(PublishError, "refusing to write " & key & ": generation '" &
+        e.generation & "' is listed with root digest " & e.rootSha256 & ", and the " &
+        "store's root hashes to " & rootDigest(rootBytes))
+    let why = entryWhyNot(e.generation, e.artifactSchemaVersion, e.rootSha256,
+                          e.validatedUnder, declaredVersionOf(rootBytes))
+    if why.len > 0:
+      raise newException(PublishError, "refusing to write " & key & ": the entry " & why)
+  if present and merged.entries.len == stored.entries.len: return stored
+  let bytes = serialize(merged)
+  let won = (if present: store.putIfMatch(key, bytes, etag)
+             else: store.putIfAbsent(key, bytes))
+  if not won:
+    raise newException(PublishError, key & " changed after this run read it; " &
+      "another writer appended. Nothing was overwritten")
+  merged
+
+proc acceptGeneration*(store: ObjectStore, chain, generation, rootSha256: string,
+                       artifactSchemaVersion: int, validatedUnder: string): AcceptedRecord =
+  ## Append `generation` to the chain's record, or do nothing when it is already
+  ## listed with the same digest, schema and rule set (a re-run). Listed with anything
+  ## else is refused: an accepted root is never re-accepted under another digest.
+  let (stored, _, _) = storedAccepted(store, chain)
+  for e in stored.entries:
+    if e.generation == generation:
+      if e.rootSha256 == rootSha256 and e.artifactSchemaVersion == artifactSchemaVersion and
+         e.validatedUnder == validatedUnder:
+        return stored
+      raise newException(PublishError, "generation '" & generation & "' of " & chain &
+        " is already accepted with root digest " & e.rootSha256 & " at schema " &
+        $e.artifactSchemaVersion & " under " & e.validatedUnder &
+        "; refusing to accept it again as " & rootSha256 & " at schema " &
+        $artifactSchemaVersion & " under " & validatedUnder)
+  var proposed = stored
+  proposed.entries.add stored.nextEntry(generation, artifactSchemaVersion, rootSha256,
+                                        validatedUnder)
+  appendAccepted(store, proposed)
+
+proc withAcceptedHead*(pointerBytes, head: string): string =
+  ## `current.json`'s bytes with `acceptedHead` set to `head`, or without it when
+  ## `head` is empty; the bytes unchanged when they already say so.
+  let n = parseJson(pointerBytes)
+  if n.kind != JObject:
+    raise newException(PublishError, "current.json is not a JSON object")
+  if head.len == 0:
+    if not n.hasKey("acceptedHead"): return pointerBytes
+    n.delete("acceptedHead")
+    return n.pretty & "\n"
+  if n{"acceptedHead"} != nil and n{"acceptedHead"}.kind == JString and
+     n["acceptedHead"].getStr == head: return pointerBytes
+  n["acceptedHead"] = %head
+  n.pretty & "\n"
+
+proc receiptEntry(receipt: JsonNode, chain: string): JsonNode =
+  ## The receipt's entry for `chain`, or nil.
+  if receipt == nil or receipt.kind != JObject: return nil
+  for g in receipt{"generations"}.getElems:
+    if g{"chain"}.getStr == chain: return g
+  nil
+
 proc chainJudgedBySourceDisplay*(treeDir, chain: string): bool =
   ## Whether the source-display rule judges `chain`, from its slug and the recorder
   ## its row in the tree's registry pins (`source_display.sourceDisplayInScope`).
@@ -1314,6 +1487,7 @@ proc storeReader(store: ObjectStore): PublishedRead =
       except CatchableError: (true, nil, rel & " is not JSON", data)
 
 type ServedCheck* = object
+  current*: string  ## the bytes of `current.json` that `etag` belongs to
   present*: bool   ## whether the origin serves `d/{chain}/current.json`
   etag*: string    ## its ETag as the check read it, the switch's compare value
 
@@ -1327,18 +1501,18 @@ proc checkServedPointers*(store: ObjectStore, treeDir, chain: string): ServedChe
   ## admissible binding), and a pointer for a class this generation judges (one its
   ## tree writes) that differs from the one it wrote.
   let ck = "d" / chain / "current.json"
-  let (_, outcome, etag) = store.fetchTagged(ck)
+  let (current, outcome, etag) = store.fetchTagged(ck)
   case outcome
   of foUnreadable:
     raise newException(PublishError, "cannot read " & ck & " with its ETag; the " &
       "switch must be conditional, so nothing is switched")
   of foAbsent: result = ServedCheck(present: false)
-  of foFound: result = ServedCheck(present: true, etag: etag)
+  of foFound: result = ServedCheck(present: true, etag: etag, current: current)
   if not chainJudgedBySourceDisplay(treeDir, chain): return
   let synthetic = treeGenerationIsSynthetic(treeDir, chain)
   let read = storeReader(store)
   var findings: seq[string]
-  var served = store.list("src/" & chain & "/")
+  var served = listed(store, "src/" & chain & "/")
   served.sort()
   for key in served:
     let parts = key.split('/')
@@ -1380,7 +1554,12 @@ proc checkServedPointers*(store: ObjectStore, treeDir, chain: string): ServedChe
 #  * THE GENERATION GATE: where the source-display rule judges the chain, the
 #    generation the switch makes current states `sourceDecision: "class-decision@1"`
 #    in its `summary.json`, and so does every generation its root reads shards from.
-#    A delta inherits the marker only from a marked base.
+#    A delta over an unmarked base states it only when it wrote every shard and every
+#    source pointer itself; that the origin holds no other pointer is checked at the
+#    switch (`switchFindings`). Both are read as the store SERVES them: a `/g/` object an
+#    earlier, refused publish of the same generation left there is kept, so the tree's
+#    own copy would say what no reader gets. The tree itself is held to the same before
+#    anything is uploaded (`candidateFindings`).
 #  * THE DROP CHECK: a class whose served pointer named a bundle when the publish
 #    began (it was shown at source level) and that the store, as the switch would
 #    leave it, no longer admits through the one admission function is a drop; it
@@ -1452,7 +1631,7 @@ proc servedShownClasses*(store: ObjectStore, chain: string): OrderedTable[string
   ## withdrawal, not malformed), each with its pointer key: what the origin shows at
   ## source level now.
   result = initOrderedTable[string, string]()
-  var served = store.list("src/" & chain & "/")
+  var served = listed(store, "src/" & chain & "/")
   served.sort()
   for key in served:
     let parts = key.split('/')
@@ -1487,40 +1666,229 @@ proc generationsReadByRoot*(root: JsonNode, chain: string): seq[string] =
   for g in gens: result.add g
   result.sort()
 
-proc generationGateFindings*(store: ObjectStore, treeDir, chain: string): seq[string] =
-  ## THE GENERATION GATE (see above): where the rule judges `chain`, the tree's
-  ## generation and every generation its root reads state the marker. A generation
-  ## the tree carries is read from the tree, any other from the store.
-  if not chainJudgedBySourceDisplay(treeDir, chain): return
-  var gen = ""
-  try: gen = parseJson(readFile(treeDir / "d" / chain / "current.json")){"generation"}.getStr
-  except CatchableError: discard
-  if gen.len == 0:
-    return @["the tree names no generation of " & chain & " in d/" & chain & "/current.json"]
-  proc summaryOf(g: string): tuple[found: bool, node: JsonNode] =
-    let rel = "d" / chain / "g" / g / "summary.json"
-    if fileExists(treeDir / rel):
-      try: return (true, parseJson(readFile(treeDir / rel)))
-      except CatchableError: return (true, nil)
-    let (data, outcome) = store.fetch(rel)
-    if outcome != foFound: return (false, nil)
-    try: (true, parseJson(data)) except CatchableError: (true, nil)
+func shardPathProblem(path, chain, kind: string): string =
+  ## Why `path` is not `d/{chain}/g/{generation}/{kind}/….json` in its one spelling, or "".
+  ## A path with a second spelling could name a generation other than the one it reads.
+  let parts = path.split('/')
+  if parts.len < 6 or parts[0] != "d" or parts[1] != chain or parts[2] != "g" or
+     parts[4] != kind or not path.endsWith(".json"):
+    return "is not a " & kind & " shard of the chain"
+  for part in parts:
+    if part in ["", ".", ".."] or part.anyIt(it in {'\0'..' ', '\x7f', '\\', '%', '?', '#'}):
+      return "is not spelled as a published path is"
+
+func rootProblems(root: JsonNode, chain, gen: string): seq[string] =
+  ## What is wrong with the shape of a generation root. The gate reads from its paths which
+  ## generations it is made of, so a member it does not know is not passed over.
+  if root == nil or root.kind != JObject: return @["is not an object"]
+  if root{"chain"}.getStr != chain or root{"generation"}.getStr != gen:
+    result.add "does not name the chain and the generation it is the root of"
+  let maps = root{"maps"}
+  if maps == nil or maps.kind != JObject:
+    result.add "has no maps"
+    return
+  for kind, v in maps:
+    case kind
+    of "summary":
+      if v.getStr != "d/" & chain & "/g/" & gen & "/summary.json":
+        result.add "names another summary than its own"
+    of "height", "blocks", "addr", "txstate":
+      if v.kind != JArray:
+        result.add "maps." & kind & " is not a list"
+        continue
+      for p in v:
+        let why = (if p.kind != JString: "is not a path" else: shardPathProblem(p.getStr, chain, kind))
+        if why.len > 0:
+          result.add "maps." & kind & ": " & $p & " " & why
+          break                      # one of each kind names the fault
+    else: result.add "has the unknown map " & escapeJson(kind)
+  if maps{"summary"} == nil: result.add "names no summary"
+
+type StoredBytes* = Table[string, tuple[data: string, ok: bool]]
+  ## Stored objects' bytes, as `ObjectStore.getMany` answers.
+
+type ObjectsAt = proc (keys: seq[string]): StoredBytes
+  ## Where a generation's root and summaries are read from.
+
+proc generationFindings(chain, gen: string, at: ObjectsAt): seq[string] =
+  ## Generation `gen` and every generation its root reads state the marker, and the root is
+  ## one of which that can be told.
+  let rootRel = "d/" & chain & "/g/" & gen & "/root.json"
+  let stored = at(@[rootRel])[rootRel]
   var root: JsonNode = nil
-  try: root = parseJson(readFile(treeDir / "d" / chain / "g" / gen / "root.json"))
-  except CatchableError:
-    result.add "d/" & chain & "/g/" & gen & "/root.json cannot be read from the tree"
+  if stored.ok:
+    try: root = parseJson(stored.data)
+    except CatchableError: discard
+  if root == nil: result.add rootRel & " cannot be read"
+  else:
+    for why in rootProblems(root, chain, gen): result.add rootRel & " " & why
   var gens = @[gen]
   for g in generationsReadByRoot(root, chain):
     if g notin gens: gens.add g
+  let summaries = at(gens.mapIt("d/" & chain & "/g/" & it & "/summary.json"))
   for g in gens:
-    let (found, s) = summaryOf(g)
-    if not found or s == nil:
-      result.add "d/" & chain & "/g/" & g & "/summary.json cannot be read"
+    let rel = "d/" & chain & "/g/" & g & "/summary.json"
+    var s: JsonNode = nil
+    if summaries[rel].ok:
+      try: s = parseJson(summaries[rel].data)
+      except CatchableError: discard
+    if s == nil:
+      result.add rel & " cannot be read"
     elif s.kind != JObject or s{"sourceDecision"}.getStr != SourceDecisionRule:
       result.add "generation " & gen & " of " & chain &
         (if g == gen: "" else: ", which reads generation " & g & ",") &
-        " is unmarked: d/" & chain & "/g/" & g & "/summary.json does not state " &
+        " is unmarked: " & rel & " does not state " &
         "sourceDecision \"" & SourceDecisionRule & "\""
+
+proc treeGeneration(treeDir, chain: string): string =
+  ## The generation the tree's pointer names, or "".
+  try: parseJson(readFile(treeDir / "d" / chain / "current.json")){"generation"}.getStr
+  except CatchableError: ""
+
+proc generationGateFindings*(store: ObjectStore, treeDir, chain: string): seq[string] =
+  ## THE GENERATION GATE (see above): where the rule judges `chain`, the tree's
+  ## generation and every generation its root reads state the marker. All of them are
+  ## read from the store, which holds this run's objects by now: a root or summary it
+  ## held before is the one that is served, whatever the tree has.
+  if not chainJudgedBySourceDisplay(treeDir, chain): return
+  let gen = treeGeneration(treeDir, chain)
+  if gen.len == 0:
+    return @["the tree names no generation of " & chain & " in d/" & chain & "/current.json"]
+  generationFindings(chain, gen, proc (keys: seq[string]): StoredBytes = store.getMany(keys))
+
+type RuleStated* = tuple[states: bool, why: string]
+  ## Whether the generation an origin serves states the rule, and if not, what is missing.
+
+proc servedStatesTheRule*(store: ObjectStore, chain: string, served: ServedCheck): RuleStated =
+  ## Whether the generation that the pointer in `served` names states the marker, and
+  ## every generation its root reads too. `why` names what is missing. Whatever cannot be
+  ## read or told is "no".
+  if not served.present: return (false, "the origin serves no generation of the chain")
+  var gen = ""
+  try: gen = parseJson(served.current){"generation"}.getStr
+  except CatchableError: discard
+  if gen.len == 0: return (false, "the served pointer names no generation")
+  let at = "d/" & chain & "/g/"
+  var root: JsonNode
+  try: root = parseJson(store.fetch(at & gen & "/root.json").data)
+  except CatchableError: discard
+  if root == nil: return (false, "the root of the served generation " & gen & " cannot be read")
+  let odd = rootProblems(root, chain, gen)
+  if odd.len > 0: return (false, "the root of the served generation " & gen & " " & odd.join(", "))
+  var keys = @[at & gen & "/summary.json"]
+  for g in generationsReadByRoot(root, chain):
+    if g != gen: keys.add at & g & "/summary.json"
+  let summaries = store.getMany(keys)
+  for k in keys:
+    var s: JsonNode
+    try: s = parseJson(summaries[k].data)
+    except CatchableError: discard
+    if s == nil or s.kind != JObject or s{"sourceDecision"}.getStr != SourceDecisionRule:
+      return (false, "the served generation is " & gen & " and " & k &
+        " does not state sourceDecision \"" & SourceDecisionRule & "\"")
+  (true, "")
+
+func isSourceBundleKey(key, chain: string): bool =
+  ## `src/{chain}/{codeHash}/{bundleHash}.json`, the one kind of object beside a pointer
+  ## that belongs under `/src/{chain}/`.
+  let parts = key.split('/')
+  parts.len == 4 and parts[0] == "src" and parts[1] == chain and parts[2].len > 0 and
+    parts[3].len > ".json".len and parts[3].endsWith(".json") and
+    parts[3][0 .. ^6].allCharsInSet(HexDigits)
+
+proc unwrittenPointers(store: ObjectStore, chain: string, written: HashSet[string]): seq[string] =
+  ## What the origin holds under `/src/{chain}/` that is not in `written` and is not a
+  ## bundle by its name. Anything of another name counts as a pointer.
+  for key in listed(store, "src/" & chain & "/"):
+    if not isSourceBundleKey(key, chain) and key notin written: result.add key
+  result.sort()
+
+func named(keys: seq[string]): string =
+  keys[0 ..< min(keys.len, 20)].join(", ") &
+    (if keys.len > 20: " and " & $(keys.len - 20) & " more" else: "")
+
+proc olderShardFindings(chain, gen: string, at: ObjectsAt, present: bool,
+                        replaced: proc (): RuleStated): seq[string] =
+  ## Over a served generation that does not state the rule, the root of `gen` reads shards
+  ## of its own generation only. Over no generation at all, it may read others (a site
+  ## published anew with its history); the gate has seen that each states the rule.
+  if not present: return
+  let rootRel = "d/" & chain & "/g/" & gen & "/root.json"
+  var root: JsonNode
+  try: root = parseJson(at(@[rootRel])[rootRel].data)
+  except CatchableError: return @[rootRel & " cannot be read"]
+  let others = generationsReadByRoot(root, chain).filterIt(it != gen)
+  if others.len == 0: return
+  let (states, why) = replaced()
+  if not states:
+    result.add "generation " & gen & " of " & chain & " reads shards of generation " &
+      others.join(", ") & ", and " & why & ": the first generation after that writes every shard itself"
+
+proc switchFindings*(store: ObjectStore, chain, gen: string, served: ServedCheck,
+                     replaced: RuleStated, written: HashSet[string]): seq[string] =
+  ## THE SWITCH FROM A GENERATION THAT DOES NOT STATE THE RULE, OR FROM NONE, to `gen`,
+  ## which does (Static-Site-Architecture.md §2.1a). Its statement says that each served
+  ## source pointer was written under the rule. The ingest can show that for its base and
+  ## its output; a pointer that only the origin holds is in neither, so here every pointer
+  ## the origin holds has to be in `written`, which is what this run put there, withdrawals
+  ## included. And the root, as the origin serves it, reads no older generation.
+  ##
+  ## Once a generation that states the rule is served, a pointer in place was written under
+  ## it or passed this, and is left. `replaced` is `servedStatesTheRule` of `served`.
+  if replaced.states: return
+  result = olderShardFindings(chain, gen,
+    proc (keys: seq[string]): StoredBytes = store.getMany(keys), served.present,
+    proc (): RuleStated = replaced)
+  let left = unwrittenPointers(store, chain, written)
+  if left.len == 0: return
+  result.add "the origin holds " & left.named & ", which this run did not write, and " & replaced.why &
+    ", so a source pointer left in place may predate the rule. Withdraw what is no longer " &
+    "shown, or remove what is no pointer, while nothing publishes the chain"
+
+proc candidateFindings*(store: ObjectStore, treeDir, chain: string): seq[string] =
+  ## THE SAME GATE OVER THE TREE ITSELF, BEFORE ANYTHING IS WRITTEN. A root or summary is
+  ## never written over, so an unmarked one, once uploaded and then refused, stands in the
+  ## way of the corrected tree under the same generation id. And a marked one that the
+  ## store kept does not speak for a tree that does not state the rule.
+  ##
+  ## What the tree does not carry (a generation it reads, or its own when it is rendered
+  ## over one the store holds) is read from the store. Over a served generation that does
+  ## not state the rule, or none that is known to, every shard is one of the tree's own
+  ## generation: only then does no older one come with it.
+  if not chainJudgedBySourceDisplay(treeDir, chain): return
+  let gen = treeGeneration(treeDir, chain)
+  if gen.len == 0: return            # the scan or `assertNoPointerWithoutSwitch` refuses it
+  proc at(keys: seq[string]): StoredBytes =
+    result = store.getMany(keys.filterIt(not fileExists(treeDir / it)))
+    for k in keys:
+      if fileExists(treeDir / k): result[k] = (readFile(treeDir / k), true)
+  result = generationFindings(chain, gen, at)
+  if result.len > 0: return
+  let (current, outcome) = store.fetch("d/" & chain & "/current.json")
+  if outcome == foUnreadable:
+    return @["d/" & chain & "/current.json cannot be read from the origin"]
+  let served = ServedCheck(present: outcome == foFound, current: current)
+  result.add olderShardFindings(chain, gen, at, served.present,
+    proc (): RuleStated = servedStatesTheRule(store, chain, served))
+
+proc assertNoPointerWithoutSwitch(treeDir: string, chains: seq[string]) =
+  ## Source pointers and generations of a judged chain are published only with the switch
+  ## that is judged with them: a tree that brings some names the generation to switch to.
+  for chain in chains:
+    if fileExists(treeDir / "d" / chain / "current.json") or
+       not chainJudgedBySourceDisplay(treeDir, chain): continue
+    for part in ["src" / chain, "d" / chain / "g"]:
+      for f in walkDirRec(treeDir / part, relative = true):
+        raise newException(PublishError, "the tree holds " & part / f & " and no d/" & chain &
+          "/current.json: source pointers and generations are published only with the switch " &
+          "that was judged with them, so nothing is uploaded")
+
+proc assertCandidatesStateTheRule(store: ObjectStore, treeDir: string, chains: seq[string]) =
+  var findings: seq[string]
+  for chain in chains: findings.add candidateFindings(store, treeDir, chain)
+  if findings.len > 0:
+    raise newException(PublishError, "the tree fails the deploy-time gate, so nothing is " &
+      "uploaded: " & findings.join("; "))
 
 # ---------------------------------------------------------------------------
 # THE PUBLISH RUNS ONLY BEHIND THE CONTAINER SCAN OF ITS OWN GENERATION (SEC-962;
@@ -1667,9 +2035,6 @@ proc containerScanFindings*(treeDir: string, generations: OrderedTable[string, s
   if result.len > 0: return
   containerScanVerdictFindings(doc, generations, served, patterns, allow)
 
-type StoredBytes* = Table[string, tuple[data: string, ok: bool]]
-  ## Stored objects' bytes, as `ObjectStore.getMany` answers.
-
 proc storedTraceConflicts*(store: ObjectStore, treeDir: string,
                            keys: seq[string]): tuple[findings: seq[string],
                                                      stored: StoredBytes] =
@@ -1741,7 +2106,8 @@ proc storedCopiesKept*(store: ObjectStore, servedKeys: seq[string],
 
 proc runScanFindings*(store: ObjectStore, treeDir: string, chains: seq[string],
                       opts: PublishOptions): tuple[subject: string, findings: seq[string],
-                                                   stored: StoredBytes] =
+                                                   stored: StoredBytes,
+                                                   alarms: seq[ServedObjectFinding]] =
   ## THE RUN'S CONTAINER SCAN (see above): every finding over the keys a publish of
   ## `chains` from `treeDir` serves (`servedKeysOfRun`), from the in-process scanner
   ## when one is set (a verdict, when given too, is checked in addition) and otherwise
@@ -1777,18 +2143,25 @@ proc runScanFindings*(store: ObjectStore, treeDir: string, chains: seq[string],
   result.stored = conflicts.stored
   if opts.containerScanner != nil:
     let fromStore = storedCopiesKept(store, served, opts)
-    result.findings.add opts.containerScanner(store, treeDir, served, fromStore)
+    let scan = opts.containerScanner(store, treeDir, served, fromStore)
+    result.findings.add scan.findings
+    result.alarms = scan.alreadyServed
     if opts.containerScanVerdict.len > 0:
       result.findings.add containerScanFindings(treeDir, generations, containers, opts)
   else:
     result.findings.add containerScanFindings(treeDir, generations, containers, opts)
 
 proc assertRunScanned*(store: ObjectStore, treeDir: string, chains: seq[string],
-                       opts: PublishOptions): StoredBytes {.discardable.} =
+                       opts: PublishOptions): tuple[stored: StoredBytes,
+                                                     alarms: seq[ServedObjectFinding]] {.discardable.} =
   ## Refuse the run, before it writes anything, unless its container scan passes
-  ## (`runScanFindings`). Returns the stored containers it read, for the cycle.
-  let (subject, findings, stored) = runScanFindings(store, treeDir, chains, opts)
-  result = stored
+  ## (`runScanFindings`). Returns the stored containers it read, for the cycle, and what it
+  ## found in objects the origin already serves. Those are written to stderr here, so a run
+  ## that fails later has named them too.
+  let (subject, findings, stored, alarms) = runScanFindings(store, treeDir, chains, opts)
+  result = (stored, alarms)
+  for a in alarms: stderr.writeLine "ALARM: already served, not written again: " &
+    a.obj & ": " & a.what
   if findings.len > 0:
     raise newException(PublishError, "the container scan has not passed for " & subject &
       ", so nothing is published or switched: " & findings.join("; "))
@@ -1802,7 +2175,7 @@ proc withdrawDroppedClasses*(store: ObjectStore, treeDir, chain: string): seq[st
   if not chainJudgedBySourceDisplay(treeDir, chain): return
   let synthetic = treeGenerationIsSynthetic(treeDir, chain)
   let read = storeReader(store)
-  var served = store.list("src/" & chain & "/")
+  var served = listed(store, "src/" & chain & "/")
   served.sort()
   for key in served:
     if not key.endsWith("/current.json"): continue
@@ -2004,6 +2377,12 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
   # a new root file or directory is carried by default instead of vanishing.
   let treeChains = discoverChains(treeDir)
   keys = keys.filterIt(keyBelongs(it, chain, treeChains))
+  # THE RECORD IS NEVER CONTENT. Only this module writes it (`appendAccepted`); a
+  # tree that carries one would otherwise reach the store as an ordinary object.
+  for k in keys:
+    if k.startsWith("d/") and k.endsWith("/accepted.json") and k.count('/') == 2:
+      raise newException(PublishError, "the tree carries " & k & "; an accepted-" &
+        "generations record is written only by the publisher, never uploaded from a tree")
   # ── A SITE-LEVEL KEY IS PUBLISHED ONCE PER RUN, NOT ONCE PER CHAIN ─────────
   #
   # Every chain carries the site-level keys (above), which is right for a
@@ -2367,6 +2746,92 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
       stderr.writeLine "  ", chain, ": confirmed ", compared, "/", confirmed.len,
         " by listing (", listingCompareLabel(sizeAndMd5, sizeOnly, md5Only, presenceOnly), ")"
 
+  # ── THE ACCEPTED-GENERATIONS RECORD, BETWEEN THE CONTENT AND THE FLIP ──────
+  #
+  # Write order (Rendering-And-Delivery §4.2b): content, then the record's new
+  # entry, then `current.json` naming the record's head. A stop after the append
+  # and before the flip leaves the record one entry ahead of the pointer's head,
+  # which the validator accepts; the pointer never names a head the record lacks.
+  # The entry is appended only on the validator's receipt for THIS root's bytes.
+  var acceptedHeadNow = ""
+  if currentKey.len > 0:
+    var gen = ""
+    try: gen = parseJson(readFile(treeDir / currentKey)){"generation"}.getStr
+    except CatchableError: discard
+    if opts.acceptReceipt != nil:
+      let r = receiptEntry(opts.acceptReceipt, chain)
+      let rootKey = rootPath(chain, gen)
+      if r == nil or r{"generation"}.getStr != gen:
+        raise newException(PublishError, "the validation receipt has no entry for " &
+          chain & " generation '" & gen & "'; refusing to flip a generation it does " &
+          "not accept")
+      # The root as it will be served: the tree's, or, for a tree rendered over a
+      # generation the store already holds, the store's.
+      var rootBytes = ""
+      var haveRoot = false
+      if fileExists(treeDir / rootKey):
+        rootBytes = readFile(treeDir / rootKey)
+        haveRoot = true
+      else:
+        let (d, outcome) = store.fetch(rootKey)
+        case outcome
+        of foFound: (rootBytes, haveRoot) = (d, true)
+        of foAbsent: discard
+        of foUnreadable:
+          raise newException(PublishError, "cannot read " & rootKey & ": the store did " &
+            "not answer, so the validation receipt cannot be compared with it; refusing " &
+            "to flip " & chain & " to generation '" & gen & "'")
+      if haveRoot and rootDigest(rootBytes) != r{"rootSha256"}.getStr:
+        raise newException(PublishError, "the validation receipt's root digest for " &
+          chain & " generation '" & gen & "' is not the digest of " & rootKey &
+          " as published; refusing to accept bytes the validator did not judge")
+      # The receipt's members are judged by the same rule the validator applies to a
+      # published entry (`accepted.entryWhyNot`), so this writer never appends an
+      # entry that would make every later validation of the record fail.
+      if r{"artifactSchemaVersion"} == nil or r{"artifactSchemaVersion"}.kind != JInt or
+         r{"validatedUnder"} == nil or r{"validatedUnder"}.kind != JString or
+         r{"rootSha256"} == nil or r{"rootSha256"}.kind != JString:
+        raise newException(PublishError, "the validation receipt's entry for " & chain &
+          " generation '" & gen & "' lacks an integer artifactSchemaVersion, a string " &
+          "validatedUnder or a string rootSha256; refusing to accept it")
+      let asv = r["artifactSchemaVersion"].getInt
+      let under = r["validatedUnder"].getStr
+      if haveRoot:
+        let why = entryWhyNot(gen, asv, r["rootSha256"].getStr, under,
+                              declaredVersionOf(rootBytes))
+        if why.len > 0:
+          raise newException(PublishError, "the validation receipt's entry for " &
+            chain & " " & why & "; refusing to accept it")
+      let (stored, present, _) = storedAccepted(store, chain)
+      if not haveRoot:
+        # A tree rendered over a generation that is neither in the tree nor in this
+        # store (a dry run into an empty local store): there is no root to bind the
+        # receipt to, so nothing is appended. Accepting less is the safe direction. A
+        # record that exists keeps its head on the pointer.
+        if present: acceptedHeadNow = stored.head
+        if opts.progress:
+          stderr.writeLine "  " & chain & ": " & rootKey & " is neither in the tree " &
+            "nor in the store; generation '" & gen & "' is not appended"
+      elif not present and result.resumedFrom.present:
+        # A CHAIN PUBLISHED BEFORE THE RECORD EXISTED. Its older generations are
+        # unaccepted until the one-time bootstrap writes the record's first
+        # entries (blocktracer-accept-generations), and the bootstrap refuses an
+        # existing record that differs from its plan. So the first record of an
+        # existing chain is the bootstrap's to write, never this run's: nothing is
+        # appended, and the flip records no head.
+        result.acceptDeferredToBootstrap = true
+        if opts.progress:
+          stderr.writeLine "  " & chain & ": no " & acceptedPath(chain) & " yet; " &
+            "generation '" & gen & "' is not appended until the accepted-" &
+            "generations bootstrap has run"
+      else:
+        acceptedHeadNow = acceptGeneration(store, chain, gen, r{"rootSha256"}.getStr,
+                                           asv, under).head
+        result.accepted = true
+    else:
+      let (stored, present, _) = storedAccepted(store, chain)
+      if present: acceptedHeadNow = stored.head
+
   if opts.haltBeforePointer:
     # Crash simulated after all content is in place but before the visibility flip.
     # The store now holds unreferenced content (safe, §2.3) and `current.json`
@@ -2406,7 +2871,10 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
   # switch conditionally was refused before anything was written
   # (`supportsConditionalSwitch`).
   if currentKey.len > 0:
-    let bytes = readFile(treeDir / currentKey)
+    var bytes = readFile(treeDir / currentKey)
+    # The pointer records the head this run established, and no other: a head the
+    # tree's own current.json carries is never passed through.
+    bytes = withAcceptedHead(bytes, acceptedHeadNow)
     # THE SERVED-TREE GATES, before the served-pointer check reads the ETag the
     # switch compares against: the generation gate and the drop check (see
     # `generationGateFindings`), over the store as this cycle has left it.
@@ -2431,6 +2899,15 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
     # THE CONTAINER SCAN RAN BEFORE THIS RUN WROTE ANYTHING (`assertRunScanned`, from
     # `publishTree` and the one-chain `publishChain`), over every key the run serves.
     let checked = checkServedPointers(store, treeDir, chain)
+    let gen = treeGeneration(treeDir, chain)
+    let written = toHashSet(result.pointersWritten & result.pointersWithdrawn)
+    var replaced: RuleStated = (true, "")
+    if judgedChain:
+      replaced = servedStatesTheRule(store, chain, checked)
+      let findings = switchFindings(store, chain, gen, checked, replaced, written)
+      if findings.len > 0:
+        raise newException(PublishError, "chain '" & chain & "' is not switched: " &
+          findings.join("; "))
     if opts.pointerCas and checked.etag != casEtag:
       raise newException(PublishError, "pointer-cas: " & currentKey & " changed " &
         "after this run read it; another writer flipped the chain. Its content " &
@@ -2479,6 +2956,24 @@ proc publishChainCycle(store: ObjectStore, treeDir, chain: string,
         line.add (if again != nil and again == wrote: "; the withdrawal was written again"
                   else: "; the withdrawal could NOT be written again")
       raced.add line
+    # A POINTER THAT CAME IN BETWEEN THE LISTING AND THE SWITCH, which only a writer
+    # without the chain's lease can add. Asked only where the listing decided, that is over
+    # a generation that did not state the rule. It is no race that a re-run settles: the
+    # generation served from now on states the rule, and a re-run leaves what is in place.
+    if not replaced.states:
+      var late: seq[string]
+      for attempt in 1 .. 3:         # a re-run would not ask again
+        try:
+          late = unwrittenPointers(store, chain, written)
+          break
+        except PublishError as e:
+          if attempt == 3: raced.add "the source pointers could not be listed again (" & e.msg & ")"
+          else: sleep(1000)
+      if late.len > 0:
+        raise newException(PublishError, "chain '" & chain & "' is switched to generation " & gen &
+          ", and something else wrote " & late.named & " meanwhile. A re-run does not undo that: " &
+          "withdraw or remove it while nothing publishes the chain" &
+          (if raced.len > 0: "; and: " & raced.join("; ") else: ""))
     if raced.len > 0:
       raise newException(PublishRaceError, "a concurrent publish changed source " &
         "pointer(s) this publish wrote for chain '" & chain & "' after it switched " &
@@ -2532,14 +3027,25 @@ proc snapshotTree*(treeDir: string): string =
   ## byte for byte into a fresh 0700 directory; any other file (a page, an asset, which
   ## no scan reads) is hard-linked, or copied where a link cannot be made. The caller
   ## removes the directory.
+  ##
+  ## Only regular files are copied. A tree with a pointer, or anything below `src/`, that is
+  ## none is refused, and so is one that cannot be listed whole.
+  var files: seq[string]
+  try:
+    for (path, kind) in everythingBelow(treeDir):
+      if kind == ekFile: files.add path
+      elif path.startsWith("src/") or path in ["src", "d"] or
+           path.extractFilename == "current.json" or
+           (path.startsWith("d/") and path.count('/') == 1):
+        raise newException(PublishError, "the tree cannot be published: " & path &
+          " is not a regular file")
+  except OSError as e:
+    raise newException(PublishError, "the tree cannot be published: it cannot be listed: " & e.msg)
   result = createTempDir("bt-publish-snapshot-", "")
   setFilePermissions(result, {fpUserRead, fpUserWrite, fpUserExec})
-  for p in walkDirRec(treeDir, yieldFilter = {pcFile, pcDir}, relative = true):
+  for p in files:
     let src = treeDir / p
     let dst = result / p
-    if dirExists(src) and not fileExists(src):
-      createDir dst
-      continue
     createDir parentDir(dst)
     if p.endsWith(".ct") or p.endsWith(".json"):
       writeFile(dst, readFile(src))
@@ -2554,10 +3060,14 @@ proc publishChain*(store: ObjectStore, treeDir, chain: string,
   ## snapshot of the tree (`snapshotTree`).
   let treeDir = snapshotTree(treeDir)
   defer: removeDir treeDir
-  let prefetched = assertRunScanned(store, treeDir, @[chain], opts)
+  assertCandidatesStateTheRule(store, treeDir, @[chain])
+  let (prefetched, alarms) = assertRunScanned(store, treeDir, @[chain], opts)
+  assertNoPointerWithoutSwitch(treeDir, @[chain])
   if opts.afterScan != nil: opts.afterScan()
   var done = initHashSet[string]()
-  publishChainCycle(store, treeDir, chain, opts, done, prefetched)
+  for a in alarms: done.incl a.obj   # never uploaded, also when the origin loses it meanwhile
+  result = publishChainCycle(store, treeDir, chain, opts, done, prefetched)
+  for a in alarms: result.sideFilesAlreadyServed.add a.obj & ": " & a.what
 
 # ---------------------------------------------------------------------------
 # The global-pointer guard (§2.2a), and the bug it exists for.
@@ -2735,7 +3245,8 @@ proc publishReport*(results: openArray[PublishResult]): JsonNode =
                   "pointerFlipped": r.pointerFlipped, "haltedBeforePointer": r.haltedBeforePointer,
                   "traceRecordsSuperseded": r.traceRecordsSuperseded,
                   "traceRecordsKept": r.traceRecordsKept,
-                  "traceRecordsUncompared": r.traceRecordsUncompared}
+                  "traceRecordsUncompared": r.traceRecordsUncompared,
+                  "sideFilesAlreadyServed": r.sideFilesAlreadyServed}
   %*{"report": "blocktracer-publish", "version": 1, "chains": chains}
 
 proc publishTree*(store: ObjectStore, treeDir: string,
@@ -2772,14 +3283,22 @@ proc publishTree*(store: ObjectStore, treeDir: string,
   else:
     assertRegistryKeepsKnownChains(store, treeDir)
   assertEveryObjectIsClaimed(treeDir)
+  assertCandidatesStateTheRule(store, treeDir, chains)
+  # After the scan, whose refusal comes first, and before anything it lets happen.
+  var opts = opts
+  let onceScanned = opts.afterScan
+  opts.afterScan = proc () =
+    assertNoPointerWithoutSwitch(treeDir, chains)
+    if onceScanned != nil: onceScanned()
   # THE CONTAINER SCAN, ONCE, OVER EVERY KEY THIS RUN SERVES, BEFORE ANY WRITE: no
   # lease, upload, pointer, registry merge or withdrawal precedes it (SEC-962). It used
   # to run inside each chain's cycle just before its switch, so a chain whose tree has
   # no `current.json`, a `haltBeforePointer` run and every site-level object an earlier
   # cycle settled went up unscanned.
-  let prefetched = assertRunScanned(store, treeDir, chains, opts)
+  let (prefetched, alarms) = assertRunScanned(store, treeDir, chains, opts)
   if opts.afterScan != nil: opts.afterScan()
   var done = initHashSet[string]()
+  for a in alarms: done.incl a.obj   # never uploaded, also when the origin loses it meanwhile
   for chain in chains:
     if opts.takeLease and not acquireLease(store, chain, opts.writer):
       raise newException(PublishError,
@@ -2788,6 +3307,9 @@ proc publishTree*(store: ObjectStore, treeDir: string,
       let t0 = epochTime()
       if opts.progress: stderr.writeLine "chain ", chain, ": publishing"
       result.add publishChainCycle(store, treeDir, chain, opts, done, prefetched)
+      # The run's, not one chain's: the first chain's result carries them.
+      if result.len == 1:
+        for a in alarms: result[0].sideFilesAlreadyServed.add a.obj & ": " & a.what
       if opts.progress:
         stderr.writeLine "chain ", chain, ": done in ", formatFloat(epochTime() - t0,
           ffDecimal, 1), " s — ", result[^1].contentUploaded.len, " uploaded, ",

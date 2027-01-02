@@ -81,8 +81,12 @@ func documentText*(d: SourceDocument): string =
   for ln in d.lines: parts.add ln.text
   parts.join("\n")
 
-proc encodeSourceIsland*(p: EditorPane): string =
+proc encodeSourceIsland*(p: EditorPane;
+                         frameGate = LiveFrameGate(gated: true)): string =
   ## The island's JSON, written through `contract/entrypage.escapeIsland`.
+  ##
+  ## A caller that states no `frameGate` writes one that shows no live row's name:
+  ## a forgotten decision is read as the strict one.
   ##
   ## The island is served inside a `<script type="application/json">`, whose
   ## content model is raw text with exactly one terminator — a literal `</script`
@@ -169,6 +173,10 @@ proc encodeSourceIsland*(p: EditorPane): string =
     "valuesNote": p.valuesNote,
     "activeIndex": p.activeIndex,
     "documents": docs,
+    # WHICH CALL-TRACE ROWS THE ENGINE MAY NAME. The live call trace is read from
+    # the container, which names every frame, so the source-display decision the
+    # served call trace was put through travels here (`live_frame_gate`).
+    "frameGate": frameGate.toJson,
   }
   escapeIsland($payload)
 
@@ -440,3 +448,29 @@ proc islandAvailability*(raw: string): SourceAvailabilityView =
     return srcAbsent
   if payload.kind != JObject: return srcAbsent
   availabilityFromWire(payload{"availability"}.getStr(""))
+
+proc islandFrameGate*(raw: string): LiveFrameGate =
+  ## The call-trace gate the island carries. An island that is absent, does not
+  ## parse or carries no gate shows no live row's name, file or line
+  ## (`liveFrameGateFromJson`).
+  if raw.len == 0: return liveFrameGateFromJson(nil)
+  let doc =
+    try: parseJson(raw)
+    except CatchableError: nil
+  if doc == nil or doc.kind != JObject: return liveFrameGateFromJson(nil)
+  liveFrameGateFromJson(doc{"frameGate"})
+
+proc islandSourcePaths*(raw: string): seq[string] =
+  ## The paths of the source documents the island publishes, without the
+  ## instruction listing. The page publishes source only for a class it shows,
+  ## so these are the files a stop may be named in (`session_project.stopQuery`).
+  ## An island that does not parse publishes none.
+  let doc =
+    try: parseJson(raw)
+    except CatchableError: nil
+  if doc == nil or doc.kind != JObject: return
+  let docs = doc{"documents"}
+  if docs == nil or docs.kind != JArray: return
+  for d in docs:
+    let path = d{"path"}.getStr("")
+    if path.len > 0 and path != ListingPath and path notin result: result.add path

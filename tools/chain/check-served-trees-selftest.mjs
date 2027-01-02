@@ -26,13 +26,14 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, writeFileSync } from 'node:fs';
+import { chmodSync, cpSync, existsSync, mkdirSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gunzipSync } from 'node:zlib';
 import { main, resolveHelper, generationsReadBy, SOURCE_DECISION_RULE, treeIdentity } from './check-served-trees.mjs';
 import { main as listWithheld } from './list-withheld-served-objects.mjs';
+import { DEFAULT_FOLD_RULES } from './fold_rules.mjs';
 
 const HERE = dirname(fileURLToPath(import.meta.url));
 const REPO = resolve(HERE, '..', '..');
@@ -46,7 +47,20 @@ const ALLOWLIST = join(HERE, 'private-path-allowlist.json');
 // the committed ones.
 const DATA_ARGS = ['--private-path-patterns', PATTERNS, '--private-path-allowlist', ALLOWLIST];
 let n = 0;
-const ok = (cond, what, detail = '') => { if (!cond && detail) console.log(detail); assert.ok(cond, what); n += 1; console.log(`  ok      ${what}`); };
+// SERVED_TREES_SELFTEST_COLLECT=1: a red check is noted and the run goes on, so that one run shows
+// every one of them. The run still ends red. Without it the first red check ends the run.
+const COLLECT = process.env.SERVED_TREES_SELFTEST_COLLECT === '1';
+const reds = [];
+let listed = false;
+const listReds = () => { if (!COLLECT || listed) return; listed = true; console.log(`${reds.length} red`); for (const w of reds) console.log(`  RED     ${w}`); };
+process.on('exit', listReds);
+const ok = (cond, what, detail = '') => {
+  if (!cond && detail) console.log(detail);
+  if (!COLLECT) assert.ok(cond, what);
+  n += 1;
+  if (!cond) reds.push(what);
+  console.log(`  ${cond ? 'ok ' : 'RED'}     ${what}`);
+};
 
 // ── The pinned library's writer, built once ───────────────────────────────────
 function buildFixtureWriter() {
@@ -116,7 +130,9 @@ function admit(dir, cls = CLS, extra = {}) {
   const bytes = `${JSON.stringify({ codeHash: cls,
     provider: `npm:${RELEASE.name}@${RELEASE.version}`,
     debug: { binding: 'pinned-package', pin: { name: RELEASE.name, version: RELEASE.version,
-      integrity: RELEASE.integrity }, ...extra } }, null, 1)}\n`;
+      integrity: RELEASE.integrity }, ...extra },
+    // Every producer writes `sources`; this path and text occur in no recording here.
+    sources: { '/contracts/admitted/src/lib.nr': { content: 'fn of_the_admitted_bundle() {}' } } }, null, 1)}\n`;
   const id = createHash('sha1').update(bytes).digest('hex');
   put(dir, `src/${CHAIN}/${cls}/current.json`,
     { chain: CHAIN, codeHash: cls, sourceBundleId: `sha1:${id}`, bundle: `src/${CHAIN}/${cls}/${id}.json` });
@@ -190,8 +206,9 @@ function scenario(build) {
   const origin = join(root, 'origin');
   for (const d of [site, live, origin]) mkdirSync(d, { recursive: true });
   registry(site);
-  build({ site, live, origin });
-  return { site, live, origin };
+  const t = { site, live, origin };
+  build(t);   // an arm may point two of them at one folder
+  return t;
 }
 async function run({ site, live, origin }, extra = [], opts = {}) {
   const lines = [];
@@ -239,6 +256,42 @@ console.log('the served generation: marked, rebuilt, or the deploy fails');
     servedMarked(t); generation(t.origin, '1', { marker: false }); generation(t.origin, '2', { reads: ['1'] });
   })), 'which reads generation 1'),
      'a marked delta that reads an unmarked base generation fails');
+  // The same two over a generation this upload rebuilds, and what an earlier upload of the
+  // same generation left at the origin: that is kept, so it is what a reader gets.
+  const over = (build) => run(scenario((t) => { servedMarked(t); generation(t.origin, '1', { marker: false }); build(t); }));
+  const mixed = await over((t) => generation(t.site, '2', { reads: ['1'] }));
+  ok(failsWith(mixed, 'this upload builds generation 2') && mixed.text.includes('which reads generation 1,'),
+     'a rebuilt generation that states the marker and reads an unmarked one fails');
+  const leftAt = (f, opts) => over((t) => {
+    generation(t.site, '2');
+    const other = join(t.site, '..', 'other');
+    generation(other, '2', opts);
+    put(t.origin, `d/${CHAIN}/g/2/${f}`, readFileSync(join(other, `d/${CHAIN}/g/2/${f}`), 'utf8'));
+  });
+  ok(failsWith(await leftAt('summary.json', { marker: false }), 'the origin serves generation 2 of'),
+     'a rebuilt generation whose unmarked summary the origin holds already fails');
+  const oldRoot = await leftAt('root.json', { reads: ['1'] });
+  ok(failsWith(oldRoot, 'the origin serves generation 2 of') && oldRoot.text.includes('which reads generation 1,'),
+     'a rebuilt generation whose root the origin holds already, reading an unmarked one, fails');
+  const rescued = await over((t) => { generation(t.site, '2', { marker: false }); generation(t.origin, '2'); put(t.origin, `d/${CHAIN}/current.json`, { chain: CHAIN, generation: '1' }); });
+  ok(failsWith(rescued, 'this upload builds generation 2 of') && !rescued.text.includes('the origin serves generation 2 of'),
+     'a marked generation the origin holds does not speak for an unmarked upload of it');
+  ok(failsWith(await over((t) => { generation(t.site, '2'); rmSync(join(t.site, `d/${CHAIN}/g/2/summary.json`)); }),
+    `d/${CHAIN}/g/2/summary.json cannot be read`),
+     'a rebuilt generation that comes without its summary fails');
+  // Only the root comes with the upload; the origin holds the generation whole, and clean.
+  ok(failsWith(await over((t) => {
+    generation(t.origin, '2');
+    put(t.origin, `d/${CHAIN}/current.json`, { chain: CHAIN, generation: '1' });
+    generation(t.site, '2', { reads: ['1'] });
+    rmSync(join(t.site, `d/${CHAIN}/g/2/summary.json`));
+  }), 'this upload builds generation 2 of'),
+     'an upload that carries only the root of a generation is judged by that root');
+  ok(failsWith(await over((t) => { generation(t.site, '2'); put(t.site, `d/${CHAIN}/g/2/root.json`, {}); }), 'has no maps'),
+     'a root without maps fails: what it reads is not known');
+  const same = await leftAt('root.json', {});
+  ok(same.code === 0 && same.text.includes('rebuilt by this upload'),
+     'CONTROL: a rebuilt generation whose own root the origin holds already passes');
   const throwing = async () => { throw new Error('connection refused'); };
   ok(failsWith(await run(scenario((t) => servedMarked(t)), [],
     { originUrl: 'https://origin.invalid', fetchImpl: throwing }), 'is unreachable'),
@@ -901,6 +954,22 @@ console.log('the withheld-objects lister names exactly what the check fails on, 
   ok(own.code === 1 && Object.keys(own.doc.listed).length === 0
      && own.doc.uncovered.some((f) => /the upload itself carries/.test(f.why)),
      'a trace directory the upload itself carries is never listed');
+  // What the check only names, because the origin serves it already, is listed too, apart.
+  const alarmed = () => scenario((t) => {
+    servedMarked(t);
+    for (const d of [t.live, t.origin]) generation(d, '1', { withheld: 'executed-class-unpinned' });
+    put(t.live, `${TRACE}/instructions.json`, { path: OWN, file: 'src/x.nr' });
+  });
+  const al = listed(alarmed(), [TX]);
+  ok(al.code === 0 && Object.keys(al.doc.listed).length === 0 && al.doc.otherAlarms.length === 0
+     && al.doc.alarms[TX]?.length === 1 && al.doc.alarms[TX][0].dir === TRACE
+     && al.doc.alarms[TX][0].keys.includes(`${TRACE}/instructions.json`)
+     && al.doc.alarms[TX][0].alarms.some((f) => f.startsWith(`[withheld-trace] ${TRACE}/instructions.json: `)),
+     'a withheld transaction\'s trace with nothing but an alarm: its directory and keys are listed as alarms');
+  const alOther = listed(alarmed(), [other]);
+  ok(alOther.code === 0 && Object.keys(alOther.doc.alarms).length === 0 && alOther.doc.otherAlarms.length === 1
+     && /not one of the named transactions/.test(alOther.doc.otherAlarms[0].why),
+     'an alarm of a transaction not named is said apart, and the run still passes');
   // MUTATION: a copy of the lister without the exclusion lists the upload's own directory,
   // which the arm above refuses, so the arm bites.
   const lister = readFileSync(join(HERE, 'list-withheld-served-objects.mjs'), 'utf8');
@@ -1092,6 +1161,7 @@ const passes = async (what, build, check = () => true) => {
 const excusedOf = (r) => Number((/(\d+) upstream path finding\(s\) excused/.exec(r.text) ?? [0, -1])[1]);
 const HS = 'src/blocktracer_served_trees.nim';
 const STR = 'src/blocktracer/verify/served_trace_rules.nim';
+const SD = 'src/blocktracer/chain/source_display.nim';
 const SFR = 'src/blocktracer/verify/served_facts_rules.nim';
 const CS = 'src/blocktracer/verify/container_scan.nim';
 const UP = 'src/blocktracer/verify/upstream_paths.nim';
@@ -1376,8 +1446,8 @@ await passes('a contract absent from artifacts[] with positioned: 0', upServed({
 }
 const UP_MUTANTS = [
   { name: 'the allow-list applied everywhere, not only in the path table',
-    edits: [[CS, '    for t in texts:\n      let shape = privatePathShape(t.text, patterns)',
-      '    for t in texts:\n      let shape = (if allow.allowEntryFor(t.text).len > 0: "" else: privatePathShape(t.text, patterns))']],
+    edits: [[CS, '    for t in texts:\n      let shape = memo.shapeOf(t.text, patterns)',
+      '    for t in texts:\n      let shape = (if allow.allowEntryFor(t.text).len > 0: "" else: memo.shapeOf(t.text, patterns))']],
     arms: ['an upstream path in a value', 'an upstream path in a call argument'] },
   { name: 'prefix matching restored',
     edits: [[UP, '    if text in e.paths: result.add e.name',
@@ -1815,6 +1885,497 @@ await mutantLoses({ name: 'the served txstate not consulted by the excuses', edi
   '    if true: return ""\n    "transaction " & tx & " is withheld']],
 arms: WITHHELD_TX_ARMS.map((a) => a.name) }, WITHHELD_TX_ARMS);
 
+// ── The side files of a trace: position stream, call trace, instruction listing ──
+// Judged for every transaction: no private path outside the recorder's source-path members;
+// nothing in source for a transaction the served txstate withholds; and nothing from the
+// debug information of a class only its pointer withholds. The container of each arm carries
+// no debug data, so the object beside it is the only finding. The publisher runs the same
+// arms further down.
+console.log('the side files of a trace are judged by the same rules (SEC-962)');
+const SIDE_HOST = '/home/example-user/project/src/x.nr';
+const SIDE_SRC = '/contracts/foo/src/main.nr';
+const sideBuild = ({ txWithheld = null, classWithheld = false, edges, facts = null, files = {} } = {}) => (t) => {
+  generation(t.live, '1');
+  txObject(t.live, edges);
+  if (facts) put(t.live, `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`, facts);
+  if (classWithheld) withdraw(t.live); else admit(t.live);
+  generation(t.site, '2', { withheld: txWithheld });
+  trace(t.site, bytecodeOnly);
+  for (const [f, body] of Object.entries(files)) put(t.site, `${TRACE}/${f}`, body);
+};
+const sideFrame = (over = {}) => ({ name: 'enqueued-call-0', depth: 1, step: 0, endStep: 3, contractAddress: A,
+  path: null, line: null, args: [], ...over });
+const sideFull = (over = {}) => sideFrame({ foldedBy: null, foldWhy: null, hiddenDescendants: 0, hiddenSteps: 0, ...over });
+const sideSteps = (over = {}) => ({ steps: 3, positioned: 2, pathId: [null, 0, 0], line: [null, 5, 6],
+  column: [null, null, null], paths: [SIDE_SRC], ...over });
+const B2D = 'executed-class-unpinned';
+const SIDE_B = `0x${hex('address-b')}`;        // a contract whose class nothing states
+const SIDE_FACTS = { chain: CHAIN, codeEdges: [{ address: A, codeHash: CLS }], native: { replay: { sourceWithheld: B2D,
+  artifacts: [{ address: A, contractClassId: CLS, bindingRefusal: B2D }] } } };
+const FOREIGN = 'member(s) that its writers do not write, or not with this type: ';
+const SIDE = Object.fromEntries([
+  ['a host path among a position stream\'s paths', { files: { 'positions.json': sideSteps({ paths: [SIDE_HOST] }) } },
+    `[private-path] ${TRACE}/positions.json: 1 private-path-shaped text(s) (first: pattern home-linux)`],
+  ['a host path in a call frame', { files: { 'calltrace.json': { frame: [sideFrame({ path: SIDE_HOST })] } } },
+    `[private-path] ${TRACE}/calltrace.json: 1 private-path-shaped text(s)`],
+  ['a host path in an instruction listing', { files: { 'instructions.json': { path: OWN, note: SIDE_HOST } } },
+    `[private-path] ${TRACE}/instructions.json: 1 private-path-shaped text(s)`],
+  ['a host path as a member\'s name', { files: { 'positions.json': { [SIDE_HOST]: 1 } } },
+    `[private-path] ${TRACE}/positions.json: 1 private-path-shaped text(s)`],
+  ['a call trace that does not parse', { files: { 'calltrace.json': '{"frame": [' } },
+    `[private-path] ${TRACE}/calltrace.json: does not parse as JSON`],
+  ['a listing naming a source file, for a withheld transaction', { txWithheld: B2D, files: { 'instructions.json': { path: OWN, file: 'src/x.nr' } } },
+    `this listing holds 1 ${FOREIGN}file`],
+  ['a listing under another path, for a withheld transaction', { txWithheld: B2D, files: { 'instructions.json': { path: SIDE_SRC } } },
+    'this listing names a path other than the transaction\'s own instruction path'],
+  ['a call trace that is no object, for a withheld transaction', { txWithheld: B2D, files: { 'calltrace.json': '[1]' } },
+    'this file does not parse as a JSON object'],
+  ['a call frame of a class only its pointer withholds', { classWithheld: true, files: { 'calltrace.json': { frame: [sideFrame({ name: 'Foo::bar', path: SIDE_SRC, line: 5 })] } } },
+    `[withheld-class] ${TRACE}/calltrace.json: 1 call frame(s) carry debug information`],
+  ['positioned steps of a class only its pointer withholds', { classWithheld: true, files: { 'calltrace.json': { frame: [sideFrame()] }, 'positions.json': sideSteps() } },
+    `[withheld-class] ${TRACE}/positions.json: 2 step(s) of a class`],
+  ['a listing naming a source file, for a class only its pointer withholds', { classWithheld: true, files: { 'instructions.json': { path: OWN, file: 'src/x.nr' } } },
+    `[withheld-class] ${TRACE}/instructions.json: a class of this transaction is not shown in source by the current decision and this listing holds 1 ${FOREIGN}file`],
+  ['source lines beside steps that name no path, for such a class', { classWithheld: true, files: { 'calltrace.json': { frame: [sideFrame()] }, 'positions.json': sideSteps({ positioned: 0, pathId: [null, null, null], paths: [] }) } },
+    `[withheld-class] ${TRACE}/positions.json: 2 step(s) of a class`],
+  ['a source path that no step uses, for such a class', { classWithheld: true, files: { 'calltrace.json': { frame: [sideFrame()] }, 'positions.json': sideSteps({ positioned: 0, pathId: [null, null, null], line: [null, null, null] }) } },
+    'this stream names 1 path(s) that no step of a shown class uses'],
+  ['source text in a call frame, for a withheld transaction', { txWithheld: B2D, files: { 'calltrace.json': { frame: [sideFrame({ sourceText: 'fn main() {}' })] } } },
+    `this call trace holds 1 ${FOREIGN}frame.sourceText`],
+  ['a named call frame of a transaction whose facts state no class', { edges: [], files: { 'calltrace.json': { frame: [sideFrame({ name: 'Foo::bar', path: SIDE_SRC, line: 5 })] } } },
+    `[withheld-class] ${TRACE}/calltrace.json: 1 call frame(s) carry debug information`],
+  ['a file of no known kind beside a good trace', { files: { 'notes.json': { a: 1 } } },
+    `[trace-file] ${TRACE}/notes.json: is of no kind that a trace directory may serve`],
+  ['a file with a known name in a folder below the trace', { files: { 'sub/positions.json': { positioned: 0, paths: [] } } },
+    `[trace-file] ${TRACE}/sub/positions.json: is of no kind that a trace directory may serve`],
+  ['a host path in the manifest', { files: { 'manifest.json': { schema: 1, chain: CHAIN, tx: TX, sourceBundles: {}, container: { file: 'trace.ct' }, note: SIDE_HOST } } },
+    `[private-path] ${TRACE}/manifest.json: 1 private-path-shaped text(s)`],
+  // 18: members no writer of the file writes, or with another type.
+  ['function names in a listing, for a withheld transaction', { txWithheld: B2D, files: { 'instructions.json': { path: OWN, function: ['Foo::secret'] } } },
+    `this listing holds 1 ${FOREIGN}function`],
+  ['a text where a listing holds a number, for a withheld transaction', { txWithheld: B2D, files: { 'instructions.json': { path: OWN, steps: 'let k = 1;' } } },
+    `this listing holds 1 ${FOREIGN}steps`],
+  ['a function name in another member of a frame, for a withheld transaction', { txWithheld: B2D, files: { 'calltrace.json': { frame: [sideFrame({ function: 'Foo::secret' })] } } },
+    `this call trace holds 1 ${FOREIGN}frame.function`],
+  ['a list for a frame\'s name and an object for its arguments, for a withheld transaction', { txWithheld: B2D, files: { 'calltrace.json': { frame: [sideFrame({ name: ['Foo::secret'], args: { k: '7' } })] } } },
+    `this call trace holds 2 ${FOREIGN}frame.name, frame.args`],
+  ['the fold marks of a frame, for a withheld transaction', { txWithheld: B2D, files: { 'calltrace.json': { frame: [sideFrame({ foldedBy: 'noir-stdlib', foldWhy: 'x', hiddenSteps: 2 })] } } },
+    `this call trace holds 3 ${FOREIGN}frame.foldedBy, frame.foldWhy, frame.hiddenSteps`],
+  ['function names in a position stream, for a class only its pointer withholds', { classWithheld: true, files: { 'positions.json': sideSteps({ positioned: 0, pathId: [null, null, null], line: [null, null, null], paths: [], functions: ['Foo::secret'] }) } },
+    `this stream holds 1 ${FOREIGN}functions`],
+  ['function names in a listing, for a transaction whose facts withhold source', { classWithheld: true, facts: SIDE_FACTS, files: { 'instructions.json': { path: OWN, function: ['Foo::secret'] } } },
+    `[executed-class] ${TRACE}/instructions.json: the facts of this transaction withhold its source`],
+  // 25: a contract whose class nothing states, beside a shown class.
+  ['a named frame of a contract stated without its class', { edges: [{ address: A, codeHash: CLS }, { address: SIDE_B, codeHash: '' }], files: { 'calltrace.json': { frame: [sideFrame(), sideFrame({ contractAddress: SIDE_B, name: 'Secret::f', path: SIDE_SRC, line: 5 })] } } },
+    `[withheld-class] ${TRACE}/calltrace.json: 1 call frame(s) carry debug information`],
+  ['a named frame at an address the facts do not state', { files: { 'calltrace.json': { frame: [sideFrame(), sideFrame({ contractAddress: SIDE_B, name: 'Secret::f', path: SIDE_SRC, line: 5 })] } } },
+    `[withheld-class] ${TRACE}/calltrace.json: 1 call frame(s) carry debug information`],
+  // 27: files that are not plain JSON.
+  ['a host path in a comment', { files: { 'positions.json': `{"steps": 3, "paths": [] /* ${SIDE_HOST} */}` } },
+    `[private-path] ${TRACE}/positions.json: its stored bytes hold a private-path-shaped text (pattern home-linux)`],
+  ['source text in a comment, for a withheld transaction', { txWithheld: B2D, files: { 'instructions.json': `{"path": "${OWN}"} // let k = 7;` } },
+    `[private-path] ${TRACE}/instructions.json: holds a comment, which a plain JSON file does not`],
+  ['a member given twice, the first under an escaped name', { files: { 'positions.json': `{"p\\u0061ths": ["${SIDE_SRC}"], "steps": 3, "paths": []}` } },
+    `[private-path] ${TRACE}/positions.json: holds a member given twice`],
+  ['text after a zero byte', { files: { 'instructions.json': `{"path": "${OWN}"}\u0000 let k = 7;` } },
+    `[private-path] ${TRACE}/instructions.json: holds a zero byte`],
+].map(([name, over, needle]) => [name, { name, over, needle, build: sideBuild(over) }]));
+const SIDE_ARMS = Object.values(SIDE);
+await arms(SIDE_ARMS);
+// A deploy that is its own origin checks the site against itself: nothing is served yet.
+const ownOrigin = (build) => (t) => {
+  build(t);
+  cpSync(t.live, t.site, { recursive: true, force: false });
+  t.live = t.site;
+  t.origin = t.site;
+};
+const OWN_ARMS = [0, 15].map((i) => ({ ...SIDE_ARMS[i], name: `${SIDE_ARMS[i].name}, the site checked against itself`,
+  build: ownOrigin(SIDE_ARMS[i].build) }));
+await arms(OWN_ARMS);
+await passes('a clean site checked against itself', ownOrigin(sideBuild()));
+{
+  // The mutant still names them, as alarms, and passes the site.
+  const bin = buildMutant('a site checked against itself taken for served', [[HS, '    let kept = not ownOrigin and live.len > 0', '    let kept = live.len > 0']]);
+  for (const a of OWN_ARMS) {
+    const r = await run(scenario(a.build), [], { helper: bin, cache: join(WORK, 'cache-mutant') });
+    ok(r.code === 0 && r.text.includes('ALARM'), `mutation "a site checked against itself taken for served": ${a.name}: it passes (the arm goes red)`, r.text);
+  }
+}
+const SIDE_CLEAN = [
+  ['an admitted class with frames and positions in its source', { files: { 'calltrace.json': { frame: [sideFrame({ name: 'Foo::bar', path: SIDE_SRC, line: 5 })] }, 'positions.json': sideSteps(), 'instructions.json': { path: OWN } } }],
+  ['a withheld transaction with its own listing and the recorder\'s frames', { txWithheld: B2D, files: { 'calltrace.json': { frame: [sideFrame()] }, 'instructions.json': { path: OWN } } }],
+  ['a class withheld by its pointer, with the recorder\'s frames and no position', { classWithheld: true, files: { 'calltrace.json': { frame: [sideFrame()] }, 'positions.json': sideSteps({ positioned: 0, pathId: [null, null, null], line: [null, null, null], paths: [] }) } }],
+  // Every member the writers write: `derive-instructions.mjs`, `derive-calltrace.mjs` with
+  // the fold rules it uses today, `calltrace_frames.mjs` (`strip`), and the ingest.
+  ['a withheld transaction with every member its writers write', { txWithheld: B2D, files: {
+    'instructions.json': { schema: 'avm-instructions/2', tx: TX, isa: 'aztec-avm', path: OWN, steps: 3, counters: 2, pc: [0, 5, -1], op: [1, 2, 3], l2: null, ctx: [1, 1, 1] },
+    'calltrace.json': { schema: 'avm-call-frames/3', tx: TX, callsOpened: 1, frames: 2, steps: 3,
+      foldRules: DEFAULT_FOLD_RULES.map((r) => ({ id: r.id, why: r.why })), foldedFrames: 0, foldedSteps: 0, measuredPostHoc: false,
+      measuredBy: 'tools/chain/derive-calltrace.mjs (read from the container)', readWithAcceptShiftedGlobalIndex: true,
+      frame: [sideFull({ name: '<toplevel>', depth: 0, contractAddress: null, endStep: null }), sideFull({ name: '<internal call>' })] } } }],
+  ['a class withheld by its pointer, with the stream the ingest writes', { classWithheld: true, files: { 'calltrace.json': { frame: [sideFull()] },
+    'positions.json': { schema: 'avm-source-positions/1', tx: TX, steps: 3, positioned: 0, artifactRung: 1, measuredPostHoc: true,
+      measuredAt: '2026-12-20T10:11:12.345Z', paths: [], pathId: [null, null, null], line: [null, null, null], column: [null, null, null] } } }],
+  ['a shown class beside a contract without one, whose frame the ingest stripped', { edges: [{ address: A, codeHash: CLS }, { address: SIDE_B, codeHash: '' }],
+    files: { 'instructions.json': { path: OWN }, 'positions.json': sideSteps(),
+      'calltrace.json': { frame: [sideFrame({ name: 'Foo::bar', path: SIDE_SRC, line: 5 }), sideFull({ name: '<internal call>', step: 3, endStep: 3, contractAddress: SIDE_B })] } } }],
+  ['a listing with a further member, where every class is shown', { files: { 'instructions.json': { path: OWN, function: ['Foo::bar'] } } }],
+];
+for (const [what, over] of SIDE_CLEAN) await passes(what, sideBuild(over));
+// A listed upstream path is excused beside a container as it is inside one: as a stream's
+// path or a frame's, in a transaction whose facts resolve its class, and nowhere else.
+const upBeside = (f, body, over = {}) => (t) => {
+  upServed(over)(t);
+  const held = [t.site, t.live, t.origin].filter((d) => existsSync(join(d, TRACE, 'manifest.json')));
+  assert.ok(held.length > 0, 'the upstream fixture holds the trace');
+  for (const d of held) put(d, `${TRACE}/${f}`, body);
+};
+const upAlone = excusedOf(await run(scenario(upServed())));   // what the container alone has excused
+assert.ok(upAlone > 0, 'the upstream fixture has paths excused in its container');
+await passes('a listed upstream path as a stream\'s path', upBeside('positions.json', { positioned: 0, paths: [UP_A] }), (r) => excusedOf(r) === upAlone + 1);
+await passes('a listed upstream path as a frame\'s path', upBeside('calltrace.json', { frame: [sideFrame({ contractAddress: P_ADDR, path: UP_A, line: 3 })] }), (r) => excusedOf(r) === upAlone + 1);
+// The same trace as a NEW one: the site brings it, and the served tree does not have it.
+const upNew = (f, body, over = {}) => (t) => {
+  upServed(over)(t);
+  generation(t.site, '2');
+  cpSync(join(t.live, TRACE), join(t.site, TRACE), { recursive: true });
+  rmSync(join(t.live, TRACE), { recursive: true });
+  put(t.site, `${TRACE}/${f}`, body);
+};
+// The container holds no listed path here, so the object beside it is the only finding.
+const UP_BARE = upSpec({ paths: [{ path: OWN }],
+  body: [{ call: 0 }, { step: 0, line: 1 }, { call: 1, address: P_ADDR }, { step: 0, line: 2 }, { return: true }, { return: true }] });
+const SIDE_UP = [
+  ['a listed upstream path in another member', { positioned: 0, paths: [], note: UP_A }, { spec: UP_BARE },
+    `[private-path] ${TRACE}/positions.json: 1 private-path-shaped text(s)`],
+  ['a listed upstream path the facts do not resolve', { positioned: 0, paths: [UP_A] },
+    { spec: UP_BARE, facts: upFacts({ artifacts: [{ address: P_ADDR, contractClassId: P_CLS, resolved: false, origin: null }] }) },
+    `[private-path] ${TRACE}/positions.json: 1 allow-listed upstream path(s) (first: pattern`],
+];
+const SIDE_UP_ARMS = SIDE_UP.map(([name, body, over, needle]) => ({ name, build: upNew('positions.json', body, over), needle }));
+await arms(SIDE_UP_ARMS);
+// The same file in the served tree already: named, and not refused, when the site does not
+// carry the trace and when it brings it with the same bytes. With other bytes it is a new file.
+const alarmLines = (r) => r.text.split('\n').filter((l) => l.includes('ALARM')).join('\n');
+const otherLines = (r) => r.text.split('\n').filter((l) => !l.includes('ALARM')).join('\n');
+const isAlarm = (r, needle) => r.code === 0 && alarmLines(r).includes(needle) && !otherLines(r).includes(needle);
+const isRefused = (r, needle) => r.code === 1 && otherLines(r).includes(needle) && !alarmLines(r).includes(needle);
+// The site brings the trace again; `body`, when given, is its own copy of `f`.
+const broughtAgain = (build, f = null, body = null) => (t) => {
+  build(t);
+  if (!existsSync(join(t.site, 'd'))) generation(t.site, '2');
+  cpSync(join(t.live, TRACE), join(t.site, TRACE), { recursive: true });
+  if (f) put(t.site, `${TRACE}/${f}`, body);
+};
+const SIDE_UP_SERVED = SIDE_UP.flatMap(([name, body, over, needle]) => [
+  { name: `${name}, served and not in the site`, build: upBeside('positions.json', body, over), needle },
+  { name: `${name}, served and in the site with the same bytes`, build: broughtAgain(upBeside('positions.json', body, over)), needle },
+]);
+// The first is one of the files the unchanged-trace rule compares; the second is a name that
+// rule does not compare, so its own finding is the only one.
+const SIDE_CHANGED = [
+  { name: 'a listed upstream path in another member, served with other bytes', needle: SIDE_UP[0][3],
+    build: broughtAgain(upBeside('positions.json', { positioned: 0, paths: [], note: UP_A, more: 1 }, SIDE_UP[0][2]), 'positions.json', SIDE_UP[0][1]) },
+  { name: 'a file of no known kind, served with other bytes', needle: `[trace-file] ${TRACE}/notes.json: `,
+    build: broughtAgain(upBeside('notes.json', { a: 1 }, { spec: UP_BARE }), 'notes.json', { a: 2 }) },
+];
+for (const a of SIDE_UP_SERVED) {
+  const r = await run(scenario(a.build));
+  ok(isAlarm(r, a.needle), `${a.name}: named as an alarm, and the check passes`, r.text);
+}
+for (const a of SIDE_CHANGED) {
+  const r = await run(scenario(a.build));
+  ok(isRefused(r, a.needle), `${a.name}: refused, and no alarm`, r.text);
+}
+const inAlarm = (r, a) => alarmLines(r).includes(a.needle) && !otherLines(r).includes(a.needle);
+for (const [name, edit, list, red] of [
+  ['what is already served is refused', [HS, '    if kept: alreadyServed.add', '    if false: alreadyServed.add'], SIDE_UP_SERVED, (r, a) => isRefused(r, a.needle)],
+  ['a new file taken for a served one', [HS, '    if kept: alreadyServed.add', '    if true: alreadyServed.add'], SIDE_UP_ARMS, (r, a) => isAlarm(r, a.needle)],
+  ['a changed file taken for a served one', [HS, '(try: readFile(site / obj) == readFile(live / obj) except CatchableError: false)', 'true'], SIDE_CHANGED, inAlarm],
+]) {
+  const bin = buildMutant(name, [edit]);
+  for (const a of list) {
+    const r = await run(scenario(a.build), [], { helper: bin, cache: join(WORK, 'cache-mutant') });
+    ok(red(r, a), `mutation "${name}": ${a.name}: the other answer (the arm goes red)`, r.text);
+  }
+  ok(sourcesDigest() === SOURCES_DIGEST, `mutation "${name}": the sources and data files are unchanged (sha256)`);
+}
+// ── A WITHHELD CLASS'S SOURCE BUNDLES CAN BE READ ────────────────────────────
+// Its bundles say what a recording may not show, so one that cannot be read, or carries no
+// sources, is refused by its name, in the site and in the served tree. A class without any
+// bundle is the ordinary withheld class, and a shown class's bundles are not asked here.
+const KEPT_BUNDLE = `src/${CHAIN}/${CLS}/${hex('kept-bundle', 40)}.json`;
+const KEPT_TEXT = 'let only_in_the_kept_bundle = 1;';
+const WHOLE_BUNDLE = JSON.stringify({ codeHash: CLS, sources: { '/contracts/kept/src/main.nr': { content: `fn kept() {\n    ${KEPT_TEXT}\n}\n` } } });
+const BUNDLE_WHY = 'this source bundle of a withheld class ';
+const BUNDLE_FORMS = [
+  ['cut off', WHOLE_BUNDLE.slice(0, -4), 'is not JSON'],
+  ['not JSON', `${KEPT_TEXT}\n`, 'is not JSON'],
+  ['without sources', JSON.stringify({ codeHash: CLS, note: KEPT_TEXT }), 'states no `sources`'],
+  ['with a list for its sources', JSON.stringify({ codeHash: CLS, sources: [KEPT_TEXT] }), 'states no `sources`'],
+  ['with empty sources', JSON.stringify({ codeHash: CLS, sources: {} }), 'names no file in its `sources`'],
+  ['with a file that has no text', JSON.stringify({ codeHash: CLS, sources: { '/a.nr': { content: KEPT_TEXT }, '/b.nr': {} } }), 'carries no text for 1 file(s) of its `sources`'],
+  ['with blank files only', JSON.stringify({ codeHash: CLS, sources: { '/a.nr': { content: ' \n' } } }), 'carries no text in its `sources`'],
+];
+const withBundles = (put_, over = { classWithheld: true }) => (t) => { sideBuild(over)(t); put_(t); };
+const BUNDLE_ARMS = BUNDLE_FORMS.flatMap(([what, bytes, why]) => [['site', 'the site\'s copy'], ['live', 'the served copy']].map(([where, copy]) => ({
+  name: `a withheld class's bundle ${what}, ${copy}`, build: withBundles((t) => put(t[where], KEPT_BUNDLE, bytes)), obj: KEPT_BUNDLE, why,
+  needle: `[source-bundle] ${KEPT_BUNDLE}: ${BUNDLE_WHY}${why} (${copy})` })));
+BUNDLE_ARMS.push({ name: 'a withheld class\'s bundle whole in the site and cut off in the served tree', obj: KEPT_BUNDLE, why: 'is not JSON',
+  build: withBundles((t) => { put(t.site, KEPT_BUNDLE, WHOLE_BUNDLE); put(t.live, KEPT_BUNDLE, WHOLE_BUNDLE.slice(0, -4)); }),
+  needle: `[source-bundle] ${KEPT_BUNDLE}: ${BUNDLE_WHY}is not JSON (the served copy)` });
+BUNDLE_ARMS.push({ name: 'a bundle cut off, of a class a withheld transaction ran', obj: KEPT_BUNDLE, why: 'is not JSON',
+  build: withBundles((t) => put(t.live, KEPT_BUNDLE, WHOLE_BUNDLE.slice(0, -4)), { txWithheld: B2D }),
+  needle: `[source-bundle] ${KEPT_BUNDLE}: ${BUNDLE_WHY}is not JSON (the served copy)` });
+const BUNDLE_CLEAN = [
+  ['a withheld class without any bundle', withBundles(() => {})],
+  ['a withheld class\'s bundle, whole, in the site', withBundles((t) => put(t.site, KEPT_BUNDLE, WHOLE_BUNDLE))],
+  ['a withheld class\'s bundle, whole, in the served tree', withBundles((t) => put(t.live, KEPT_BUNDLE, WHOLE_BUNDLE))],
+  ['a shown class with a further bundle cut off', withBundles((t) => put(t.live, KEPT_BUNDLE, WHOLE_BUNDLE.slice(0, -4)), {})],
+];
+for (const a of BUNDLE_ARMS) {
+  const r = await run(scenario(a.build));
+  ok(failsWith(r, a.needle) && !r.text.includes('only_in_the_kept_bundle'), `${a.name}: FAILS naming it, and quotes nothing of it`, r.text);
+}
+for (const [what, build] of BUNDLE_CLEAN) await passes(what, build);
+{
+  const t = scenario(BUNDLE_CLEAN[2][1]);
+  chmodSync(join(t.live, KEPT_BUNDLE), 0o000);
+  const r = await run(t);
+  chmodSync(join(t.live, KEPT_BUNDLE), 0o600);
+  ok(failsWith(r, `[source-bundle] ${KEPT_BUNDLE}: ${BUNDLE_WHY}cannot be read (the served copy)`), 'a withheld class\'s bundle that cannot be read: FAILS naming it', r.text);
+  // What a refused bundle does carry is still compared.
+  const PART = '/contracts/kept/src/main.nr';
+  const both = await run(scenario((x) => {
+    servedMarked(x, { ...bytecodeOnly, body: bytecodeOnly.body.map((b, i) => (i === 3 ? { ...b, values: [{ name: 'opcode', value: { string: `at ${PART}:5` } }] } : b)) });
+    put(x.live, KEPT_BUNDLE, { codeHash: CLS, sources: { [PART]: { content: KEPT_TEXT }, '/b.nr': {} } });
+  }));
+  ok(failsWith(both, '[source-bundle]') && both.text.includes(`names the path '${PART}'`), 'a bundle with one file without text: refused, and its other file is still compared', both.text);
+}
+{
+  const name = 'an unreadable source bundle passed over';
+  const bin = buildMutant(name, [[HS, 'for (obj, what) in refsOfClass[k].unusable: fail("source-bundle", chain, obj, what)', 'discard']]);
+  for (const a of BUNDLE_ARMS) {
+    const r = await run(scenario(a.build), [], { helper: bin, cache: join(WORK, 'cache-mutant') });
+    ok(r.code === 0, `mutation "${name}": ${a.name}: it passes (the arm goes red)`, r.text);
+  }
+  ok(sourcesDigest() === SOURCES_DIGEST, `mutation "${name}": the sources and data files are unchanged (sha256)`);
+}
+// ── A FORM THE RULE DOES NOT KNOW IS REFUSED BY NAME ─────────────────────────
+// The replay in the facts, in every kind its writer does not write, stated by the facts and
+// by a trace record; and a call's contract address that is not one text.
+const SIDE_FACTS_AT = `d/${CHAIN}/tx/${TX.slice(2, 6)}/${TX}.json`;
+const factsWith = (native) => ({ chain: CHAIN, codeEdges: [{ address: A, codeHash: CLS }], native });
+const FORM_WHY = (why) => `states its replay in a form the rule does not know: ${why}`;
+const FORM_ARMS = [
+  ['a replay that is a text', { replay: 'any' }, 'native.replay is not an object'],
+  ['a replay that is a list', { replay: [{ sourceWithheld: B2D }] }, 'native.replay is not an object'],
+  ['a native member that is a list', [{ replay: { sourceWithheld: B2D } }], 'native is not an object'],
+  ['artifacts that are an object', { replay: { artifacts: { a: { bindingRefusal: B2D } } } }, 'native.replay.artifacts is not a list'],
+  ['an artifact that is a text', { replay: { artifacts: [{ address: A, contractClassId: CLS }, 'any'] } }, 'native.replay.artifacts[1] is not an object'],
+].map(([name, native, why]) => ({ name, build: sideBuild({ facts: factsWith(native) }), why: FORM_WHY(why), needle: `[executed-class] ${SIDE_FACTS_AT}: ${FORM_WHY(why)}` }));
+const recordStates = (replay) => (t) => {
+  sideBuild()(t);
+  inRecord(() => {}, { native: { replay }, codeEdges: [{ address: A, codeHash: CLS }] })(t);
+  // The generation the site switches to names the record as well.
+  const state = `d/${CHAIN}/g/2/txstate/${TX.slice(2, 6)}/${TX}.json`;
+  const root = JSON.parse(readFileSync(join(t.site, `d/${CHAIN}/g/2/root.json`), 'utf8'));
+  root.maps.txstate = [state];
+  put(t.site, `d/${CHAIN}/g/2/root.json`, root);
+  put(t.site, state, { ...JSON.parse(readFileSync(join(t.site, state), 'utf8')), traceVersion: RECORD.split('/')[3] });
+};
+FORM_ARMS.push({ name: 'artifacts that are an object, in the trace record', build: recordStates({ artifacts: { a: { bindingRefusal: B2D } } }),
+  why: FORM_WHY('native.replay.artifacts is not a list (with its trace record)'),
+  needle: `[executed-class] ${SIDE_FACTS_AT}: ${FORM_WHY('native.replay.artifacts is not a list (with its trace record)')}` });
+// The facts as they are stored are judged too, where a record replaces what they say; and so
+// are facts of a transaction that has no trace.
+FORM_ARMS.push({ name: 'a replay that is a text, in facts whose trace record states another', why: FORM_WHY('native.replay is not an object'),
+  build: (t) => { recordStates({ artifacts: [] })(t); put(t.live, SIDE_FACTS_AT, { chain: CHAIN, codeEdges: [], native: { replay: 'any' } }); },
+  needle: `[executed-class] ${SIDE_FACTS_AT}: ${FORM_WHY('native.replay is not an object')}` });
+const LONE_TX = `0x${hex('a transaction without a trace')}`;
+const LONE_FACTS = `d/${CHAIN}/tx/${LONE_TX.slice(2, 6)}/${LONE_TX}.json`;
+FORM_ARMS.push({ name: 'a replay that is a text, in facts the site brings without a trace', why: FORM_WHY('native.replay is not an object'), at: LONE_FACTS,
+  build: (t) => { sideBuild()(t); put(t.site, LONE_FACTS, { chain: CHAIN, codeEdges: [], native: { replay: 'any' } }); },
+  needle: `[executed-class] ${LONE_FACTS}: ${FORM_WHY('native.replay is not an object')}` });
+const FORM_CLEAN = [
+  ['facts the site brings without a trace', (t) => { sideBuild()(t); put(t.site, LONE_FACTS, { chain: CHAIN, codeEdges: [], native: { replay: null } }); }],
+  ['facts with a native member and no replay', sideBuild({ facts: factsWith({}) })],
+  ['facts whose replay is null', sideBuild({ facts: factsWith({ replay: null }) })],
+  ['facts whose replay states no artifacts', sideBuild({ facts: factsWith({ replay: { steps: 3 } }) })],
+  ['facts whose replay states its artifacts as a list', sideBuild({ facts: factsWith({ replay: { artifacts: [{ address: A, contractClassId: CLS, bindingRefusal: null }] } }) })],
+  ['a trace record that states its artifacts as a list', recordStates({ artifacts: [{ address: A, contractClassId: CLS }] })],
+];
+const ADDRESS_WHY = 'calls: call 1 states its contract address in a form the rule does not know';
+const calledWith = (args, address) => (t) => {
+  sideBuild()(t);
+  trace(t.site, { ...bytecodeOnly, body: bytecodeOnly.body.map((b, i) => (i === 2 ? { call: 1, ...(address ? { address } : {}), args } : b)) });
+};
+const ADDRESS_ARMS = [
+  ['a call whose contract address is a number', calledWith([{ name: 'contractAddress', value: { int: 5 } }])],
+  ['a call whose contract address is an empty text', calledWith([{ name: 'contractAddress', value: { string: '' } }])],
+  ['a call whose contract address is a list', calledWith([{ name: 'contractAddress', value: { seq: [{ string: A }] } }])],
+  ['a call that states its contract address twice', calledWith([{ name: 'contractAddress', value: { string: A } }], A)],
+].map(([name, build]) => ({ name, build, needle: ADDRESS_WHY }));
+const ADDRESS_CLEAN = [
+  ['a call whose contract address is a text', calledWith([{ name: 'contractAddress', value: { string: A } }])],
+  ['a call without a contract address', calledWith([])],
+];
+// A bundle that holds more than its members say as they parse.
+const HIDDEN_ARMS = [
+  ['its sources twice', `{"codeHash":"${CLS}","sources":{"/a.nr":{"content":"${KEPT_TEXT}"}},"sources":{"/b.nr":{"content":"fn b() {}"}}}`, 'a member given twice'],
+  ['a file twice', `{"codeHash":"${CLS}","sources":{"/a.nr":{"content":"${KEPT_TEXT}"},"/a.nr":{"content":"fn b() {}"}}}`, 'a member given twice'],
+  ['a comment', `{"codeHash":"${CLS}",/* ${KEPT_TEXT} */"sources":{"/b.nr":{"content":"fn b() {}"}}}`, 'a comment'],
+  ['a zero byte', `{"codeHash":"${CLS}","sources":{"/b.nr":{"content":"fn b() {}"}}}\0${KEPT_TEXT}`, 'a zero byte'],
+].map(([name, bytes, what]) => ({ name: `a withheld class's bundle with ${name}`, obj: KEPT_BUNDLE, why: `holds ${what}`,
+  build: withBundles((t) => put(t.live, KEPT_BUNDLE, bytes)), needle: `[source-bundle] ${KEPT_BUNDLE}: ${BUNDLE_WHY}holds ${what} (the served copy)` }));
+// A transaction that its facts alone withhold: the state entry states nothing against it, and
+// its class is admitted through other transactions.
+const factsAlone = (more = () => {}) => (t) => {
+  sideBuild({ facts: factsWith({ replay: { sourceWithheld: B2D, artifacts: [{ address: A, contractClassId: CLS }] } }) })(t);
+  more(t);
+};
+const KEPT_PATH = '/contracts/kept/src/main.nr';
+const valueSays = (text) => ({ ...bytecodeOnly, body: bytecodeOnly.body.map((b, i) => (i === 3 ? { ...b, values: [{ name: 'opcode', value: { string: text } }] } : b)) });
+const FACTS_ARMS = [
+  { name: 'a bundle cut off, of a class of a transaction its facts alone withhold', needle: `${BUNDLE_WHY}is not JSON`,
+    build: factsAlone((t) => put(t.live, KEPT_BUNDLE, WHOLE_BUNDLE.slice(0, -4))) },
+  { name: 'a value naming a path of that class\'s bundle', needle: `names the path '${KEPT_PATH}'`,
+    build: factsAlone((t) => { put(t.live, KEPT_BUNDLE, WHOLE_BUNDLE); trace(t.site, valueSays(`at ${KEPT_PATH}:5`)); }) },
+];
+const FACTS_CLEAN = [
+  ['a transaction its facts alone withhold, with its class\'s bundles whole', factsAlone((t) => put(t.live, KEPT_BUNDLE, WHOLE_BUNDLE))],
+  ['the same value where nothing withholds the transaction', (t) => { sideBuild()(t); put(t.live, KEPT_BUNDLE, WHOLE_BUNDLE); trace(t.site, valueSays(`at ${KEPT_PATH}:5`)); }],
+];
+// A call frame's address, in a trace whose classes are all shown.
+const FRAME_AT = `${TRACE}/calltrace.json`;
+const frameSays = (contractAddress) => sideBuild({ files: { 'calltrace.json': { frame: [sideFrame({ name: '<toplevel>', depth: 0, contractAddress: null }),
+  sideFrame({ name: 'Foo::bar', path: SIDE_SRC, line: 5, contractAddress })] } } });
+const FRAME_WHY = '1 call frame(s) state their contract address in a form the rule does not know';
+const FRAME_ARMS = [['a number', 5], ['a list', [A]], ['an empty text', '']].map(([what, value]) => ({
+  name: `a call frame whose contract address is ${what}`, build: frameSays(value), needle: `[withheld-class] ${FRAME_AT}: ${FRAME_WHY}` }));
+const FRAME_CLEAN = [
+  ['a call frame whose contract address is a text', frameSays(A)],
+  ['a call frame whose contract address is null', frameSays(null)],
+  ['a call frame without a contract address', frameSays(undefined)],
+];
+// A refused artifact that does not say, as a text, which class it is about.
+const refusing = (contractClassId) => sideBuild({ classWithheld: true,
+  facts: factsWith({ replay: { sourceWithheld: B2D, artifacts: [{ address: A, bindingRefusal: B2D, ...(contractClassId === undefined ? {} : { contractClassId }) }] } }) });
+const REFUSED_WHY = 'native.replay.artifacts[0].bindingRefusal is set, and the class is stated in a form the rule does not know';
+const REFUSED_ARMS = [['no class', undefined], ['a number for its class', 7], ['an empty class', '']].map(([what, value]) => ({
+  name: `a refused artifact with ${what}`, build: refusing(value), needle: `[executed-class] ${SIDE_FACTS_AT}: ${REFUSED_WHY}` }));
+const REFUSED_CLEAN = [['a refused artifact that names its class', refusing(CLS)]];
+// The list of state entries in the generation's root, and the record's version in an entry.
+const ROOT_2 = `d/${CHAIN}/g/2/root.json`;
+const STATE_2 = `d/${CHAIN}/g/2/txstate/${TX.slice(2, 6)}/${TX}.json`;
+const SHARD_2 = `d/${CHAIN}/g/2/txstate/e0.json`;
+const change = (dir, rel, f) => { const j = JSON.parse(readFileSync(join(dir, rel), 'utf8')); put(dir, rel, f(j) ?? j); };
+const listing = (txstate) => (t) => { sideBuild()(t); change(t.site, ROOT_2, (j) => { j.maps.txstate = txstate; }); };
+const entrySays = (traceVersion) => (t) => { listing([STATE_2])(t); change(t.site, STATE_2, (j) => { j.traceVersion = traceVersion; }); };
+const shardSays = (more) => (t) => {
+  listing([SHARD_2])(t);
+  put(t.live, SIDE_FACTS_AT, { chain: CHAIN, order: { height: 5 }, codeEdges: [{ address: A, codeHash: CLS }] });
+  put(t.site, SHARD_2, { chain: CHAIN, epoch: 0, states: { [TX]: { canonical: true, sourceWithheld: null, ...more } } });
+};
+const LIST_WHY = 'the root of the generation 2 lists its state entries in a form the rule does not know';
+const VERSION_WHY = (rel) => `a state entry at ${rel} names its trace record in a form the rule does not know`;
+// The publisher's generation gate refuses an odd root before its scan, in its own words.
+const STATE_ARMS = [
+  ['a list of state entries that is a text', listing(STATE_2), LIST_WHY, 'maps.txstate is not a list'],
+  ['a list of state entries that is an object', listing({ 0: STATE_2 }), LIST_WHY, 'maps.txstate is not a list'],
+  ['a root whose maps are a list', (t) => { sideBuild()(t); change(t.site, ROOT_2, (j) => { j.maps = [{ txstate: [STATE_2] }]; }); }, LIST_WHY, 'has no maps'],
+  ['a trace version that is a number', entrySays(7), VERSION_WHY(STATE_2)],
+  ['a trace version that is a list, in a shard', shardSays({ traceVersion: ['c-1'] }), VERSION_WHY(SHARD_2)],
+].map(([name, build, needle, gate]) => ({ name, build, needle, gate }));
+const STATE_CLEAN = [
+  ['a root that lists no state entries', sideBuild()],
+  ['a root whose list of state entries is null', listing(null), 'the gate wants a list'],
+  ['a state entry that names no trace version', listing([STATE_2])],
+  ['a state entry whose trace version is null', entrySays(null)],
+  ['a shard whose entries name no trace version', shardSays({})],
+];
+const LATER_ARMS = [...FRAME_ARMS, ...REFUSED_ARMS, ...STATE_ARMS];
+const LATER_CLEAN = [...FRAME_CLEAN, ...REFUSED_CLEAN, ...STATE_CLEAN];
+const LATER_FAULTS = [
+  ['a frame\'s address in an unknown form passed over', [STR, '  if oddAddress > 0:\n', '  if false:\n', []], FRAME_ARMS],
+  ['a refused artifact without its class passed over', [STR, "    if cls.len == 0 or '/' in cls:\n      result.add (factsRel, ", "    if cls.len == 0 or '/' in cls:\n      if false: result.add (factsRel, ", []], REFUSED_ARMS],
+  ['a list or a version in an unknown form passed over', [SD, '     (listed != nil and listed.kind notin {JNull, JArray}):\n    result.error = ', '     (listed != nil and listed.kind notin {JNull, JArray}):\n    if false: result.error = ',
+    [['    if v != nil and v.kind notin {JNull, JString}:\n', '    if false:\n']]], STATE_ARMS],
+];
+await arms(LATER_ARMS);
+for (const [what, build] of LATER_CLEAN) await passes(what, build);
+for (const [name, [file, from, to, more], list] of LATER_FAULTS) {
+  const bin = buildMutant(name, [[file, from, to], ...more.map(([f, t]) => [file, f, t])]);
+  for (const a of list) {
+    const r = await run(scenario(a.build), [], { helper: bin, cache: join(WORK, 'cache-mutant') });
+    ok(r.code === 0, `mutation "${name}": ${a.name}: it passes (the arm goes red)`, r.text);
+  }
+  ok(sourcesDigest() === SOURCES_DIGEST, `mutation "${name}": the sources and data files are unchanged (sha256)`);
+}
+await arms(FORM_ARMS);
+await arms(ADDRESS_ARMS);
+await arms(HIDDEN_ARMS);
+await arms(FACTS_ARMS);
+for (const [what, build] of [...FORM_CLEAN, ...ADDRESS_CLEAN, ...FACTS_CLEAN]) await passes(what, build);
+const NO_FORM = [STR, '  if why.len > 0:\n    result.add (factsRel, ', '  if false:\n    result.add (factsRel, '];
+const NO_ADDRESS = [CS, '    if c.addressUnknown:\n', '    if false:\n'];
+const NO_HIDDEN = [SFR, '  if hidden.len > 0: return "holds " & hidden\n', '  discard hidden\n'];
+const FACTS_ASIDE = (file) => [file, 'if a.admitted and not factsWithhold:', 'if a.admitted:'];
+for (const [name, edit, list] of [['a replay in an unknown form passed over', NO_FORM, FORM_ARMS], ['an address in an unknown form passed over', NO_ADDRESS, ADDRESS_ARMS],
+  ['a hidden part of a bundle passed over', NO_HIDDEN, HIDDEN_ARMS], ['the facts\' withholding not asked for the classes', FACTS_ASIDE(HS), FACTS_ARMS]]) {
+  const bin = buildMutant(name, [edit]);
+  for (const a of list) {
+    const r = await run(scenario(a.build), [], { helper: bin, cache: join(WORK, 'cache-mutant') });
+    ok(r.code === 0, `mutation "${name}": ${a.name}: it passes (the arm goes red)`, r.text);
+  }
+  ok(sourcesDigest() === SOURCES_DIGEST, `mutation "${name}": the sources and data files are unchanged (sha256)`);
+}
+await mutantLoses({ name: 'the side files not matched against the patterns', edits: [[HS, '  sideFilePathFindings()\n\n', '  if false: sideFilePathFindings()\n\n']],
+  arms: [0, 1, 2, 3, 4, 17].map((i) => SIDE_ARMS[i].name) }, SIDE_ARMS);
+await mutantLoses({ name: 'files of no known kind not refused', edits: [[HS, '    for rel in unknownTraceFiles: failSide(', '    for rel in unknownTraceFiles: (if false: failSide('],
+  [HS, '"trace-file", "", rel, unknownTraceFile)\n', '"trace-file", "", rel, unknownTraceFile))\n']],
+arms: [15, 16].map((i) => SIDE_ARMS[i].name) }, SIDE_ARMS);
+await mutantLoses({ name: 'the listing of a withheld transaction not judged', edits: [[HS,
+  '        for x in txWithheldListingFindings(d, recorderOwnPath(recorderId, tx), tx, servedObject,\n                                           txWithheldReason(tx, txWithheld)):\n          failSide(',
+  '        for x in txWithheldListingFindings(d, recorderOwnPath(recorderId, tx), tx, servedObject,\n                                           txWithheldReason(tx, txWithheld)):\n          if false: failSide(']],
+arms: [5, 6, 7, 13].map((i) => SIDE_ARMS[i].name) }, SIDE_ARMS);
+await mutantLoses({ name: 'a class withheld by its pointer not judged beside the container', edits: [[HS,
+  '          failSide("withheld-class", chain, x.obj, x.what)\n', '          discard\n']],
+arms: [8, 9, 10, 11, 12, 14].map((i) => SIDE_ARMS[i].name) }, SIDE_ARMS);
+await mutantLoses({ name: 'a transaction whose facts state no class taken for a shown one', edits: [[STR,
+  '  if withheld.len == 0 and shown.len > 0 and not unstated: return\n', '  if withheld.len == 0: return\n']],
+arms: [14, 25, 26].map((i) => SIDE_ARMS[i].name) }, SIDE_ARMS);
+await mutantLoses({ name: 'members no writer writes let through', edits: [[STR, '  if foreign.len == 0: return\n', '  if true: return\n']],
+  arms: [5, 10, 13, 18, 19, 20, 21, 22, 23, 24].map((i) => SIDE_ARMS[i].name) }, SIDE_ARMS);
+// A link under t/, to a file and to a folder, is refused by the check. The publisher uploads none.
+const linkArm = (name, to, dir) => ({ name, needle: `[trace-file] ${TRACE}/${dir ? 'more' : 'instructions.json'}: is a link`,
+  build: (t) => { sideBuild()(t); put(t.site, 'elsewhere/a.json', { path: OWN }); symlinkSync(to, join(t.site, TRACE, dir ? 'more' : 'instructions.json')); } });
+const LINK_ARMS = [linkArm('a side file that is a link', '../../../../elsewhere/a.json', false),
+  linkArm('a link to a folder beside a good trace', '../../../../elsewhere', true)];
+await arms(LINK_ARMS);
+await mutantLoses({ name: 'links under t/ let through', edits: [[HS, "          fail(\"trace-file\", \"\", \"t/\" & p", "          if false: fail(\"trace-file\", \"\", \"t/\" & p"]],
+  arms: LINK_ARMS.map((a) => a.name) }, LINK_ARMS);
+await arms([{ name: 'a schema that is not the writer\'s, for a withheld transaction',
+  build: sideBuild({ txWithheld: B2D, files: { 'instructions.json': { schema: 'secret-fn-instructions/1', path: OWN } } }),
+  needle: `this listing holds 1 ${FOREIGN}schema` }]);
+await mutantLoses({ name: 'a side file that is not plain JSON let through', edits: [[SFR, '    if hidden.len > 0:\n', '    if false:\n'],
+  [SFR, '      if stored.len > 0:\n', '      if false:\n']], arms: [27, 28, 29, 30].map((i) => SIDE_ARMS[i].name) }, SIDE_ARMS);
+// A side file only the served tree holds, in a trace the site carries without it: named, and
+// counted in the verdict. The publisher does the same further down.
+const onlyServed = () => scenario((t) => {
+  sideBuild({ files: { 'positions.json': sideSteps() } })(t);
+  cpSync(join(t.site, TRACE), join(t.live, TRACE), { recursive: true });
+  rmSync(join(t.site, TRACE, 'positions.json'));
+});
+const ONLY_SERVED = `[unchanged-trace] ${TRACE}/positions.json: present in the served tree only`;
+{
+  const out = join(WORK, 'only-served-verdict.json');
+  const r = await run(onlyServed(), ['--verdict-out', out]);
+  const v = JSON.parse(readFileSync(out, 'utf8'));
+  ok(r.code === 0 && r.text.includes('ALARM') && r.text.includes(ONLY_SERVED) && v.verdict === 'pass' && v.alarms === 1,
+    'a side file only the served tree holds: the check names it and passes, and its verdict counts one alarm', r.text);
+}
+
 // ── The publish runs behind this check's verdict (Static-Site-Architecture §2.1a) ──
 // The real scan, over containers the pinned writer wrote, into the real publisher
 // (`blocktracer-publish`, built from this checkout): a site that rebuilds generation 2
@@ -2010,7 +2571,7 @@ console.log('the publisher scans the containers it serves in process, with no ve
     return bin;
   };
   const skipped = mutantPublisher('scan skipped', 'src/blocktracer/publish/publisher.nim',
-    '    result.findings.add opts.containerScanner(store, treeDir, served, fromStore)\n', '    discard\n');
+    '    result.findings.add scan.findings\n', '    discard scan\n');
   const leak = rebuild(withDebug());
   const m1 = bare(leak, skipped);
   ok(m1.status === 0 && servedGen(leak.live) === '2',
@@ -2036,7 +2597,8 @@ console.log('the publisher scans the containers it serves in process, with no ve
       '#!/bin/sh',
       'printf \'%s\\n\' "$*" >> "$AWS_SHIM_LOG"',
       'case "$*" in',
-      '  *list-objects-v2*) echo \'{}\'; exit 0 ;;',
+      '  *list-objects-v2*IsTruncated*) echo \'{"keys": null, "truncated": false, "next": null}\'; exit 0 ;;',
+      '  *list-objects-v2*) exit 0 ;;',
       '  *head-object*|*get-object*) echo "An error occurred (404) when calling the HeadObject operation: Not Found" >&2; exit 254 ;;',
       '  "s3 cp s3://"*) echo "An error occurred (NoSuchKey) when calling the GetObject operation: The specified key does not exist." >&2; exit 1 ;;',
       'esac',
@@ -2069,11 +2631,11 @@ console.log('the publisher scans the containers it serves in process, with no ve
     ok(writes(clean.log).length > 0,
       'CONTROL: --backend s3 with a passing scan does write (the record sees writes when there are any)', clean.log);
     const late = mutantPublisher('scan after the first write', 'src/blocktracer/publish/publisher.nim',
-      '  let prefetched = assertRunScanned(store, treeDir, chains, opts)\n  if opts.afterScan != nil: opts.afterScan()\n  var done = initHashSet[string]()\n',
-      '  var prefetched: StoredBytes\n  var done = initHashSet[string]()\n',
+      '  let (prefetched, alarms) = assertRunScanned(store, treeDir, chains, opts)\n  if opts.afterScan != nil: opts.afterScan()\n  var done = initHashSet[string]()\n',
+      '  var prefetched: StoredBytes\n  var alarms: seq[ServedObjectFinding]\n  var done = initHashSet[string]()\n',
       [['        "chain \'" & chain & "\' is locked by another publisher (lease held)")\n',
         '        "chain \'" & chain & "\' is locked by another publisher (lease held)")\n' +
-        '    prefetched = assertRunScanned(store, treeDir, chains, opts)\n']]);
+        '    (prefetched, alarms) = assertRunScanned(store, treeDir, chains, opts)\n']]);
     const m3 = s3Publish(s3Tree(withDebug()), late);
     ok(m3.status !== 0 && writes(m3.log).some((l) => l.includes('_leases/')),
       'MUTANT (the scan after the lease): the failing scan still refuses, but the lease was already written (the arm goes red)',
@@ -2223,6 +2785,192 @@ console.log('the publisher scans the containers it serves in process, with no ve
       ok(r.status === 0 && servedGen(t.live) === '2',
         `MUTANT (${name}): ${what} is published (the arm goes red)`, r.stderr);
     }
+  }
+
+  // ── THE SIDE FILES, BY THE PUBLISHER ─────────────────────────────────────────────
+  // The same arms as the check's, refused before anything is written. An object the origin
+  // ALREADY serves, unchanged by the run, is named (stderr, and the report) and does not
+  // refuse: the refusal would not take it away and would stop every later publish.
+  {
+    const PS = 'src/blocktracer/verify/publish_scan.nim';
+    const storeOf = (dir) => createHash('sha256').update(readdirSync(dir, { recursive: true, withFileTypes: true })
+      .filter((e) => e.isFile()).map((e) => join(e.parentPath, e.name)).sort()
+      .map((f) => `${f} ${createHash('sha256').update(readFileSync(f)).digest('hex')}`).join('\n')).digest('hex');
+    // The check prints `[rule] object: what`, the publisher `object: [rule] what`.
+    const said = (needle) => needle.replace(/^(\[[a-z-]+\]) (\S+): /, '$2: $1 ');
+    for (const a of SIDE_ARMS) {
+      const t = scenario(a.build);
+      const before = storeOf(t.live);
+      const r = bare(t);
+      ok(r.status === 1 && r.stderr.includes(said(a.needle)) && !r.stderr.includes('ALARM') && storeOf(t.live) === before,
+        `${a.name}: the publisher refuses it and writes nothing`, r.stderr);
+    }
+    for (const [what, over] of SIDE_CLEAN) {
+      const t = scenario(sideBuild(over));
+      const r = bare(t);
+      ok(r.status === 0 && servedGen(t.live) === '2' && !r.stderr.includes('ALARM'), `CONTROL: ${what}: the chain switches`, r.stderr);
+    }
+    const HOST = SIDE['a host path among a position stream\'s paths'];
+    const served = (over = HOST.over) => scenario((t) => { sideBuild(over)(t); cpSync(join(t.site, TRACE), join(t.live, TRACE), { recursive: true }); });
+    const report = join(WORK, 'side-report.json');
+    const goesOn = (t, needle, bin = pubBin, count = 1) => {
+      const at = `${TRACE}/positions.json`;
+      const kept = readFileSync(join(t.live, at), 'utf8');
+      const r = spawnSync(bin, ['--tree', t.site, '--backend', 'local', '--dest', t.live, '--chain', CHAIN, '--no-lease', '--quiet',
+        '--report', report], { encoding: 'utf8' });
+      const named = r.status === 0 ? JSON.parse(readFileSync(report, 'utf8')).chains[0].sideFilesAlreadyServed : [];
+      return { r, good: r.status === 0 && servedGen(t.live) === '2' && r.stderr.includes('ALARM: already served') && r.stderr.includes(said(needle))
+        && !r.stderr.includes(SIDE_HOST) && named.length === count && named.every((x) => x.includes(at)) && readFileSync(join(t.live, at), 'utf8') === kept };
+    };
+    const same = goesOn(served(), HOST.needle);
+    ok(same.good, 'already served with the same bytes: named in stderr and the report, and the chain switches', same.r.stderr);
+    const left = served();
+    rmSync(join(left.site, TRACE, 'positions.json'));
+    // Two alarms: what it holds, and that only the origin holds it.
+    const leftChecked = await run(left);
+    ok(leftChecked.code === 0 && leftChecked.text.includes(ONLY_SERVED) && leftChecked.text.includes(HOST.needle),
+      'served by the origin and absent from the tree: the check names it and passes too', leftChecked.text);
+    const leftover = goesOn(left, HOST.needle, pubBin, 2);
+    ok(leftover.good, 'served by the origin and absent from the tree: named in stderr and the report, and the chain switches', leftover.r.stderr);
+    const only = goesOn(onlyServed(), `${TRACE}/positions.json: [unchanged-trace] present in the served tree only`);
+    ok(only.good, 'only the origin holds it, and nothing in it is refused: named all the same, and the chain switches', only.r.stderr);
+    const stray = served({ files: { 'notes.json': { a: 1 } } });
+    const rs2 = bare(stray);
+    ok(rs2.status === 0 && servedGen(stray.live) === '2' && rs2.stderr.includes(`ALARM: already served, not written again: ${TRACE}/notes.json: [trace-file]`),
+      'a file of no known kind already served with the same bytes: named, and the chain switches', rs2.stderr);
+    // The origin lists it and cannot return it: named, and not called broken.
+    const unread = served();
+    rmSync(join(unread.site, TRACE, 'positions.json'));
+    chmodSync(join(unread.live, TRACE, 'positions.json'), 0o000);
+    const ru = bare(unread);
+    chmodSync(join(unread.live, TRACE, 'positions.json'), 0o600);
+    ok(ru.status === 0 && servedGen(unread.live) === '2' && ru.stderr.includes(`the origin holds this file of trace ${TRACE} and did not return it in three tries`)
+      && !ru.stderr.includes('does not parse'), 'served by the origin and unreadable: named, and the chain switches', ru.stderr);
+    // No name of an object makes its finding one about an object already served.
+    const odd = scenario(sideBuild());
+    cpSync(join(odd.site, TRACE, 'trace.ct'), join(odd.site, 't', '[already served] x.ct'));
+    const rk = bare(odd);
+    ok(rk.status === 1 && servedGen(odd.live) === '1', 'a new container under an odd name, which no manifest names: refused', rk.stderr);
+    const second = served();
+    put(second.site, `${TRACE}/instructions.json`, { path: OWN, note: SIDE_HOST });
+    const rn = bare(second);
+    ok(rn.status === 1 && rn.stderr.includes(said(SIDE['a host path in an instruction listing'].needle)) && servedGen(second.live) === '1',
+      'one already served and one new: the new one refuses the run', rn.stderr);
+    const differs = served();
+    put(differs.site, `${TRACE}/positions.json`, sideSteps({ paths: [SIDE_HOST, SIDE_HOST] }));
+    const rd = bare(differs);
+    ok(rd.status === 1 && servedGen(differs.live) === '1' && rd.stderr.includes('the origin already holds different bytes'),
+      'served with other bytes than the tree\'s: refused', rd.stderr);
+    // The run is refused for the bytes that differ, and what the new copy holds is named as a
+    // finding about a new object, never as one about an object already served.
+    const changed = () => { const t = served(); put(t.live, `${TRACE}/positions.json`, sideSteps()); return t; };
+    const linesOf = (r, alarm) => r.stderr.split('\n').filter((l) => l.startsWith('ALARM') === alarm).join('\n');
+    const ct = changed();
+    const rc = bare(ct);
+    ok(rc.status === 1 && servedGen(ct.live) === '1' && linesOf(rc, false).includes(said(HOST.needle)) && !linesOf(rc, true).includes(said(HOST.needle)),
+      'a changed copy of a served file: its finding refuses the run, and no alarm names it', rc.stderr);
+    const oldRule = scenario((t) => { sideBuild({ txWithheld: B2D, files: { 'positions.json': sideSteps() } })(t); cpSync(join(t.site, TRACE), join(t.live, TRACE), { recursive: true }); });
+    const ro = bare(oldRule);
+    ok(ro.status === 1 && ro.stderr.includes('a position stream is published beside its container') && servedGen(oldRule.live) === '1',
+      'a rule that refused before still refuses an object already served', ro.stderr);
+    // A withheld class's source bundles, in the tree and in the origin.
+    const bundleSaid = (a) => `${a.obj}: [source-bundle] ${BUNDLE_WHY}${a.why}`;
+    for (const a of BUNDLE_ARMS) {
+      const t = scenario(a.build);
+      const before = storeOf(t.live);
+      const r = bare(t);
+      ok(r.status === 1 && r.stderr.includes(bundleSaid(a)) && !r.stderr.includes('only_in_the_kept_bundle') && storeOf(t.live) === before,
+        `${a.name}: the publisher refuses it, quotes nothing of it and writes nothing`, r.stderr);
+    }
+    const shut = scenario(BUNDLE_CLEAN[2][1]);
+    chmodSync(join(shut.live, KEPT_BUNDLE), 0o000);
+    const rshut = bare(shut);
+    chmodSync(join(shut.live, KEPT_BUNDLE), 0o600);
+    ok(rshut.status === 1 && rshut.stderr.includes(`${KEPT_BUNDLE}: [source-bundle] ${BUNDLE_WHY}cannot be read back`) && servedGen(shut.live) === '1',
+      'a withheld class\'s bundle that the origin holds and does not return: refused', rshut.stderr);
+    for (const [what, build] of BUNDLE_CLEAN) {
+      const t = scenario(build);
+      const r = bare(t);
+      ok(r.status === 0 && servedGen(t.live) === '2', `CONTROL: ${what}: the chain switches`, r.stderr);
+    }
+    const passedOver = mutantPublisher('an unreadable source bundle passed over', PS, 'if not unusableNamed.containsOrIncl(key): fail(key, what)', 'discard unusableNamed.containsOrIncl(key)');
+    for (const a of BUNDLE_ARMS) {
+      const t = scenario(a.build);
+      const r = bare(t, passedOver);
+      ok(r.status === 0 && servedGen(t.live) === '2', `MUTANT (an unreadable source bundle passed over): ${a.name}: the chain switches (the arm goes red)`, r.stderr);
+    }
+    // A form the rule does not know, by the publisher.
+    for (const a of [...FORM_ARMS.map((x) => ({ ...x, said: `${x.at ?? SIDE_FACTS_AT}: [executed-class] ${x.why}` })), ...ADDRESS_ARMS.map((x) => ({ ...x, said: ADDRESS_WHY })),
+      ...HIDDEN_ARMS.map((x) => ({ ...x, said: bundleSaid(x) })), ...FACTS_ARMS.map((x) => ({ ...x, said: x.needle }))]) {
+      const t = scenario(a.build);
+      const before = storeOf(t.live);
+      const r = bare(t);
+      ok(r.status === 1 && r.stderr.includes(a.said) && storeOf(t.live) === before, `${a.name}: the publisher refuses it and writes nothing`, r.stderr);
+    }
+    for (const [what, build] of [...FORM_CLEAN, ...ADDRESS_CLEAN, ...FACTS_CLEAN]) {
+      const t = scenario(build);
+      const r = bare(t);
+      ok(r.status === 0 && servedGen(t.live) === '2', `CONTROL: ${what}: the chain switches`, r.stderr);
+    }
+    for (const [name, [file, from, to], list] of [['a replay in an unknown form passed over', NO_FORM, FORM_ARMS], ['an address in an unknown form passed over', NO_ADDRESS, ADDRESS_ARMS],
+      ['a hidden part of a bundle passed over', NO_HIDDEN, HIDDEN_ARMS], ['the facts\' withholding not asked for the classes', FACTS_ASIDE(PS), FACTS_ARMS]]) {
+      const bin = mutantPublisher(name, file, from, to);
+      for (const a of list) {
+        const t = scenario(a.build);
+        const r = bare(t, bin);
+        ok(r.status === 0 && servedGen(t.live) === '2', `MUTANT (${name}): ${a.name}: the chain switches (the arm goes red)`, r.stderr);
+      }
+    }
+    // The same forms in a frame, a refused artifact and the state entries, by the publisher.
+    for (const a of LATER_ARMS) {
+      const t = scenario(a.build);
+      const before = storeOf(t.live);
+      const r = bare(t);
+      ok(r.status === 1 && r.stderr.includes(a.gate ?? said(a.needle)) && storeOf(t.live) === before, `${a.name}: the publisher refuses it and writes nothing`, r.stderr);
+    }
+    for (const [what, build] of LATER_CLEAN.filter(([, , gate]) => !gate)) {
+      const t = scenario(build);
+      const r = bare(t);
+      ok(r.status === 0 && servedGen(t.live) === '2', `CONTROL: ${what}: the chain switches`, r.stderr);
+    }
+    for (const [name, [file, from, to, more], list] of LATER_FAULTS) {
+      const bin = mutantPublisher(name, file, from, to, more);
+      for (const a of list.filter((x) => !x.gate)) {
+        const t = scenario(a.build);
+        const r = bare(t, bin);
+        ok(r.status === 0 && servedGen(t.live) === '2', `MUTANT (${name}): ${a.name}: the chain switches (the arm goes red)`, r.stderr);
+      }
+    }
+    for (const [name, file, from, to, arm, more] of [
+      ['side files the patterns match', SFR, '    if plain > 0:\n', '    if false:\n', 0],
+      ['the names of members', SFR, '      for k, x in node:\n        text(k, false)\n', '      for k, x in node:\n', 3,
+        [['      if stored.len > 0:\n', '      if false:\n']]],
+      ['side files that do not parse', SFR, '      result.add (chain, rel, "does not parse as JSON,', '      if false: result.add (chain, rel, "does not parse as JSON,', 4],
+      ['members of a listing', STR, '  acc.foreignMembers(at, why, "listing",', '  if false: acc.foreignMembers(at, why, "listing",', 5],
+      ['the path of a listing', STR, '     (p.kind != JString or own.len == 0 or p.getStr.toLowerAscii != own):\n    acc.add', '     false:\n    acc.add', 6],
+      ['a call trace that is no object', STR, '    result.add (at, why & " and this file does not parse', '    if false: result.add (at, why & " and this file does not parse', 7],
+      ['frames of a withheld class', STR, '      if unbound > 0:\n        result.add (cfAt,', '      if false:\n        result.add (cfAt,', 8],
+      ['steps of a withheld class', STR, '  if unbound > 0:\n    result.add (posAt,', '  if false:\n    result.add (posAt,', 9,
+        [['  if unused > 0:\n', '  if false:\n']]],
+      ['lines of steps without a path', STR, '  for c, name in ["pathId", "line", "column"]:\n', '  for c, name in ["pathId", "-", "-"]:\n', 11],
+      ['paths that no step uses', STR, '  if unused > 0:\n', '  if false:\n', 12],
+      ['other members of a call trace', STR, '  result.foreignMembers(at, why, "call trace", foreign)\n', '  discard foreign\n', 13],
+      ['files of no known kind', PS, '    if k.startsWith("t/") and traceFileKind(k) == tfUnknown:\n', '    if false:\n', 15],
+      ['the manifest\'s texts', SFR, 'const TraceJsonFiles* = ["manifest.json", ', 'const TraceJsonFiles* = [', 17],
+      ['new objects taken for served ones', PS, '    if outcome != foFound: return false\n', '    if outcome != foFound: return true\n', 0],
+    ]) {
+      const a = SIDE_ARMS[arm];
+      const t = scenario(a.build);
+      const r = bare(t, mutantPublisher(name, file, from, to, more));
+      ok(r.status === 0 && servedGen(t.live) === '2', `MUTANT (${name}): ${a.name}: the chain switches (the arm goes red)`, r.stderr);
+    }
+    const never = goesOn(served(), HOST.needle, mutantPublisher('served objects taken for new ones', PS,
+      '    if outcome != foFound: return false\n', '    return false\n'));
+    const taken = bare(changed(), mutantPublisher('changed objects taken for served ones', PS,
+      '    try: readFile(v.tree / obj) == data except CatchableError: false\n', '    true\n'));
+    ok(linesOf(taken, true).includes(said(HOST.needle)) && !linesOf(taken, false).includes(said(HOST.needle)),
+      'MUTANT (changed objects taken for served ones): it is only an alarm (the arm goes red)', taken.stderr);
+    ok(!never.good && never.r.status === 1, 'MUTANT (served objects taken for new ones): the run is refused (the arm goes red)', never.r.stderr);
   }
 
   // ── THE SCAN'S INPUTS ARE THE COMMITTED FILES, AND NOTHING ELSE ─────────────────
@@ -2586,6 +3334,15 @@ console.log('every caller publishes through the container scan of the tree it pu
   ok(w1.status === 0 && servedGen(clean.live) === '2',
      'CONTROL: scanned-publish scans a clean rebuilt generation and the publisher switches it');
 
+  // A side file the origin already serves does not stop the publish here either: the check
+  // before the publisher names it and passes.
+  const kept = scenario((t) => { SIDE['a host path among a position stream\'s paths'].build(t);
+    cpSync(join(t.site, TRACE), join(t.live, TRACE), { recursive: true }); });
+  const wk = wrapped(kept);
+  ok(wk.status === 0 && servedGen(kept.live) === '2' && wk.stderr.includes('check-served-trees: ALARM, already served')
+    && wk.stderr.includes('ALARM: already served, not written again') && !wk.stderr.includes(SIDE_HOST),
+  'a side file the origin already serves: scanned-publish names it twice and the publisher switches', `${wk.stdout}\n${wk.stderr}`);
+
   const dirty = rebuild(withDebug());
   const stub = stubPublisher();
   const w2 = wrapped(dirty, { bin: stub.bin });
@@ -2696,7 +3453,7 @@ console.log('the decoder\'s, the loader\'s and the key derivation\'s own contrac
 }
 
 console.log(`\nassertion count: ${n}`);
-assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 4) + 11 + 5 + 3
+const tally = (18 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 4) + 11 + 5 + 3
   + 5 + (7 + 6) + (3 + 8 + 2 + 2 + 11 + 1) + 2 + 4
   + 6
   // SEC-962's later rules: the allow-list file and its proof, its arms over real
@@ -2708,8 +3465,8 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // target found once, its control red, its sources unchanged.
   + 8 + 8
   // A transaction its served txstate withholds: stated, and not stated; and the
-  // withheld-objects lister (five arms and its mutant).
-  + 2 + 6
+  // withheld-objects lister (five arms, two about alarms, and its mutant).
+  + 2 + 8
   // No upstream-path excuse for a transaction its served txstate withholds: three
   // arms, and the mutant's: its target found once, its three arms red, its sources
   // unchanged.
@@ -2719,8 +3476,9 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   + 4 + 4 + 2
   // The publish behind this check's verdict, and another checker's verdict refused.
   + 9
-  // Every caller publishes through the scan (scanned-publish.mjs, the follower).
-  + 9
+  // Every caller publishes through the scan (scanned-publish.mjs, the follower), and a side
+  // file already served does not stop it.
+  + 10
   // The publisher's own in-process scan (its control and four kinds of container), its
   // run-before-any-write arm, its two mutants, and --backend s3's zero writes on a failing
   // scan with its control and mutant.
@@ -2730,6 +3488,32 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // The objects beside a withheld transaction's container: four arms and a control per
   // withholding rule (one rule has three), and six mutants.
   + 5 + 4 + 6
+  // The side files, by the check: thirty-one arms, seven controls, two excused and two not
+  // (those two again as already served, without and with the site's own copy; two served with
+  // other bytes; and three mutants: four, two and two arms red, each its target found once,
+  // its sources unchanged),
+  // and seven mutants (six, two, four, six, three, ten and four arms red; each its target found
+  // once, two of them with two targets, its sources unchanged), a file only the served tree
+  // holds, two links and their mutant, and another writer's schema. A site checked against itself: two arms, a control and a mutant.
+  + 31 + 7 + 4 + 4 + 2 + (4 + 2 + 2 + 3 * 2) + (6 + 2 + 4 + 6 + 3 + 10 + 4 + 7 * 2 + 2) + 1 + (2 + 2 + 2) + 1 + (2 + 1 + 1 + 2)
+  // The side files, by the publisher: the same arms and controls, eleven about objects already
+  // served, and sixteen mutants.
+  + 31 + 7 + 11 + 16
+  // A withheld class's source bundles, by the check: sixteen arms, four controls, one that
+  // cannot be read, one that is refused and still compared, and the
+  // mutant (its target found once, all sixteen red, its sources unchanged); by the publisher:
+  // the same arms and controls, one the origin does not return, and the mutant.
+  + 16 + 4 + 2 + (1 + 16 + 1) + 16 + 1 + 4 + 16
+  // A form the rule does not know, by the check: eight arms about the replay, four about an
+  // address, four about a bundle's hidden part and two about a transaction its facts alone
+  // withhold, ten controls, and a mutant for each kind (its target found once, all its arms
+  // red, its sources unchanged); by the publisher: the same arms, controls and mutants.
+  + (8 + 4 + 4 + 2) + (6 + 2 + 2) + (18 + 4 * 2) + (8 + 4 + 4 + 2) + (6 + 2 + 2) + (8 + 4 + 4 + 2)
+  // The same in a frame's address, a refused artifact's class and the state entries: three,
+  // three and five arms, nine controls and three mutants (four targets found once, their arms
+  // red, the sources unchanged each time), by the check; by the publisher the same, less one
+  // control and three mutant arms, which its generation gate answers first.
+  + (3 + 3 + 5) + (3 + 1 + 5) + (11 + 4 + 3) + 11 + 8 + 8
   // The scan's inputs: three refusals, the unknown option, scanned-publish, and the mutant.
   + 6
   // A stored container that differs from the tree's: refused, its control, the mutant.
@@ -2752,5 +3536,10 @@ assert.equal(n, 10 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 
   // not listed, a moved upload, the reused listing, its re-stated identity, no identity
   // flag, and an excuse without its sha256.
   + 12);
+if (COLLECT && reds.length) {
+  if (n !== tally) console.log(`the tally is ${tally}, counted ${n}`);
+  process.exit(1);
+}
+assert.equal(n, tally);
 rmSync(WORK, { recursive: true, force: true });
 console.log('PASS');

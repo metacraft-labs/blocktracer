@@ -5172,10 +5172,11 @@ suite "transaction objects carry no display decision: re-ingest is byte-identica
 # ───────────────────────────────────────────────────────────────────────────
 # THE GENERATION STATES WHICH RULE WROTE ITS POINTERS (Static-Site-Architecture.md
 # §2.1a): `summary.json` carries `sourceDecision: "class-decision@1"` on a full
-# generation, and on a delta only when its base generation carries it, so the first
-# generation of a chain written under the rule is a full one. The real ingest over
-# the committed capture; a base without the marker is that same tree with the member
-# removed, which is what a tree written before the rule looks like.
+# generation, on a delta over a generation that carries it, and on a delta over one that
+# does not when the delta wrote every source pointer of the base again. The real ingest
+# over the committed capture, which writes pointers of its own; a base without the marker
+# is that same tree with the member removed, which is what a tree written before the rule
+# looks like. What such a delta publishes is `tests/tunmarkedbase.nim`'s.
 
 suite "summary.json states the source-decision rule, and a delta inherits it":
   asserted = 0
@@ -5186,11 +5187,12 @@ suite "summary.json states the source-decision rule, and a delta inherits it":
     ingestCaptureAt(framesCapture, outDir)
     ck summaryOf(outDir, ShownChain){"sourceDecision"}.getStr == SourceDecisionRule
 
-  test "a delta over a base that states it states it; over one that does not, omits it":
-    for baseStates in [true, false]:
-      let b0 = baseStates
-      let baseDir = tempOut("marker-base-" & $b0)
-      let outDir = tempOut("marker-delta-" & $b0)
+  test "a delta states it over a base that does, or whose pointers it all wrote again; else not":
+    # A class no row of the capture ran: the run writes no pointer for it.
+    let other = sourcePointerPath(ShownChain, "0x" & "5a".repeat(32))
+    for (b0, foreign) in [(true, false), (true, true), (false, false), (false, true)]:
+      let baseDir = tempOut("marker-base-" & $b0 & $foreign)
+      let outDir = tempOut("marker-delta-" & $b0 & $foreign)
       defer:
         removeDir baseDir
         removeDir outDir
@@ -5202,16 +5204,24 @@ suite "summary.json states the source-decision rule, and a delta inherits it":
         var sm = parseJson(readFile(sp))
         sm.delete("sourceDecision")
         writeFile(sp, sm.pretty & "\n")
+      if foreign:
+        createDir (baseDir / other).parentDir
+        writeFile(baseDir / other, withdrawalPointer(ShownChain, "0x" & "5a".repeat(32)).pretty & "\n")
       discard ingestSnapshot(IngestConfig(debugDigest: testDigester, outDir: outDir, baseDir: baseDir,
                                           snapshotDir: framesCapture,
                                           generation: "2", scope: isFull,
                                           containerEncoding: ceBrotli))
       let sm = summaryOf(outDir, ShownChain)
-      ck sm.hasKey("sourceDecision") == b0
-      if b0: ck sm{"sourceDecision"}.getStr == SourceDecisionRule
+      # Not vacuous: the base holds pointers of its own, which the run writes again.
+      var own = 0
+      for _, cls in walkDir(baseDir / "src" / ShownChain, relative = true):
+        if fileExists(outDir / sourcePointerPath(ShownChain, cls)): inc own
+      ck own > 0
+      ck not fileExists(outDir / other)
+      ck sm{"sourceDecision"}.getStr == (if b0 or not foreign: SourceDecisionRule else: "")
 
   test "assertion count":
-    expectCount(1 + 2 + 1)
+    expectCount(1 + 4 * 3)
 
 # ───────────────────────────────────────────────────────────────────────────
 # THE ROOT DECLARES THE ENTRY-PAGE LAYER IT IS RENDERED WITH (Rendering-And-Delivery.md
@@ -7320,6 +7330,76 @@ suite "a conflict that renames a file: no published position names a file the tr
       # …and B really lost the renamed file's steps: fewer positioned than A.
       check b.positioned < a.positioned
 
+  test "two different losing bundles of one class: each is judged on its own, the covered one first":
+    # Whether a losing bundle's files are all in the chosen one is decided once per
+    # distinct bundle id and remembered. This case has two DIFFERENT losing bundles
+    # for the class and the covered one comes first, so a verdict remembered under
+    # any key coarser than the bundle id gives the second bundle the first one's
+    # answer. The fixture has two transactions that run the class, not three, so B's
+    # sources carry both bundles: X, all of whose files the chosen bundle has with
+    # their text (A's files without the renamed one, corroborated, so it joins A), and
+    # then B's own bundle with the old path, which the chosen bundle does not carry.
+    # `otherText` gives X one file with another text, for the control below.
+    var renamed = ""
+    proc twoLosers(d: string, otherText: bool) =
+      let pp = d / "positions" / (TwoTxA & ".json")
+      var pos = parseJson(readFile(pp))
+      var first = -1
+      for i in 0 ..< pos["pathId"].len:
+        if pos["pathId"][i].kind == JInt:
+          first = pos["pathId"][i].getInt
+          break
+      let old = pos["paths"][first].getStr
+      renamed = old
+      pos["paths"].elems[first] = %(old & ".renamed")
+      writeFile(pp, $pos)
+      editTxBundle(d, TwoTxA, proc (b: JsonNode) =
+        let text = b["files"][old]
+        b["files"].delete(old)
+        b["files"][old & ".renamed"] = text
+        corroborate(b))
+      # X goes in FRONT of B's own bundle, so it is the first of the two compared.
+      let sp = d / "sources" / (TwoTxB & ".json")
+      var doc = parseJson(readFile(sp))
+      var own = -1
+      for i in 0 ..< doc["bundles"].len:
+        if doc["bundles"][i]{"codeHash"}.getStr == TwoTxClass: own = i
+      doAssert own >= 0
+      let x = doc["bundles"][own].copy
+      x["files"].delete(old)
+      if otherText:
+        for path in toSeq(x["files"].keys):
+          x["files"][path] = %"another text\n"
+          break
+      corroborate(x)
+      doc["bundles"].elems.insert(x, own)
+      writeFile(sp, $doc)
+    # CONTROL: X really is offered. With another text in one file it is a conflict of its
+    # own beside B's bundle; an X dropped on the way would leave one.
+    let c = ingestTwoTx("two-losers-control", proc (d: string) = twoLosers(d, true), bcpReport)
+    defer: removeDir c.outDir
+    if not c.ok: checkpoint(c.said)
+    check c.ok
+    check c.conflicts.len == 2
+    let r = ingestTwoTx("two-losers", proc (d: string) = twoLosers(d, false), bcpReport)
+    defer: removeDir r.outDir
+    if not r.ok: checkpoint(r.said)
+    check r.ok
+    check renamed.len > 0
+    # ONE conflict, B's own bundle against the chosen one: X joined A and is no conflict.
+    check r.conflicts.len == 1
+    if r.conflicts.len == 1:
+      let k = r.conflicts[0]
+      check k.chosenTx == TwoTxA
+      let a = positionsOutside(r.outDir, TwoTxA, k.chosenBundleId)
+      let b = positionsOutside(r.outDir, TwoTxB, k.chosenBundleId)
+      check a.positioned > 0
+      check a.outside == 0
+      # B's steps in the old path are judged and lose their position. A verdict
+      # remembered from X would leave them positioned on a file the tree lacks.
+      check b.outside == 0
+      check b.positioned < a.positioned
+
 # ── THE SAME CHOICE ON THE JUDGED PATH ───────────────────────────────────────────
 #
 # The two transactions as above, left in the rule's scope (chain `aztec-testnet`),
@@ -7541,6 +7621,23 @@ suite "the join and the refusal on their own":
     check ids.len == 6 and ids.allIt(it == ids[0])
     # The joined bundle is then the one choice, with no conflict.
     check chooseSourceBundle("cls", joinSourceBundles(offers)).conflicts.len == 0
+    # An offer repeated under its own id (many transactions, one bundle) is compared
+    # once and changes nothing: the same union, and every repeat gets it.
+    # Each repeat is another transaction's, as in a capture.
+    proc by(tx: string, o: BundleOffer): BundleOffer =
+      BundleOffer(txHash: tx, bundleId: o.bundleId, bundle: o.bundle)
+    let repeated = @[offers[0], by("0x04", offers[0]), offers[1],
+                     by("0x05", offers[1]), offers[2]]
+    let jr = joinSourceBundles(repeated)
+    check jr.len == 5 and jr.allIt(it.bundleId == joinSourceBundles(offers)[0].bundleId)
+    # …and a clash is still found when its two sides are each repeated.
+    let (sideA, sideX) = (part("0x01", [("a", "A")]), part("0x02", [("a", "X")]))
+    let clashRep = @[sideA, by("0x03", sideA), sideX, by("0x04", sideX)]
+    check joinSourceBundles(clashRep).mapIt(it.bundleId).deduplicate.len == 2
+    # Two DIFFERENT bundles of one transaction are both compared: what is remembered is
+    # the bundle, never the transaction that offered it.
+    let oneTxJoin = joinSourceBundles(@[by("0x09", offers[0]), by("0x09", offers[1])])
+    check toSeq(oneTxJoin[0].bundle["sources"].keys) == @["a", "b", "c"]
     # A path with two texts: nothing joins, and the choice names the conflict.
     let clash = @[part("0x01", [("a", "A")]), part("0x02", [("a", "X"), ("c", "C")])]
     let jc = joinSourceBundles(clash)

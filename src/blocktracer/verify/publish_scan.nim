@@ -22,6 +22,8 @@
 ##   served-tree check excuses it (`upstream_paths.replayExcuseWhyNot`, a transaction
 ##   the served generation does not withhold, and a decision that does not withhold the
 ##   entry's class);
+## * a source bundle kept for a class so withheld that cannot be read back, or is no bundle
+##   with sources, fails by its own name (`served_facts_rules.addSourceBundle`);
 ## * where the transaction's facts withhold its source (`native.replay.sourceWithheld`,
 ##   or an artifact's `bindingRefusal`), the container holds no path but the
 ##   recorder's own, no function name but the recorder's frames and no source view.
@@ -94,11 +96,12 @@ proc reader(v: ServedView): PublishedRead =
     try: (true, parseJson(data), "", data)
     except CatchableError: (true, nil, rel & " is not JSON", data)
 
-proc bundleReferences(v: ServedView, chain, cls: string): ValueReferences =
+proc bundleReferences(v: ServedView, chain, cls: string):
+    tuple[refs: ValueReferences, unusable: seq[ServedObjectFinding]] =
   ## What the origin knows of a class's debug data from its source bundles: every
   ## bundle object under `src/<chain>/<class>/` in the tree or the store (the pointer is
-  ## not one). Each bundle's `sources` keys are paths and the lines of their `content`
-  ## are source lines (`sourceLinesOf`), as the served-tree check reads them.
+  ## not one), as `addSourceBundle` reads it, and each one that it refuses or that cannot be
+  ## read back.
   let prefix = "src/" & chain & "/" & cls & "/"
   var keys = initHashSet[string]()
   if dirExists(v.tree / prefix):
@@ -107,17 +110,15 @@ proc bundleReferences(v: ServedView, chain, cls: string): ValueReferences =
   for k in v.store.list(prefix): keys.incl k
   var lines = initHashSet[string]()
   for key in keys:
-    if not key.endsWith(".json") or key.endsWith("/current.json"): continue
-    let b = v.jsonAt(key)
-    let srcs = (if b != nil and b.kind == JObject: b{"sources"} else: nil)
-    if srcs == nil or srcs.kind != JObject: continue
-    for path, entry in srcs:
-      if path.len > 0 and path notin result.paths: result.paths.add path
-      if entry.kind == JObject and entry{"content"} != nil and entry{"content"}.kind == JString:
-        for l in sourceLinesOf(entry{"content"}.getStr): lines.incl l
-  for l in lines: result.sourceLines.add l
-  result.paths.sort()
-  result.sourceLines.sort()
+    if not key.endsWith(".json") or key == prefix & "current.json": continue
+    let (found, data, why) = v.fetchRel(key)
+    let refused = (if not found or why.len > 0: "cannot be read back"
+                   else: result.refs.addSourceBundle(lines, data))
+    if refused.len > 0: result.unusable.add (key, "[source-bundle] " & unusableBundle(refused))
+  for l in lines: result.refs.sourceLines.add l
+  result.refs.paths.sort()
+  result.refs.sourceLines.sort()
+  result.unusable.sort()
 
 type
   PublishScanInputs* = object
@@ -141,7 +142,8 @@ proc publishScanInputs*(): PublishScanInputs =
 proc servedContainerFindings*(store: ObjectStore, treeDir: string,
                               servedKeys: seq[string],
                               inputs: PublishScanInputs,
-                              fromStore = initHashSet[string]()): seq[string] =
+                              fromStore: HashSet[string],
+                              alreadyServed: var seq[ServedObjectFinding]): seq[string] =
   ## Every finding of the in-process scan (see the module comment) over the keys
   ## `servedKeys` of `treeDir` that a publish into `store` serves: each container among
   ## them, and each trace directory they write into. A key of `fromStore` is read from
@@ -161,6 +163,7 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
     if reg != nil and reg.kind == JObject and reg{"chains"} != nil and
        reg{"chains"}.kind == JObject: reg{"chains"}{chain} else: nil
   template fail(crel, what: string) = result.add crel & ": " & what
+  var unusableNamed = initHashSet[string]()   # a class's bundles are read once per container
   var ownVersions = initTable[string, tuple[versionOf: Table[string, string], error: string]]()
   proc asServed(facts: JsonNode, chain, tx: string,
                 enc: ChainIdentifierEncoding): tuple[facts: JsonNode, error: string] =
@@ -176,6 +179,27 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
     if a.admitted: return ""
     if not judged and not read(sourcePointerPath(chain, cls)).found: return ""
     "the current decision withholds class " & cls & " (" & a.why & ")"
+  proc listedPathWhyNot(chain, tx, factsRel: string, facts: JsonNode, txWithheld: string,
+                        judged, synthetic: bool, groups: seq[seq[string]]): string =
+    ## Why listed upstream paths are not excused in the trace of `tx`, or "": per text, any
+    ## entry listing it whose class the facts resolve (`chooseExcusing`); every other
+    ## condition holds for all chosen entries.
+    let (es, notChosen) = inputs.allow.chooseExcusing(facts{"native"}{"replay"}, groups)
+    if notChosen.len > 0: return factsRel & ": " & notChosen
+    result = replayExcuseWhyNot(facts{"native"}{"replay"}, factsRel, es)
+    if result.len > 0: return
+    if txWithheld.len > 0:
+      return "transaction " & tx & " is withheld by the generation the chain will " &
+        "serve (" & txWithheld & "), and an upstream path never excuses a withheld " &
+        "transaction's content"
+    for e in es:
+      result = decisionWithholds(chain, e.contractClassId, judged, synthetic)
+      if result.len > 0: return
+  proc generationSynthetic(chain: string): bool =
+    let cur = v.jsonAt("d" / chain / "current.json")
+    if cur == nil: return false
+    let s = v.jsonAt("d" / chain / "g" / cur{"generation"}.getStr / "summary.json")
+    s != nil and s{"provenance"}{"kind"}.getStr == "synthetic"
   for crel in containerKeys:
     let dir = crel.parentDir
     let manifest = v.jsonAt(dir / "manifest.json")
@@ -229,11 +253,7 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
       continue
     let cf = decoded.get
     let judged = chainJudgedBySourceDisplay(treeDir, chain)
-    var synthetic = false
-    let cur = v.jsonAt("d" / chain / "current.json")
-    if cur != nil:
-      let s = v.jsonAt("d" / chain / "g" / cur{"generation"}.getStr / "summary.json")
-      synthetic = s != nil and s{"provenance"}{"kind"}.getStr == "synthetic"
+    let synthetic = generationSynthetic(chain)
     let recorderId = row{"recorder"}{"id"}.getStr
     # A TRANSACTION THE SERVED GENERATION WITHHOLDS (its txstate's `sourceWithheld` in
     # the generation the chain will serve, `servedSourceWithheld`; where the rule judges
@@ -256,6 +276,8 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
           let cls = e{"codeHash"}.getStr
           if ad.len > 0 and cls.len > 0: subject.classOfAddress[ad] = cls
           if cls.len > 0 and cls notin codeHashes: codeHashes.add cls
+      # Facts that withhold the transaction show none of its classes either.
+      let factsWithhold = factsWithholding(facts).withholds
       var decisionError = ""
       for cls in codeHashes:
         if txWithheld.len > 0:
@@ -263,13 +285,15 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
           continue
         let a = admissionOf(chain, cls, true, synthetic, read)
         if a.error.len > 0: decisionError = a.error
-        if a.admitted: subject.shown.incl cls else: subject.withheld.incl cls
+        if a.admitted and not factsWithhold: subject.shown.incl cls else: subject.withheld.incl cls
       if decisionError.len > 0:
         fail(crel, "the current decision for its classes cannot be formed: " & decisionError)
         continue
       for cls in codeHashes:
         if cls notin subject.withheld: continue
-        let r = v.bundleReferences(chain, cls)
+        let (r, unusable) = v.bundleReferences(chain, cls)
+        for (key, what) in unusable:
+          if not unusableNamed.containsOrIncl(key): fail(key, what)
         for p in r.paths:
           if p notin subject.references.paths: subject.references.paths.add p
         for l in r.sourceLines: subject.references.sourceLines.add l
@@ -280,19 +304,8 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
       var excuse = sf.excuseGroups.len > 0
       var whyNot = ""
       if excuse:
-        # Per excusable text, any entry listing it whose class these facts resolve
-        # (`chooseExcusing`); every other condition holds for all chosen entries.
-        let (es, notChosen) = inputs.allow.chooseExcusing(facts{"native"}{"replay"}, sf.excuseGroups)
-        if notChosen.len > 0: whyNot = factsRel & ": " & notChosen
-        if whyNot.len == 0: whyNot = replayExcuseWhyNot(facts{"native"}{"replay"}, factsRel, es)
-        if whyNot.len == 0 and txWithheld.len > 0:
-          whyNot = "transaction " & tx & " is withheld by the generation the chain will " &
-            "serve (" & txWithheld & "), and an upstream path never excuses a withheld " &
-            "transaction's content"
-        if whyNot.len == 0:
-          for e in es:
-            whyNot = decisionWithholds(chain, e.contractClassId, judged, synthetic)
-            if whyNot.len > 0: break
+        whyNot = listedPathWhyNot(chain, tx, factsRel, facts, txWithheld, judged, synthetic,
+                                  sf.excuseGroups)
         excuse = whyNot.len == 0
       if not excuse:
         fail(crel, "[private-path] " & sf.member & ": " & sf.what &
@@ -311,7 +324,7 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
           "carries " & $paths & " source path(s), " & $funcs & " source-level function " &
           "name(s) and " & $cf.sourceViewTexts.len & " source view(s)")
 
-  # ── THE OBJECTS BESIDE THE CONTAINERS, for a withheld transaction ─────────────────
+  # ── THE OBJECTS BESIDE THE CONTAINERS ─────────────────────────────────────────────
   #
   # Every trace directory the run writes into (it serves a manifest, a position stream, a
   # call trace, an instruction listing or a container there) is judged with the
@@ -319,20 +332,26 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
   # publish leaves it: where the generation the chain will serve withholds the
   # transaction (`txWithheldTraceFindings`), and where its served facts do
   # (`executedClassFactsFindings`, `executedClassTraceFindings`,
-  # `executedClassPointerFindings`). A directory whose manifest, chain, tx or facts
-  # cannot be read is refused, since what it may serve cannot be judged; one reached
-  # only through a container is the container pass's finding above.
+  # `executedClassPointerFindings`). Whatever the transaction, the side files carry no
+  # private path (`sideFilePrivatePathFindings`) and nothing from the debug information of
+  # a class the current decision withholds (`classWithheldTraceFindings`). A finding of
+  # these two, or of `txWithheldListingFindings` or `executedClassMemberFindings`, on a side
+  # file the origin already serves and this run leaves as it is, goes to `alreadyServed`: it
+  # is reported and does not refuse the run. So does a side file only the origin holds, in a
+  # trace the tree carries, as in the served-tree check, and one the origin cannot return.
+  # A link is no key of a publish (`enumerateTree` yields plain files), so none is uploaded.
+  # A directory whose manifest, chain, tx or facts cannot be read is refused, since what it
+  # may serve cannot be judged; one reached only through a container is the container pass's finding above.
   let served: ServedObjectRead = proc (rel: string): tuple[present: bool, node: JsonNode] =
     let (found, data, why) = v.fetchRel(rel)
     if not found: return (false, nil)
     if why.len > 0: return (true, nil)
     try: (true, parseJson(data)) except CatchableError: (true, nil)
-  const SideFiles = ["manifest.json", "positions.json", "calltrace.json", "instructions.json"]
   var dirs = initOrderedTable[string, bool]()   # dir -> reached through a side file
   for k in servedKeys:
     if not k.startsWith("t/"): continue
     let d = k.parentDir
-    if k.extractFilename in SideFiles: dirs[d] = true
+    if traceFileKind(k) in {tfManifest, tfPositions, tfCalltrace, tfInstructions}: dirs[d] = true
     elif k.endsWith(".ct") and d notin dirs: dirs[d] = false
   var seen = initHashSet[string]()
   template finding(obj, what: string) =
@@ -340,7 +359,50 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
     if line notin seen:
       seen.incl line
       result.add line
+  # The JSON files the tree does not carry and the origin holds, from one scoped listing:
+  # most traces have none of some kind, and asking for each would be a call per trace.
+  var lacking: seq[string]
+  for d, _ in dirs:
+    for f in TraceJsonFiles:
+      if not fileExists(v.tree / d / f): lacking.add d & "/" & f
+  var storedSide = initHashSet[string]()
+  if lacking.len > 0:
+    let listed = v.store.listMetaMany(listingPrefixes(lacking))
+    for k in lacking:
+      if listed.hasKey(k): storedSide.incl k
+  let (storedData, unreadableSide) = v.store.readBack(storedSide)
+  let sideBytes: SideFileRead = proc (rel: string): tuple[present: bool, data: string] =
+    if rel in storedData: return (true, storedData[rel])
+    if not fileExists(v.tree / rel): return (false, "")
+    let (found, data, why) = v.fetchRel(rel)
+    (found, (if why.len > 0: "" else: data))
+  let servedSide: ServedObjectRead = proc (rel: string): tuple[present: bool, node: JsonNode] =
+    let (present, data) = sideBytes(rel)
+    if not present: return (false, nil)
+    try: (true, parseJson(data)) except CatchableError: (true, nil)
+  proc servedAlready(obj: string): bool =
+    ## Whether the origin holds `obj` and the run leaves it as it is: no copy in the
+    ## tree, or the same bytes. A copy that differs refuses the run by itself.
+    if not fileExists(v.tree / obj): return obj in storedSide
+    let (data, outcome) = v.store.fetch(obj)
+    if outcome != foFound: return false
+    try: readFile(v.tree / obj) == data except CatchableError: false
+  template sideFinding(obj, what: string) =
+    if servedAlready(obj):
+      if not seen.containsOrIncl(obj & ": " & what): alreadyServed.add (obj, what)
+    else: finding(obj, what)
+  # A FILE OF NO KNOWN KIND is refused by name, wherever it lies under `t/`.
+  for k in servedKeys:
+    if k.startsWith("t/") and traceFileKind(k) == tfUnknown:
+      sideFinding(k, "[trace-file] " & unknownTraceFile)
   for d, bySide in dirs:
+    for f in TraceJsonFiles:
+      let rel = d & "/" & f
+      if rel in unreadableSide:
+        alreadyServed.add (rel, "[trace] the origin holds this file of trace " & d &
+          " and did not return it in three tries, so a person has to look at it")
+      elif rel in storedSide and f in SideStreamFiles and fileExists(v.tree / d / "manifest.json"):
+        sideFinding(rel, "[unchanged-trace] " & servedTreeOnly)
     let m = v.jsonAt(d / "manifest.json")
     if m == nil or m.kind != JObject:
       if bySide:
@@ -379,18 +441,50 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
         finding(d / "manifest.json", "[trace] " & factsWhy &
           ", so what its trace directory serves cannot be judged")
       continue
-    if chainJudgedBySourceDisplay(treeDir, chain):
-      let withheld = servedSourceWithheld(read, chain, tx, facts{"order"}{"height"}.getInt(-1), enc)
+    for x in factsFormFindings(factsRel, factsNode, facts):
+      finding(x.obj, "[executed-class] " & x.what)
+    let own = recorderOwnPath(row{"recorder"}{"id"}.getStr, tx)
+    let judged = chainJudgedBySourceDisplay(treeDir, chain)
+    let synthetic = generationSynthetic(chain)
+    let w = factsWithholding(facts)
+    var withheld = ""
+    if judged:
+      withheld = servedSourceWithheld(read, chain, tx, facts{"order"}{"height"}.getInt(-1), enc)
       if withheld.len > 0:
         for x in txWithheldTraceFindings(d, m, served, txWithheldReason(tx, withheld)):
           finding(x.obj, "[withheld-trace] " & x.what)
-    let w = factsWithholding(facts)
+        for x in txWithheldListingFindings(d, own, tx, servedSide, txWithheldReason(tx, withheld)):
+          sideFinding(x.obj, "[withheld-trace] " & x.what)
+      elif not w.withholds:
+        var classOfAddress = initTable[string, string]()
+        var shown, hidden = initHashSet[string]()
+        let edges = facts{"codeEdges"}
+        if edges != nil and edges.kind == JArray:
+          for e in edges:
+            let ad = e{"address"}.getStr.toLowerAscii
+            let cls = e{"codeHash"}.getStr
+            if cls.len == 0: continue
+            if ad.len > 0: classOfAddress[ad] = cls
+            if cls in shown or cls in hidden: continue
+            # A decision that cannot be formed shows nothing.
+            let a = admissionOf(chain, cls, true, synthetic, read)
+            if a.error.len == 0 and a.admitted: shown.incl cls else: hidden.incl cls
+        for x in classWithheldTraceFindings(d, own, tx, servedSide, classOfAddress, shown, hidden,
+                                            namesNoClass(edges)):
+          sideFinding(x.obj, "[withheld-class] " & x.what)
+    let whyNotHere = proc (groups: seq[seq[string]]): string =
+      listedPathWhyNot(chain, tx, factsRel, facts, withheld, judged, synthetic, groups)
+    var excusedBeside = 0
+    for x in sideFilePrivatePathFindings(chain, d, sideBytes, inputs.patterns, inputs.allow,
+                                         whyNotHere, excusedBeside):
+      sideFinding(x.obj, "[private-path] " & x.what)
     if w.withholds:
       for x in executedClassFactsFindings(factsRel, facts, w):
         finding(x.obj, "[executed-class] " & x.what)
-      let own = recorderOwnPath(row{"recorder"}{"id"}.getStr, tx)
       for x in executedClassTraceFindings(chain, d, m, own, served, factsRel, w):
         finding(x.obj, "[executed-class] " & x.what)
+      for x in executedClassMemberFindings(d, tx, servedSide, w):
+        sideFinding(x.obj, "[executed-class] " & x.what)
       for x in executedClassPointerFindings(chain, factsRel, facts, w, served):
         finding(x.obj, "[executed-class] " & x.what)
 
@@ -440,6 +534,8 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
       continue
     let chain = k.split('/')[1]
     let tx = k.extractFilename.changeFileExt("")
+    if not isRecord:
+      for x in factsFormFindings(k, f, f): finding(x.obj, "[executed-class] " & x.what)
     if isRecord:
       if not addsReplay(f): continue
       let key = keyOf(chain, tx)
@@ -449,6 +545,8 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
           "serves cannot be judged")
         continue
       f = withReplay(facts, f)
+      for x in factsFormFindings(key.factsPath, facts, f):
+        finding(x.obj, "[executed-class] " & x.what)
     var withheld = ""
     let row = rowOf(chain)
     if row != nil and chainJudgedBySourceDisplay(treeDir, chain):
@@ -461,9 +559,19 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
                                                         withheld, allowsExcuse, excused):
       finding(x.obj, "[private-path] " & x.what)
 
+proc servedContainerFindings*(store: ObjectStore, treeDir: string, servedKeys: seq[string],
+                              inputs: PublishScanInputs,
+                              fromStore = initHashSet[string]()): seq[string] =
+  ## Every finding, whatever the origin already serves: for a caller that judges a whole
+  ## site rather than a publish into one.
+  var already: seq[ServedObjectFinding]
+  result = servedContainerFindings(store, treeDir, servedKeys, inputs, fromStore, already)
+  for a in already: result.add a.obj & ": " & a.what
+
 proc publishContainerScanner*(inputs: PublishScanInputs): ContainerScanner =
   ## The scanner `blocktracer-publish` hands `publisher.publishChain`
   ## (`PublishOptions.containerScanner`).
   result = proc (store: ObjectStore, treeDir: string, servedKeys: seq[string],
-                 fromStore: HashSet[string]): seq[string] =
-    servedContainerFindings(store, treeDir, servedKeys, inputs, fromStore)
+                 fromStore: HashSet[string]): ContainerScanReport =
+    result.findings = servedContainerFindings(store, treeDir, servedKeys, inputs, fromStore,
+                                              result.alreadyServed)

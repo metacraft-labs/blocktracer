@@ -18,13 +18,16 @@
 ## It performs no cryptographic provenance check — v1 has none
 ## (Trace-Artifacts.md §8) — and it recomputes container hashes only structurally.
 
-import std/[json, os, strutils, sets, tables]
-import ./contract/[model, version, ids, searchidx, entrypage, chain_profile, trace_record]
-import ./publish/encoding
+import std/[algorithm, json, os, sequtils, strutils, sets, tables]
+import ./contract/[model, version, ids, searchidx, entrypage, chain_profile, trace_record,
+                   accepted]
+import ./publish/[cache_policy, encoding]
+import ./verify/unpacked_record
 import ./chain/refusal_reasons
 import ./chain/contract_rules
 import ./chain/source_display
 import ./chain/display_decision
+from ./chain/rebuild_records import insideTreePath
 
 type
   ValidationFinding* = object
@@ -63,7 +66,24 @@ type
 
   Validator* = object
     root*: string                 ## filesystem path to the published tree root
+    pointerTargets*: string
+      ## A second, read-only tree that data-plane objects may be resolved
+      ## against when the tree at `root` does not carry them. Empty (the
+      ## default) means every object must be under `root`, as it always was.
+      ##
+      ## It exists for a tree rendered over another deployment's data: the
+      ## tree carries its own pages and the chain pointers it publishes, and
+      ## the generations those pointers name live in a staged copy of the
+      ## bucket they are already in. Lookup is `root` first, then this tree,
+      ## and only for the data-plane prefixes in `PointerTargetPrefixes`. An
+      ## object found here goes through exactly the same checks as one found
+      ## under `root`; an object found in neither is reported as missing.
     findings*: seq[ValidationFinding]
+    objectsRead*: int
+      ## Files the walk read (JSON objects, byte objects, containers).
+    progressEvery*: int
+      ## When positive, a `checked N objects` line goes to stderr every
+      ## `progressEvery` objects read. Zero (the default) prints nothing.
     notMeasured*: seq[ValidationFinding]
       ## ── THE THIRD STATE, AND IT IS NOT A FINDING AND NOT A PASS (CCP-6) ───
       ##
@@ -83,6 +103,8 @@ type
       ## `validateTree` and `validateTreeFindings` keep their signatures and
       ## their behaviour: this channel is reached through `validateTreeReport`,
       ## so nothing that existed before CCP-6 sees a new finding or loses one.
+    unpacked: UnpackedRecord
+      ## What packed containers were found to unpack to; nil, the default, unpacks each.
     visited: HashSet[string]      ## files reached during the walk
     registry: Table[string, JsonNode]  ## chain -> registry entry
     identifierEncodings: Table[string, ChainIdentifierEncoding]
@@ -120,6 +142,17 @@ type
     walkedTx: seq[string]
     walkedBlock: seq[string]
     walkedAddr: seq[string]
+    walkedGeneration: Table[string, string]
+      ## chain -> the generation this run's walk validated in full: the one its
+      ## pointer names, or the override (`runValidation`). What a receipt lists.
+    onlyChain: string
+      ## When set, the walk judges this chain alone: its generation, its source
+      ## bundles, and not the tree's own files (`validateGenerationRun`). Empty: every
+      ## chain and the whole tree.
+    recordCheck: bool
+      ## Whether each chain's accepted-generations record is judged
+      ## (`checkAcceptedRecord`). Off only for the bootstrap's per-generation
+      ## validation, which runs before any record exists.
 
 const
   outcomeOveralls = ["succeeded", "reverted", "partial", "failedWithEffects"]
@@ -158,13 +191,76 @@ proc findingFile*(f: ValidationFinding): string =
   if '/' in f.context: return f.context
   ""
 
+const RegistryRel = "registry/chains.v" & $ContractVersion & ".json"
+  ## The chain registry every chain's recorder pin, profile and identifier
+  ## encoding are read from. Always the tree's own (`PointerTargetPrefixes`).
+
+const PointerTargetPrefixes = ["d", "idx", "t", "src"]
+  ## The data-plane prefixes `Validator.pointerTargets` may stand in for. Pages,
+  ## assets and the registry are the tree's own and are always read from `root`.
+
+proc resolvePath(root, pointerTargets, rel: string): string =
+  ## Where the tree-relative object `rel` is read from: `root / rel` when it is
+  ## there, otherwise `pointerTargets / rel` when that tree is given, `rel` is
+  ## under a data-plane prefix and the object is there. When neither holds it,
+  ## `root / rel`, so a missing object is reported against the tree under test.
+  ##
+  ## THE ONE LOOKUP. Every read of a data-plane object in this module goes through
+  ## it, by `pathOf` or by `treeReader`, so the walk, the source-display checks
+  ## and the display decision all see the same file for the same path.
+  result = root / rel
+  if pointerTargets.len == 0 or fileExists(result): return
+  # Only a plain relative path under a data-plane prefix is looked up there: a
+  # path with an empty, `.` or `..` segment is read from the tree under test alone.
+  let segments = rel.split({DirSep, AltSep})
+  if segments[0] notin PointerTargetPrefixes: return
+  for s in segments:
+    if s in ["", ".", ".."]: return
+  let there = pointerTargets / rel
+  if fileExists(there): result = there
+
+proc pathOf(v: Validator, rel: string): string =
+  ## `resolvePath` for the tree this validator walks.
+  ##
+  ## THE INVARIANT FOR A PATH PRESENT IN BOTH TREES: it is read, and so judged,
+  ## from the tree under test only; the pointer-targets copy is never read for it.
+  ## The tree under test is what is uploaded, so its copy is the one that will be
+  ## served. Walks that list the data plane (`checkEveryPublishedBundle`) list BOTH
+  ## trees, so a path only the pointer-targets tree holds is still seen and judged.
+  resolvePath(v.root, v.pointerTargets, rel)
+
+proc treeReader(v: Validator): PublishedRead =
+  ## A `display_decision.PublishedRead` over the tree this validator walks, resolved
+  ## through `resolvePath`, so the display decision reads the objects the walk reads.
+  ## Its answers are `display_decision.fileReader`'s, over the same lookup.
+  let root = v.root
+  let pointerTargets = v.pointerTargets
+  result = proc (rel: string): tuple[found: bool, node: JsonNode,
+                                     error: string, data: string] =
+    if not insideTreePath(rel): return (true, nil, "'" & rel & "' is not a path below the tree", "")
+    let p = resolvePath(root, pointerTargets, rel)
+    if not fileExists(p): return (false, nil, "", "")
+    var data = ""
+    try:
+      data = readFile(p)
+      return (true, parseJson(data), "", data)
+    except CatchableError as e: return (true, nil, p & ": " & e.msg, data)
+
+proc countObject(v: var Validator) =
+  ## One more object read. The only cost per object is the counter; a line is
+  ## written only every `progressEvery` objects.
+  inc v.objectsRead
+  if v.progressEvery > 0 and v.objectsRead mod v.progressEvery == 0:
+    stderr.writeLine "checked " & $v.objectsRead & " objects"
+
 proc loadJson(v: var Validator, rel: string): JsonNode =
   ## Load a tree-relative file, recording it as reached (walkability).
-  let p = v.root / rel
+  let p = v.pathOf(rel)
   v.visited.incl rel
   if not fileExists(p):
     v.err(rel, "dangling reference — file does not exist")
     return nil
+  v.countObject()
   try:
     result = parseFile(p)
   except CatchableError as e:
@@ -176,6 +272,33 @@ proc need(v: var Validator, n: JsonNode, ctx, field: string): bool =
     v.err(ctx, "missing required field '" & field & "'")
     return false
   true
+
+proc kindPhrase(k: JsonNodeKind): string =
+  case k
+  of JObject: "a JSON object"
+  of JArray: "a JSON array"
+  of JString: "a JSON string"
+  of JInt, JFloat: "a JSON number"
+  of JBool: "a JSON boolean"
+  of JNull: "JSON null"
+
+proc shapeIs(v: var Validator, n: JsonNode, ctx, what: string,
+             want: JsonNodeKind): bool =
+  ## Whether a published object, or one member of it, is of the JSON kind the
+  ## contract gives it. When it is not, a finding names `ctx` and the shape found,
+  ## and the caller reads nothing further from it.
+  ##
+  ## THE WALK READS NO MEMBER OF A NODE WHOSE KIND IT HAS NOT ESTABLISHED. std/json's
+  ## `in`, `hasKey`, `[]` and `items` assert the node's kind, so an object of the wrong
+  ## shape stopped the walk with an AssertionDefect instead of becoming one line of the
+  ## list this validator exists to produce. `{}`, `getElems` and `getStr` are the
+  ## kind-tolerant readers and need no guard.
+  if n != nil and n.kind == want: return true
+  let wanted = (if want == JObject: "an object" elif want == JArray: "an array"
+                else: kindPhrase(want))
+  v.err(ctx, what & " is " & (if n == nil: "absent" else: kindPhrase(n.kind)) &
+        ", not " & wanted & ", so none of its members can be read")
+  false
 
 proc mustBeOneOf(v: var Validator, n: JsonNode, ctx, field: string,
                  allowed: openArray[string]) =
@@ -240,7 +363,7 @@ proc judgeBundle(v: var Validator, bundleRel, chain: string, bundle: JsonNode) =
 proc readIfPresent(v: Validator, rel: string): JsonNode =
   ## A published object, or nil when it is absent or unreadable. For the class
   ## decision, where absence is an answer and not a finding.
-  let p = v.root / rel
+  let p = v.pathOf(rel)
   if not fileExists(p): return nil
   try: parseJson(readFile(p)) except CatchableError: nil
 
@@ -256,7 +379,7 @@ proc classWhyNot(v: var Validator, chain, codeHash: string): string =
   let key = chain & "/" & codeHash
   if key in v.classWhyNotCache: return v.classWhyNotCache[key]
   let a = admissionOf(chain, codeHash, true, chain in v.syntheticChains,
-                      fileReader([v.root]))
+                      v.treeReader())
   result = (if a.admitted: "" elif a.error.len > 0: a.error else: a.why)
   v.classWhyNotCache[key] = result
 
@@ -267,7 +390,7 @@ proc publishedDecisionId(v: var Validator, chain: string,
   ## the client derives the address with (`display_decision.decisionFromPointers`).
   ## `""` with a finding when the pointers cannot form one.
   let d = decisionFromPointers(chain, codeHashes, v.chainInScope(chain),
-                               chain in v.syntheticChains, fileReader([v.root]))
+                               chain in v.syntheticChains, v.treeReader())
   if d.error.len > 0:
     v.err("src/" & chain, "the source pointers of a transaction's classes cannot " &
           "form a display decision: " & d.error)
@@ -333,7 +456,7 @@ proc checkPublishedPositionsAndFrames(v: var Validator, dir, chain: string,
   # THE FRAMES, read once: they attribute both the steps and themselves.
   let crel = dir / "calltrace.json"
   var frames: JsonNode = nil
-  if fileExists(v.root / crel):
+  if fileExists(v.pathOf(crel)):
     let cf = v.loadJson(crel)
     frames = (if cf == nil: nil else: cf{"frame"})
   var spans: seq[FrameSpan]
@@ -351,7 +474,7 @@ proc checkPublishedPositionsAndFrames(v: var Validator, dir, chain: string,
     shownFiles[cls] = files
     for path, content in files: allFiles[path] = content
   let prel = dir / "positions.json"
-  if fileExists(v.root / prel):
+  if fileExists(v.pathOf(prel)):
     let pos = v.loadJson(prel)
     if pos != nil:
       if bundleCount == 0:
@@ -392,44 +515,55 @@ proc checkEveryPublishedBundle(v: var Validator) =
   ## `current.json` pointer and through the address code page
   ## (`client/src/reader.nim` `sourceBundleAt`), so a tree that still carries one the
   ## rule refuses is refused, whoever wrote it.
-  let srcRoot = v.root / "src"
-  if not dirExists(srcRoot): return
-  for chainDir in walkDir(srcRoot):
-    if chainDir.kind != pcDir: continue
-    let chain = extractFilename(chainDir.path)
-    for classDir in walkDir(chainDir.path):
-      if classDir.kind != pcDir: continue
-      for f in walkDir(classDir.path):
-        if f.kind != pcFile or not f.path.endsWith(".json"): continue
-        let rel = relativePath(f.path, v.root).replace('\\', '/')
-        if extractFilename(f.path) == "current.json":
-          # EVERY POINTER NAMES A PUBLISHED BUNDLE. A pointer is read for the
-          # display decision of every transaction that ran the class
-          # (Trace-Artifacts.md §2.1a), not only through a manifest, so a dangling
-          # one is a finding wherever it is.
-          #
-          # AND EVERY POINTER IS ONE A READER CAN ACT ON (`readSourcePointer`): a
-          # withdrawal, or one bundle named by both its id and its path. Any other
-          # pointer is refused by name, wherever it is, because every reader takes
-          # it as admitting nothing and the ingest refuses to address a trace by it.
-          let cur = v.loadJson(rel)
-          if cur == nil: continue
-          let p = readSourcePointer(cur, chain, extractFilename(classDir.path))
-          case p.kind
-          of pkRefused: v.err(rel, p.why)
-          of pkNames:
-            if not fileExists(v.root / p.bundle):
-              v.err(rel, "pointer references a missing bundle: " & p.bundle)
-            else:
-              # THE BUNDLE IS THE BYTES ITS ID NAMES, on every chain (SEC-962).
-              let why = bundleBytesWhyNot(p.sourceBundleId, readFile(v.root / p.bundle),
-                                          p.bundle)
-              if why.len > 0: v.err(rel, why)
-          of pkWithheld, pkAbsent: discard
-          continue
-        let bundle = v.loadJson(rel)
-        if bundle == nil: continue
-        v.judgeBundle(rel, chain, bundle)
+  ##
+  ## With a pointer-targets tree, `/src` is listed in BOTH trees and each path is
+  ## judged once, read through `pathOf` like every other object: the set of bundles
+  ## judged is the set a reader of the deployed bucket can reach. A path in both
+  ## trees is judged from the tree under test's copy only (`pathOf`'s invariant),
+  ## and a path only the pointer-targets tree holds is still listed, so nothing
+  ## there goes unseen.
+  var seen = initHashSet[string]()
+  for base in [v.root, v.pointerTargets]:
+    if base.len == 0 or not dirExists(base / "src"): continue
+    for chainDir in walkDir(base / "src"):
+      if chainDir.kind != pcDir: continue
+      let chain = extractFilename(chainDir.path)
+      if v.onlyChain.len > 0 and chain != v.onlyChain: continue
+      for classDir in walkDir(chainDir.path):
+        if classDir.kind != pcDir: continue
+        for f in walkDir(classDir.path):
+          if f.kind != pcFile or not f.path.endsWith(".json"): continue
+          let rel = relativePath(f.path, base).replace('\\', '/')
+          if rel in seen: continue
+          seen.incl rel
+          if extractFilename(f.path) == "current.json":
+            # EVERY POINTER NAMES A PUBLISHED BUNDLE. A pointer is read for the
+            # display decision of every transaction that ran the class
+            # (Trace-Artifacts.md §2.1a), not only through a manifest, so a dangling
+            # one is a finding wherever it is.
+            #
+            # AND EVERY POINTER IS ONE A READER CAN ACT ON (`readSourcePointer`): a
+            # withdrawal, or one bundle named by both its id and its path. Any other
+            # pointer is refused by name, wherever it is, because every reader takes
+            # it as admitting nothing and the ingest refuses to address a trace by it.
+            let cur = v.loadJson(rel)
+            if cur == nil: continue
+            let p = readSourcePointer(cur, chain, extractFilename(classDir.path))
+            case p.kind
+            of pkRefused: v.err(rel, p.why)
+            of pkNames:
+              if not fileExists(v.pathOf(p.bundle)):
+                v.err(rel, "pointer references a missing bundle: " & p.bundle)
+              else:
+                # THE BUNDLE IS THE BYTES ITS ID NAMES, on every chain.
+                let why = bundleBytesWhyNot(p.sourceBundleId, readFile(v.pathOf(p.bundle)),
+                                            p.bundle)
+                if why.len > 0: v.err(rel, why)
+            of pkWithheld, pkAbsent: discard
+            continue
+          let bundle = v.loadJson(rel)
+          if bundle == nil: continue
+          v.judgeBundle(rel, chain, bundle)
 
 proc checkSourceBundles(v: var Validator, mrel, chain: string, m: JsonNode,
                         filesOf: var Table[string, Table[string, string]]) =
@@ -502,6 +636,7 @@ proc checkContainerAndManifest(v: var Validator, tid, txHash, chain,
   let mrel = dir / "manifest.json"
   let m = v.loadJson(mrel)
   if m == nil: return
+  if not v.shapeIs(m, mrel, "the trace manifest", JObject): return
   # ── AN UNSUPPORTED VERSION IS A REFUSAL, NOT A FINDING ALONGSIDE OTHERS ─────
   #
   # Data-Contract.md §3.1 rule 1: an unknown version token is refused BY NAME and
@@ -592,11 +727,12 @@ proc checkContainerAndManifest(v: var Validator, tid, txHash, chain,
   if "container" in m:
     let c = m["container"]
     let crel = dir / c{"file"}.getStr("trace.ct")
-    let cpath = v.root / crel
+    let cpath = v.pathOf(crel)
     v.visited.incl crel
     if not fileExists(cpath):
       v.err(mrel, "container file missing: " & crel)
     else:
+      v.countObject()
       let stored = readFile(cpath)
       let encField = c{"encoding"}.getStr("")
       let parsed = parseContainerEncoding(encField)
@@ -631,7 +767,8 @@ proc checkContainerAndManifest(v: var Validator, tid, txHash, chain,
                 " (this is the OBJECT AT REST under Content-Encoding '" &
                 $parsed.enc & "'; container.bytes " & $c{"bytes"}.getInt &
                 " is the raw container a loader sees)")
-        if sh.len > 0 and sh != contentHashSha1(stored):
+        let storedIs = contentHashSha1(stored)
+        if sh.len > 0 and sh != storedIs:
           v.err(mrel, "container.storedHash does not match the bytes at rest")
         # THE MIRROR CASE, which is invisible without an arm for it: the
         # manifest records an encoding the publication did not apply.
@@ -639,8 +776,27 @@ proc checkContainerAndManifest(v: var Validator, tid, txHash, chain,
           v.err(mrel, identityButDeclaredEncodedDiagnosis(crel, parsed.enc))
         else:
           # ── AND THE RAW FIGURES, WHEN A DECODER IS IN REACH ───────────────
-          let dec = decodeContainer(stored, parsed.enc)
-          if not dec.ok:
+          # These very bytes may have been unpacked before (`verify/unpacked_record`): then
+          # what they hold is known, and the figures are held to that.
+          var was: Unpacked
+          # An entry only ever spares the unpacking of what conforms. One that disagrees with the
+          # manifest or the overlay is not believed: the bytes are unpacked and speak for themselves.
+          let known = v.unpacked.lookup(storedIs, $parsed.enc, was) and
+            c{"bytes"}.getInt == was.bytes and c{"hash"}.getStr == was.hash and
+            (overlayBytes < 0 or overlayBytes == was.bytes)
+          let dec = if known: (data: "", ok: true, why: "") else: decodeContainer(stored, parsed.enc)
+          if known:
+            discard
+          elif not dec.ok and dec.why != brotliAbsentReason():
+            # CRR-3's second row: the decoder is PRESENT and REFUSES the bytes. That is
+            # a statement about the object, not about the host, so it is a finding,
+            # and it names the object. Only an ABSENT decoder (below) leaves the
+            # check unrun.
+            v.err(mrel, "the object at " & crel & " declares Content-Encoding '" &
+                  $parsed.enc & "' and the decoder refused it (" & dec.why &
+                  "), so what is stored is not a '" & $parsed.enc & "' stream of a " &
+                  "container")
+          elif not dec.ok:
             # THE DIAGNOSIS FIRST, THE MISSING TOOL SECOND. The shared sentence says what
             # the bytes ARE, which is the half a reader has to have before the half about
             # a decoder means anything — and it ends with the remedy, so putting the tool
@@ -654,16 +810,19 @@ proc checkContainerAndManifest(v: var Validator, tid, txHash, chain,
               v.err(mrel, "the object at " & crel & " decompressed under Content-Encoding '" &
                     $parsed.enc & "' and the result does not begin with the CTFS magic, so " &
                     "what was stored was not a container")
+            let hash = contentHashSha1(dec.data)
             if c{"bytes"}.getInt != dec.data.len:
               v.err(mrel, "container.bytes " & $c{"bytes"}.getInt &
                     " != " & $dec.data.len & ", the length of the DECOMPRESSED container")
-            if c{"hash"}.getStr != contentHashSha1(dec.data):
+            if c{"hash"}.getStr != hash:
               v.err(mrel, "container.hash does not match the decompressed container bytes")
             # The overlay advertises what a CLIENT will hold, which is the raw
             # container: it negotiates, so it never sees the stored length.
             if overlayBytes >= 0 and overlayBytes != dec.data.len:
               v.err(mrel, "overlay advertises bytes " & $overlayBytes &
                     " but the decompressed container is " & $dec.data.len & " bytes")
+            if looksLikeContainer(dec.data):
+              v.unpacked.learn(storedIs, $parsed.enc, (dec.data.len, hash))
   # ── THE LISTING'S INSTRUCTION SET AGAINST THE CHAIN'S DECLARED ONE ─────────
   #
   # `instructions.json` states the instruction set its opcode numbers are
@@ -678,7 +837,7 @@ proc checkContainerAndManifest(v: var Validator, tid, txHash, chain,
   # this particular recording; only the program counters say that, and they
   # still have to.
   let irel = dir / "instructions.json"
-  if fileExists(v.root / irel):
+  if fileExists(v.pathOf(irel)):
     let ins = v.loadJson(irel)
     if ins != nil:
       let declaredVm = v.profileFor(chain).vm
@@ -698,9 +857,15 @@ proc checkContainerAndManifest(v: var Validator, tid, txHash, chain,
 
 proc registryFor(v: var Validator, chain: string): JsonNode =
   if chain in v.registry: return v.registry[chain]
-  let reg = v.loadJson("registry" / "chains.v" & $ContractVersion & ".json")
+  let reg = v.loadJson(RegistryRel)
   if reg == nil: return nil
   let chains = reg{"chains"}
+  if chains != nil and chains.kind != JObject:
+    # Reported once per chain: the failure is cached as nil, so the walk's many
+    # reads of this chain's row do not repeat it.
+    discard v.shapeIs(chains, RegistryRel & ".chains", "the registry's 'chains'", JObject)
+    v.registry[chain] = nil
+    return nil
   if chains == nil or chain notin chains:
     v.err("registry", "no recorder pin for chain '" & chain & "'")
     return nil
@@ -849,8 +1014,12 @@ proc checkIdentifierForms(v: var Validator, chain, rel, kind, named: string,
           "', whose display form is '" & shown & "'. The body carries what a " &
           "page renders, and this encoding's rule says that is not it.")
 
+const ValidationReceiptFormat* = "blocktracer/validation-receipt/v1"
+  ## The `format` member of the receipt `validateTreeRunWithReceipt` issues.
+
 proc checkExecTrace(v: var Validator, ctx: string, t: JsonNode,
                     chain, txHash: string, execIds: Table[string, string]) =
+  if not v.shapeIs(t, ctx, "the overlay execution row", JObject): return
   v.mustBeOneOf(t, ctx, "availability", availabilities)
   let avail = t{"availability"}.getStr
   # §2.3a: a structurally-unobservable execution is `absent` WITH a reason,
@@ -905,7 +1074,9 @@ proc checkExecTrace(v: var Validator, ctx: string, t: JsonNode,
     # the pin unconditionally here would make the validator green on precisely
     # the tree the client cannot open — a chain whose containers came from two
     # recorders — which is the one shape this check exists to grade.
-    let rec = if t.hasKey("recorder"): t["recorder"] else: reg{"recorder"}
+    # `{}` rather than `hasKey`: a row of another JSON kind names no recorder, and
+    # is reported as a row by `checkExecTrace` rather than aborting the walk here.
+    let rec = if t{"recorder"} != nil: t{"recorder"} else: reg{"recorder"}
     let prof = reg{"profile"}
     if rec == nil or rec{"id"}.getStr.len == 0 or rec{"build"}.getStr.len == 0:
       v.err(ctx, "no recorder to derive this trace's address from: the overlay " &
@@ -924,7 +1095,7 @@ proc checkExecTrace(v: var Validator, ctx: string, t: JsonNode,
       rec{"build"}.getStr, prof{"hash"}.getStr, reg{"traceSchema"}.getStr, decision)
     let tsh = traceShards(tid)
     let tdir = "t" / tsh.a / tsh.b / tid
-    if not fileExists(v.root / tdir / "manifest.json"):
+    if not fileExists(v.pathOf(tdir / "manifest.json")):
       var pointers: seq[string]
       for cls in decisionHashes: pointers.add "src/" & chain & "/" & cls & "/current.json"
       let why =
@@ -1013,7 +1184,10 @@ proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
   let sh = shardKeyFor(v.encodingFor(chain), KindTransaction, txHash)
   # --- immutable TransactionFacts (§2.3) ---
   let frel = "d" / chain / "tx" / sh / txHash & ".json"
-  let f = v.loadJson(frel)
+  var f = v.loadJson(frel)
+  # Facts of another JSON kind are reported and then read as absent: every member
+  # read below assumes an object.
+  if f != nil and not v.shapeIs(f, frel, "the transaction facts", JObject): f = nil
   # ── THE TWO FORMS, CHECKED ON THE REFERENCE AND ON THE BODY ────────────────
   #
   # OUTSIDE the `f != nil` guard on purpose. `txHash` is the identifier a
@@ -1072,7 +1246,8 @@ proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
       if forbidden in f:
         v.err(frel, "immutable facts must not carry mutable field '" &
               forbidden & "' (four-layer split, §2.3b)")
-    if "executions" in f:
+    if "executions" in f and v.shapeIs(f["executions"], frel & ".executions",
+                                       "the facts' 'executions'", JArray):
       for e in f["executions"]:
         let sel = e{"selector"}.getStr("")
         let eid = e{"executionInputId"}.getStr
@@ -1126,7 +1301,7 @@ proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
   let orel = "d" / chain / "ts" / version / sh / txHash & ".json"
   let ov = v.loadJson(orel)
   # A version of its own is the name of the record's bytes, so the two cannot disagree.
-  if ov != nil and version != tsv and version != ownVersionOf(readFile(v.root / orel)):
+  if ov != nil and version != tsv and version != ownVersionOf(readFile(v.pathOf(orel))):
     v.err(orel, "the record's version is not the name of its content")
   if version == tsv and addsReplay(ov):
     v.err(orel, "the record adds to the transaction's facts, and its state names no version for it")
@@ -1144,10 +1319,12 @@ proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
       let cls = e{"codeHash"}.getStr
       if ad.len > 0 and cls.len > 0: v.currentClassOf[ad] = cls
       if cls.len > 0 and cls notin v.currentCodeHashes: v.currentCodeHashes.add cls
-  if ov != nil:
+  if ov != nil and v.shapeIs(ov, orel, "the trace-selection overlay", JObject):
     if "executions" in ov:
-      for t in ov["executions"]:
-        v.checkExecTrace(orel & ".executions[]", t, chain, txHash, execIds)
+      if v.shapeIs(ov["executions"], orel & ".executions", "the overlay's 'executions'",
+                   JArray):
+        for t in ov["executions"]:
+          v.checkExecTrace(orel & ".executions[]", t, chain, txHash, execIds)
     elif "trace" in ov:
       v.checkExecTrace(orel & ".trace", ov["trace"], chain, txHash, execIds)
     else:
@@ -1164,11 +1341,12 @@ proc checkTransaction(v: var Validator, chain, txHash, gen, tsv: string,
 # ---------------------------------------------------------------------------
 
 proc loadBytes(v: var Validator, rel: string): tuple[data: string, ok: bool] =
-  let p = v.root / rel
+  let p = v.pathOf(rel)
   v.visited.incl rel
   if not fileExists(p):
     v.err(rel, "declared in generation root but missing")
     return ("", false)
+  v.countObject()
   (readFile(p), true)
 
 proc checkEntryPage(v: var Validator, htmlRel, canonicalPath, robots,
@@ -1212,7 +1390,8 @@ proc checkRenderLayer(v: var Validator, chain: string, root: JsonNode) =
   if home != nil:
     var listed = false
     let chains = home{"chains"}
-    if chains != nil:
+    if chains != nil and v.shapeIs(chains, homeRel & " #bt-data.chains",
+                                   "the home page island's 'chains'", JArray):
       for c in chains:
         if c.getStr == chain: listed = true
     if not listed:
@@ -1425,6 +1604,7 @@ proc checkGeneration(v: var Validator, chain, gen: string) =
                            p.getStr.splitFile.name,
                            (if al != nil: al{"address"}.getStr else: ""))
     if al == nil: continue
+    if not v.shapeIs(al, p.getStr, "the address list", JObject): continue
     if "address" in al:
       v.walkedAddr.add al{"address"}.getStr
     for sp in al{"segments"}.getElems: discard v.loadJson(sp.getStr)
@@ -1432,13 +1612,239 @@ proc checkGeneration(v: var Validator, chain, gen: string) =
   v.checkRenderLayer(chain, root)
   v.checkSearchIndices(chain, root)
 
-proc runValidation(root: string): Validator =
+# ── THE TREE'S OWN FILES, AS AN UPLOADER SEES THEM ──────────────────────────
+#
+# The uploaders upload every regular file under the tree (`publisher.enumerateTree`
+# walks regular files and does not follow a link), so one walk over the tree under
+# test, in the same terms, finds what the checks below hold to the contract:
+#
+# * a SYMBOLIC LINK is refused. The publisher skips one, so the bytes behind it are
+#   not uploaded while a check that followed it would have read them; and a link to
+#   a directory can make a walk that follows it endless. The walk does not follow
+#   one, and the finding names it;
+# * an `index.html` is an entry page: the page of an entity the walk reaches is checked
+#   there (`checkEntryPage`), and one at any other path is not judged;
+# * any other HTML file is refused, except `404.html` at the root, the site's
+#   not-found page, which carries no island (`checkNotFoundPage`);
+# * a static host's control file at the root is refused, except `_headers`, which
+#   must be the Content-Encoding and Cache-Control rules the local object store
+#   writes for files the tree holds (`checkHeadersFile`).
+#
+# The scope of the verdict, and what it leaves out, is stated in
+# `docs/data-contract.md` ("Scope").
+
+const
+  NotFoundPage = "404.html"
+    ## The not-found page `static_export` writes at the root (SEO-And-Crawl-Budget.md
+    ## §5, class G0).
+  HostControlFiles = ["_headers", "_redirects", "_routes.json", "_worker.js"]
+    ## The names a static host reads at the root of an uploaded directory as its own
+    ## configuration rather than serving them (Cloudflare Pages:
+    ## https://developers.cloudflare.com/pages/configuration/headers/,
+    ## …/redirects/, …/functions/routing/, …/functions/advanced-mode/).
+
+proc isHtmlName(name: string): bool =
+  let ext = name.splitFile.ext.toLowerAscii
+  ext in [".html", ".htm"]
+
+proc checkHeadersFile(v: var Validator, rel: string) =
+  ## A `_headers` file at the root: Cloudflare Pages' format, a path at column zero
+  ## followed by indented `Name: value` lines
+  ## (https://developers.cloudflare.com/pages/configuration/headers/). The one
+  ## producer of this file (`LocalObjectStore.noteHeaders`) writes the encoding of a
+  ## pre-compressed object and the `cacheControlFor` its key, so that is all one may
+  ## hold: each path names a regular file the tree carries, with no placeholder or
+  ## splat, and each header is `Content-Encoding` with an encoding this build
+  ## implements, or `Cache-Control` with exactly the policy's value for that key. It
+  ## does not check that a rule's encoding is the one the file is stored in.
+  ##
+  ## The file holds printable ASCII and line feeds, and a path the characters of the
+  ## tree's own names (`HeaderPathChars`). A static host decodes and normalises a rule's
+  ## path, and a file lookup stops at a NUL, so with any other character the file looked
+  ## up here and the one the host applies the rule to could differ.
+  const HeaderPathChars = {'A'..'Z', 'a'..'z', '0'..'9', '/', '.', '_', '-', '~', '+', '@', '='}
+  let (body, ok) = v.loadBytes(rel)
+  if not ok: return
+  for i, c in body:
+    if c != '\n' and c notin {' ' .. '~'}:
+      v.err(rel, "holds the byte 0x" & toHex(ord(c), 2) & " at offset " & $i &
+            "; a _headers file here is printable ASCII and line feeds")
+      return
+  var path, target = ""
+  var n = 0
+  for line in body.splitLines:
+    inc n
+    let at = rel & ":" & $n
+    if line.strip.len == 0 or line.strip.startsWith("#"): continue
+    if line[0] notin {' ', '\t'}:
+      path = line.strip
+      target = (if path.startsWith("/"): path[1 .. ^1] else: path)
+      # A path that leaves the tree (`..`, a second leading slash, a backslash) or
+      # walks a link is refused before any lookup, so the check never reads outside
+      # the tree to decide that a rule names "a file in it".
+      var badSeg = false
+      for seg in target.split('/'):
+        if seg.len == 0 or seg == "." or seg == "..": badSeg = true
+      if not path.startsWith("/") or not allCharsInSet(path, HeaderPathChars) or
+         target.len == 0 or target.startsWith("/") or
+         badSeg or
+         not fileExists(v.root / target) or symlinkExists(v.root / target):
+        v.err(at, "the rule's path '" & path & "' names no file in the tree")
+      continue
+    if path.len == 0:
+      v.err(at, "a header line with no path before it")
+      continue
+    let colon = line.find(':')
+    let name = (if colon < 0: line.strip else: line[0 ..< colon].strip)
+    let value = (if colon < 0: "" else: line[colon + 1 .. ^1].strip)
+    if name.toLowerAscii == "cache-control":
+      let want = cacheControlFor(target)
+      if value != want or value.len == 0:
+        v.err(at, "Cache-Control '" & value & "' is not the cache policy's value for '" &
+              path & "'" & (if want.len > 0: ", '" & want & "'" else: ": it has none"))
+      continue
+    if name.toLowerAscii != "content-encoding":
+      v.err(at, "sets '" & name & "'; a _headers rule here sets Content-Encoding and " &
+            "Cache-Control only")
+      continue
+    let enc = parseContainerEncoding(value)
+    if not enc.ok or value.len == 0:
+      v.err(at, "Content-Encoding '" & value & "' is not an encoding this build " &
+            "implements")
+
+proc checkNotFoundPage(v: var Validator, rel: string) =
+  ## The root `404.html`. It is no entity's page, so it inlines no data: the island's
+  ## id may not occur in it at all (`islandTokenAt`, the reserved-word reading).
+  let (html, ok) = v.loadBytes(rel)
+  if not ok: return
+  if islandTokenAt(html) >= 0:
+    v.err(rel, "carries the #bt-data island's id, and the not-found page inlines no data")
+
+proc treePages(v: var Validator): seq[string] =
+  ## One walk over the tree under test, in the uploader's terms (see above). Returns
+  ## the `index.html` pages, sorted; records every other finding on the way. The
+  ## pages themselves are checked where their entities are walked (`checkEntryPage`).
+  if not dirExists(v.root): return
+  var workerReported = false
+  for rel0 in walkDirRec(v.root, yieldFilter = {pcFile, pcLinkToFile, pcLinkToDir},
+                         followFilter = {pcDir}, relative = true):
+    let rel = rel0.replace('\\', '/')
+    let parts = rel.split('/')
+    if symlinkExists(v.root / rel):
+      v.err(rel, "is a symbolic link; the tree is uploaded as regular files and a " &
+            "link is not one, so it is refused rather than followed")
+      continue
+    if parts[0] == "_worker.js":
+      if not workerReported:
+        workerReported = true
+        v.err("_worker.js", "is a static host's control file, not content; the tree " &
+              "carries no control file but _headers")
+      continue
+    if parts.len == 1 and parts[0] in HostControlFiles:
+      if parts[0] == "_headers": v.checkHeadersFile(rel)
+      else:
+        v.err(rel, "is a static host's control file, not content; the tree carries " &
+              "no control file but _headers")
+      continue
+    let name = parts[^1]
+    if name == "index.html":
+      result.add rel
+    elif rel == NotFoundPage:
+      v.checkNotFoundPage(rel)
+    elif isHtmlName(name):
+      v.err(rel, "is an HTML file and not a page: the explorer's pages are " &
+            "index.html at a route's path and 404.html at the root")
+  result.sort()
+
+
+# ── THE ACCEPTED-GENERATIONS RECORD, AS PUBLISHED ───────────────────────────
+#
+# `d/<chain>/accepted.json` (`contract/accepted`) lists the generations that passed
+# validation in full, append-only and hash-chained, and the chain pointer records
+# its head (`acceptedHead`). Its one writer is the publisher, from a validation
+# receipt. What is judged here is the record itself: that it parses, that its chain
+# verifies, that the pointer names its head, and that every generation it lists is
+# still published with the root bytes it was accepted with, at the schema floor,
+# under a rule set this validator knows. Which pages may be judged against which
+# accepted generation is not decided here.
+
+proc checkAcceptedRecord(v: var Validator, chain: string) =
+  ## Judge `chain`'s accepted-generations record (see above). A tree with no record
+  ## and no `acceptedHead` has nothing to judge.
+  let recRel = acceptedPath(chain)
+  let curRel = "d" / chain / "current.json"
+  let pointer = v.readIfPresent(curRel)
+  let headNode = (if pointer != nil and pointer.kind == JObject: pointer{"acceptedHead"}
+                  else: nil)
+  let headStr = (if headNode != nil and headNode.kind == JString: headNode.getStr else: "")
+  if headNode != nil and headNode.kind != JString:
+    v.err(curRel, "records acceptedHead " & $headNode & ", which is not a string")
+    return
+  let recFile = v.pathOf(recRel)
+  if not fileExists(recFile):
+    if headNode != nil:
+      v.err(curRel, "records acceptedHead " & headStr & ", and there is no " & recRel &
+            " for it to be the head of: the record was removed")
+    return
+  v.countObject()
+  let (rec, perr) = parseAccepted(readFile(recFile), chain)
+  if perr.len > 0:
+    v.err(recRel, "is not an accepted-generations record: " & perr)
+    return
+  let (hashes, cerr) = verifyChain(rec)
+  if cerr.len > 0:
+    v.err(recRel, "its hash chain does not verify: " & cerr)
+    return
+  if headStr.len == 0:
+    v.err(curRel, "records no acceptedHead, and " & recRel & " exists: the pointer " &
+          "must name the record's head as of its flip")
+    return
+  if headStr notin hashes:
+    v.err(curRel, "records acceptedHead " & headStr & ", which is the hash of no entry " &
+          "of " & recRel & " (" & $rec.entries.len & " entries" &
+          (if hashes.len > 0: ", last " & hashes[^1] else: "") &
+          "): the record was truncated or the head belongs to another record")
+    return
+  for e in rec.entries:
+    let ctx = recRel & ".entries[" & e.generation & "]"
+    let rootRel = rootPath(chain, e.generation)
+    let rootFile = v.pathOf(rootRel)
+    if not fileExists(rootFile):
+      v.err(ctx, "lists generation '" & e.generation & "', and its root " & rootRel &
+            " is not published: the generation is partial")
+      continue
+    let bytes = readFile(rootFile)
+    let why = entryWhyNot(e.generation, e.artifactSchemaVersion, e.rootSha256,
+                          e.validatedUnder, declaredVersionOf(bytes))
+    if why.len > 0:
+      v.err(ctx, why)
+    elif rootDigest(bytes) != e.rootSha256:
+      v.err(ctx, "lists generation '" & e.generation & "' with root digest " &
+            e.rootSha256 & ", and " & rootRel & " now hashes to " & rootDigest(bytes) &
+            ": the root changed after it was accepted")
+
+
+proc runValidation(root: string, pointerTargets = "", progressEvery = 0,
+                   generationOverride = initTable[string, string](),
+                   recordCheck = true, onlyChain = "", unpacked: UnpackedRecord = nil): Validator =
   ## THE ONE WALK. Everything public below is this, read differently — which is
   ## the property `validateTree`'s own doc comment asks for ("ONE walk and one
   ## sentence per finding rather than two implementations that can drift"), and
   ## which adding a second entry point would have broken if it had copied the
   ## body instead of calling it.
-  result = Validator(root: root, visited: initHashSet[string]())
+  result = Validator(root: root, pointerTargets: pointerTargets,
+                     progressEvery: progressEvery, recordCheck: recordCheck,
+                     onlyChain: onlyChain, unpacked: unpacked,
+                     visited: initHashSet[string]())
+  # A pointer-targets tree that was asked for and is not there is a finding, not
+  # a silent fall back to `root` alone: the caller said the pointers' targets
+  # live there, so validating without it would report every one as dangling
+  # for the wrong reason, or, worse, find nothing to check.
+  if pointerTargets.len > 0 and not dirExists(pointerTargets):
+    result.findings.add ValidationFinding(
+      context: pointerTargets,
+      message: "the pointer-targets tree " & pointerTargets & " does not exist")
+    return
   let crel = "d"  # discover chains under /d
   if not dirExists(root / crel):
     # THE CONTEXT IS THE ROOT ITSELF, which is the file this finding is about as
@@ -1448,21 +1854,46 @@ proc runValidation(root: string): Validator =
     result.findings.add ValidationFinding(
       context: root / "d", message: "no /d data plane found under " & root)
     return
+  # ── A TREE THAT PUBLISHES CHAINS CARRIES THEIR REGISTRY, CHECKED UP FRONT ─────
+  #
+  # Every chain's recorder pin, profile and identifier encoding are read from the
+  # registry, so without it no trace address and no shard path in the tree can be
+  # derived. Its absence used to be reported only when some later check happened to
+  # read a registry row, so whether it was named at all depended on what else the
+  # tree held. It is the tree's own file (`PointerTargetPrefixes`), so it is looked
+  # for in `root` alone.
+  var publishesChains = false
+  for chainDir in walkDir(root / crel):
+    if chainDir.kind == pcDir: publishesChains = true; break
+  if publishesChains and not fileExists(root / RegistryRel):
+    result.err(RegistryRel, "the tree publishes chains under d/ and carries no chain " &
+               "registry; every chain's recorder pin, profile and identifier encoding " &
+               "are read from it, so none of its trace addresses or shard paths can be " &
+               "derived")
   for chainDir in walkDir(root / crel):
     if chainDir.kind != pcDir: continue
     let chain = extractFilename(chainDir.path)
+    if onlyChain.len > 0 and chain != onlyChain: continue
     let cur = result.loadJson("d" / chain / "current.json")
     if cur == nil: continue
     for field in ["chain", "generation", "head", "finalized"]:
       discard result.need(cur, "d" / chain / "current.json", field)
-    let gen = cur{"generation"}.getStr
+    let gen = generationOverride.getOrDefault(chain, cur{"generation"}.getStr)
     if gen.len > 0:
+      result.walkedGeneration[chain] = gen
       result.checkGeneration(chain, gen)
+    # The chain's accepted-generations record, judged on its own: no page is
+    # judged against it (`checkAcceptedRecord`).
+    if result.recordCheck: result.checkAcceptedRecord(chain)
   # Every published source bundle, after every generation, so each chain's synthetic
   # declaration is known (`checkEveryPublishedBundle`).
   result.checkEveryPublishedBundle()
+  # The tree's own files, as an uploader sees them: a link, a stray HTML file or a
+  # host control file is a finding (`treePages`). Not in the one-chain walk, which
+  # judges a generation, not an upload.
+  if onlyChain.len == 0: discard result.treePages()
 
-proc validateTreeFindings*(root: string): seq[ValidationFinding] =
+proc validateTreeFindings*(root: string, pointerTargets = ""): seq[ValidationFinding] =
   ## Validate a published tree rooted at `root`. Returns the findings — empty
   ## means the tree conforms to contract version `ContractVersion`.
   ##
@@ -1472,17 +1903,20 @@ proc validateTreeFindings*(root: string): seq[ValidationFinding] =
   ## reference names a path that is not on disk, which is precisely the case a
   ## scan over "tokens that exist" cannot find, and it is the commonest finding
   ## this check produces.
-  runValidation(root).findings
+  ##
+  ## `pointerTargets`, when given, is a read-only tree the data plane may be
+  ## resolved against too; see `Validator.pointerTargets`.
+  runValidation(root, pointerTargets).findings
 
-proc validateTree*(root: string): seq[string] =
+proc validateTree*(root: string, pointerTargets = ""): seq[string] =
   ## Validate a published tree rooted at `root`. Returns the list of conformance
   ## errors — empty means the tree conforms to contract version `ContractVersion`.
   ##
   ## Defined as `validateTreeFindings` rendered, so there is ONE walk and one
   ## sentence per finding rather than two implementations that can drift.
-  for f in validateTreeFindings(root): result.add f.errorLine
+  for f in validateTreeFindings(root, pointerTargets): result.add f.errorLine
 
-proc validateTreeReport*(root: string):
+proc validateTreeReport*(root: string, pointerTargets = ""):
     tuple[findings, notMeasured: seq[ValidationFinding]] =
   ## `validateTreeFindings` PLUS the checks that could not be run and why.
   ##
@@ -1492,5 +1926,99 @@ proc validateTreeReport*(root: string):
   ## report what it did not look at — `blocktracer-validate` and
   ## `blocktracer-conformance` — and a check nobody reports as unrun is a check
   ## that silently became optional.
-  let v = runValidation(root)
+  let v = runValidation(root, pointerTargets)
+  (v.findings, v.notMeasured)
+
+const
+  ExitConforms* = 0
+    ## `blocktracer-validate`'s exit status when the tree conforms and every check ran.
+  ExitFindings* = 1
+    ## ... when the tree has at least one conformance finding.
+  ExitUsage* = 2
+    ## ... on a usage error: no tree was read.
+  ExitNotMeasured* = 3
+    ## ... when the tree has no finding and at least one check could not be run
+    ## (`Validator.notMeasured`: today, a pre-compressed object with no decoder on
+    ## PATH; a decoder that is present and refuses the bytes is a finding). Such a tree is not reported as conforming: a
+    ## check that did not run is not a check that passed, and every caller that
+    ## gates an upload on this command reads any non-zero status as a refusal.
+
+func verdictExitCode*(failed: bool, notMeasured: int): int =
+  ## THE ONE EXIT-STATUS SCHEME for a conformance verdict, shared by
+  ## `blocktracer-validate` and `blocktracer-conformance`. A failure outranks a
+  ## check that could not be run: the tree is refused either way, and a failure is
+  ## the stronger statement about it.
+  if failed: ExitFindings
+  elif notMeasured > 0: ExitNotMeasured
+  else: ExitConforms
+
+func validateExitCode*(findings, notMeasured: openArray[ValidationFinding]): int =
+  ## `verdictExitCode` for one validator run.
+  verdictExitCode(findings.len > 0, notMeasured.len)
+
+proc validateTreeRun*(root: string, pointerTargets = "", progressEvery = 0):
+    tuple[findings, notMeasured: seq[ValidationFinding], objects: int] =
+  ## `validateTreeReport` plus the number of objects the walk read, with an
+  ## optional `checked N objects` line on stderr every `progressEvery` objects.
+  ## The command-line validator uses it; the findings are the same walk's.
+  let v = runValidation(root, pointerTargets, progressEvery)
+  (v.findings, v.notMeasured, v.objectsRead)
+
+proc validateTreeRunWithReceipt*(root: string, pointerTargets = "", progressEvery = 0,
+                                 unpackedRecord = ""):
+    tuple[findings, notMeasured: seq[ValidationFinding], objects: int,
+          receipt: JsonNode] =
+  ## `validateTreeRun` plus the VALIDATION RECEIPT the publisher appends accepted
+  ## entries from (`publish/publisher`, `--accept-receipt`): for each chain, the
+  ## generation the walk validated in full, the SHA-256 of its root's exact bytes,
+  ## the `artifactSchemaVersion` the root declares, and the rule set it was validated
+  ## under (`ValidationRules`). `receipt` is nil unless the tree conforms with every
+  ## check run: a receipt is never issued for a tree that was refused. A root below
+  ## the schema floor, or one that declares no version, is a finding here, so the
+  ## run that would have issued its receipt does not conform.
+  ##
+  ## `unpackedRecord` names a file of the caller's that keeps what each packed container was
+  ## found to unpack to (`verify/unpacked_record`), so that the next walk unpacks only new ones.
+  let unpacked = if unpackedRecord.len == 0: nil else: openUnpackedRecord(unpackedRecord)
+  var v = runValidation(root, pointerTargets, progressEvery, unpacked = unpacked)
+  unpacked.close(whole = v.findings.len == 0 and v.notMeasured.len == 0)
+  var gens = newJArray()
+  var chains = toSeq(v.walkedGeneration.keys)
+  chains.sort()
+  var complete = true
+  for chain in chains:
+    let gen = v.walkedGeneration[chain]
+    let rel = rootPath(chain, gen)
+    let p = resolvePath(root, pointerTargets, rel)
+    if not fileExists(p):
+      complete = false   # walked, so a finding names it already; never guess
+      continue
+    let bytes = readFile(p)
+    let asv = declaredVersionOf(bytes)
+    if asv < MinArtifactSchemaVersion:
+      v.err(rel, "declares " & (if asv < 0: "no artifactSchemaVersion" else:
+            "artifactSchemaVersion " & $asv) & ", and a generation is accepted only " &
+            "at the schema floor " & $MinArtifactSchemaVersion & " or above: no " &
+            "validation receipt is issued for it")
+      continue
+    gens.add %*{"chain": chain, "generation": gen, "rootSha256": rootDigest(bytes),
+                "artifactSchemaVersion": asv, "validatedUnder": ValidationRules}
+  result.findings = v.findings
+  result.notMeasured = v.notMeasured
+  result.objects = v.objectsRead
+  if not complete or validateExitCode(v.findings, v.notMeasured) != ExitConforms: return
+  result.receipt = %*{"format": ValidationReceiptFormat, "generations": gens}
+
+proc validateGenerationRun*(root, chain, generation: string, pointerTargets = ""):
+    tuple[findings, notMeasured: seq[ValidationFinding]] =
+  ## Validate generation `generation` of `chain` in full, as if the chain pointer named
+  ## it: its root, maps and every object they reach, under the same rules as the
+  ## current generation. Only `chain` is walked, so another chain's findings, and the
+  ## tree's own files, do not fail it. The accepted-generations record is not
+  ## judged: this is the bootstrap's per-generation check, run before any record
+  ## exists (`blocktracer_accept_generations`).
+  var o = initTable[string, string]()
+  o[chain] = generation
+  let v = runValidation(root, pointerTargets, generationOverride = o,
+                        recordCheck = false, onlyChain = chain)
   (v.findings, v.notMeasured)

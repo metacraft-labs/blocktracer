@@ -25,6 +25,7 @@ nimcache/
 /src/blocktracer_demo_gen
 /src/blocktracer_validate
 /src/blocktracer_publish
+/src/blocktracer_accept_generations
 # The conformance kit's two commands, built the same way by `just conformance`
 # and `just client-conformance`.
 /src/blocktracer_client_conformance
@@ -51,7 +52,10 @@ nimcache/
 /tests/trehearse
 /tests/tverifypublished
 /tests/tcontainerencoding
+/tests/tservedcontainer
 /tests/tservedtrees
+/tests/tunpackedrecord
+/tests/tscanonce
 
 # Generated output trees. `demo-site-2` is the determinism check's second
 # tree (`just demo-gen out=demo-site-2` in CI), which the first .gitignore

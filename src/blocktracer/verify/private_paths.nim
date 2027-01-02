@@ -59,6 +59,7 @@ type
     regex*: string
     description*: string
     prog: seq[seq[Rx]]     ## the parsed alternatives of the whole expression
+    needs: set[char]       ## characters that every match holds (`neededChars`)
 
   PrivatePathPatterns* = object
     ## The loaded file: its patterns in file order, and the sha256 of its bytes (a
@@ -208,6 +209,22 @@ proc compileRegex(regex: string): seq[seq[Rx]] =
   result = parseAlternatives(regex, i, 0)
   if i < regex.len: refuse("an unmatched ')' at offset " & $i)
 
+proc neededChars(alts: seq[seq[Rx]]): set[char] =
+  ## The characters that a text must hold for any of `alts` to match in it: those that every
+  ## alternative spells out itself. Anything less plain than one spelled character (a class, a
+  ## repetition that may be left out) adds nothing, so a text without one of these cannot match.
+  result = {'\0' .. '\255'}
+  for alt in alts:
+    var here: set[char]
+    for n in alt:
+      case n.kind
+      of rxChar: here.incl n.ch
+      of rxGroup: here = here + neededChars(n.alts)
+      of rxRepeat:
+        if n.lo > 0: here = here + neededChars(@[@[n.inner]])
+      of rxAny, rxClass, rxStart, rxEnd: discard
+    result = result * here
+
 # ── The matcher: backtracking over the parsed expression, by continuation. Each
 # step either consumes one byte or asserts a position, so it terminates; the
 # patterns are short, and a text is searched from every start position.
@@ -248,10 +265,17 @@ proc matches*(p: PrivatePathPattern, text: string): bool =
       if matchSeq(text, alt, 0, start, done): return true
   false
 
+when defined(btCountPatternSearches):
+  var patternSearches* {.threadvar.}: int
+    ## How many texts were searched so far. For the tests, which define the switch.
+
 proc firstMatching*(ps: PrivatePathPatterns, text: string): string =
   ## The name of the first pattern, in file order, that `text` holds; `""` when none.
+  when defined(btCountPatternSearches): inc patternSearches
+  var held: set[char]
+  for c in text: held.incl c
   for p in ps.patterns:
-    if p.matches(text): return p.name
+    if p.needs <= held and p.matches(text): return p.name
   ""
 
 proc parsePrivatePathPatterns*(bytes, at: string): tuple[patterns: PrivatePathPatterns,
@@ -284,6 +308,7 @@ proc parsePrivatePathPatterns*(bytes, at: string): tuple[patterns: PrivatePathPa
     try: pat.prog = compileRegex(pat.regex)
     except RegexSubsetError as e:
       return (PrivatePathPatterns(), where & " (" & name & ") leaves the portable subset: " & e.msg)
+    pat.needs = neededChars(pat.prog)
     if pat.matches(""): return (PrivatePathPatterns(), where & " (" & name & ") matches the empty text")
     res.patterns.add pat
   (res, "")

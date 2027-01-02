@@ -40,6 +40,8 @@
 import std/strutils
 import ./source_highlight
 export source_highlight
+import ./live_frame_gate
+export live_frame_gate
 
 # ---------------------------------------------------------------------------
 # Phases — Page-Descriptions §8: "Loading is phased and honest — fetching,
@@ -77,6 +79,11 @@ type
       ## `spFetching`, because nothing is being fetched, and distinct from
       ## `spUnavailable`, because a session CAN exist once generation runs.
       ## Collapsing either pair would make the route offer the wrong action.
+    spNotPublished = "notPublished"
+      ## The transaction was recorded, and no recording is published at the address
+      ## its source pointers give now. Distinct from `spAwaitingGeneration`, because
+      ## there is nothing here a visitor can ask to have generated, and from
+      ## `spUnavailable`, because a recording is possible.
     spUnavailable = "unavailable"
       ## No session will open. `unavailableReason` says why, and the route
       ## renders metadata with no debugging affordance (§7.0's `absent` /
@@ -111,6 +118,7 @@ func phaseLabel*(p: SessionPhase): string =
   # enum (`onDemand`) as a badge, and from `roleLabel`, which used to print
   # `feePayer`. The two labels below now say what the sentence under them
   # elaborates, so a reader who only reads headings still learns the state.
+  of spNotPublished: "No recording published here"
   of spUnavailable: "No trace, and none possible"
 
 func phaseShortLabel*(p: SessionPhase): string =
@@ -128,6 +136,7 @@ func phaseShortLabel*(p: SessionPhase): string =
   of spPositioning: "Positioning"
   of spReady: "Stepping"
   of spAwaitingGeneration: "Not recorded"
+  of spNotPublished: "Not published"
   of spUnavailable: "Not recordable"
 
 # ---------------------------------------------------------------------------
@@ -1621,6 +1630,10 @@ type
     timeCoordinate*: int      ## the `?t=` the URL asked for; 0 when absent
     containerPath*: string    ## the published container, for the download action
     containerBytes*: int
+    liveFrameGate*: LiveFrameGate
+      ## Which steps ran in a class whose source may be shown, for the call trace
+      ## the replay engine draws after hydration (`live_frame_gate`). The page
+      ## carries it in the source island; the served call trace is already gated.
     traceContentHash*: string
       ## `traceContentHash` of the artifact this page currently recommends
       ## (Trace-Artifacts.md §2.8), algorithm tag and all.
@@ -1654,7 +1667,7 @@ type
 func opensASession*(v: DebugSessionView): bool =
   ## Whether this route may present a debugging affordance at all.
   ## §7.0: `absent` and `unsupported` get "no debugger, and no pretence of one".
-  v.phase != spUnavailable
+  v.phase notin {spUnavailable, spNotPublished}
 
 func engineLive*(v: DebugSessionView): bool =
   ## Whether the controls can actually move time. The one predicate the
@@ -2027,3 +2040,11 @@ const Copyable* = "copyable"
 
 func joinLanguages*(v: DebugSessionView): string =
   v.languages.join(", ")
+
+proc hideSharedPanes*(v: var DebugSessionView) =
+  ## The State and Event Log panes of a gated page (`mountsSharedPanes` is
+  ## false): one sentence each, `HiddenSharedPaneNote`, instead of the engine's
+  ## values and events. The call trace is not touched; its rows are gated one by
+  ## one (`gateLiveFrame`).
+  v.state = StatePane(note: HiddenSharedPaneNote)
+  v.eventLog = EventLogPane(note: HiddenSharedPaneNote)

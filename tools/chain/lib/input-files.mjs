@@ -10,7 +10,8 @@
 // An input that is there and cannot be opened is refused, never taken as absent. A hard link is the
 // file itself; the kernel lets an account make one only to a file it may write
 // (`fs.protected_hardlinks`).
-import { openSync, closeSync, fstatSync, readFileSync, readdirSync, existsSync, constants as C } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { openSync, closeSync, fstatSync, readFileSync, readSync, readdirSync, existsSync, constants as C } from 'node:fs';
 import { resolve } from 'node:path';
 
 export class InputFileRefused extends Error {
@@ -65,6 +66,42 @@ export function readInputFile(path) {
   try {
     if (!fstatSync(fd).isFile()) throw new InputFileRefused(`${path} is not a regular file`);
     return readFileSync(fd);
+  } finally { closeSync(fd); }
+}
+
+// `mtime` is what a program can set, `ctime` is the file system's own: the last change of bytes, owner, rights or links.
+const told = (st) => ({ size: String(st.size), mtime: String(st.mtimeNs), ctime: String(st.ctimeNs), ino: String(st.ino), dev: String(st.dev) });
+
+/** What the file system says of the input `path` (size, mtime, ctime, ino, dev, as text), or null when it is not there. */
+export function statInputFile(path) {
+  const fd = openPlain(path, FILE);
+  if (fd === null) return null;
+  try {
+    const st = fstatSync(fd, { bigint: true });
+    if (!st.isFile()) throw new InputFileRefused(`${path} is not a regular file`);
+    return told(st);
+  } finally { closeSync(fd); }
+}
+
+const CHUNK = Buffer.allocUnsafe(1 << 20);
+
+/** The sha256 and length of the input `path`, read once, and what the file system said of the very
+ *  file that was read; null when it is not there. A file that changes while it is read is refused. */
+export function digestInputFile(path) {
+  const fd = openPlain(path, FILE);
+  if (fd === null) return null;
+  try {
+    const before = fstatSync(fd, { bigint: true });
+    if (!before.isFile()) throw new InputFileRefused(`${path} is not a regular file`);
+    const h = createHash('sha256');
+    let bytes = 0;
+    for (let n; (n = readSync(fd, CHUNK, 0, CHUNK.length, null)) > 0;) { h.update(CHUNK.subarray(0, n)); bytes += n; }
+    const stat = told(before);
+    const after = told(fstatSync(fd, { bigint: true }));
+    if (JSON.stringify(stat) !== JSON.stringify(after) || String(bytes) !== stat.size) {
+      throw new InputFileRefused(`${path} changed while it was read`);
+    }
+    return { sha256: h.digest('hex'), bytes, stat };
   } finally { closeSync(fd); }
 }
 

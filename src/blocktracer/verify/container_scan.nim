@@ -100,6 +100,9 @@ type
     entryStep*, exitStep*: uint64
     depth*: int
     address*: string
+    addressUnknown*: bool
+      ## The argument is there and is not one text that says something: which class ran in
+      ## the call is not known. A call without the argument is the recorder's own frame.
 
   ValueText* = object
     ## One text a decoded variable value carries — a string, a raw or error text,
@@ -377,8 +380,9 @@ proc rawStrings*(payload: openArray[byte], minLen = MinRawStringLen): seq[string
   ## The printable runs (`rawRunsAt`) of a member's stored bytes, each once, in
   ## order of first appearance — what `strings(1)` would print. They let the check
   ## judge a text that sits in a member outside the structures this module decodes.
+  var seen = initHashSet[string]()
   for (_, s) in rawRunsAt(payload, minLen):
-    if s notin result: result.add s
+    if not seen.containsOrIncl(s): result.add s
 
 proc decodeContainerFacts*(raw: string): Result[ContainerFacts, string] =
   ## Decode a RAW container (after any transport encoding is undone) in full with
@@ -484,7 +488,10 @@ proc decodeContainerFacts*(raw: string): Result[ContainerFacts, string] =
       let name = ? r.varname(a.varnameId)
       if name == ContractAddressArg:
         let v = decodeValueBytesToJson(a.value)
-        call.address = (if v.kind == JObject: v{"text"}.getStr else: "")
+        let said = (if v.kind == JObject and v{"kind"}.getStr == "String": v{"text"}.getStr
+                    else: "")
+        if said.len == 0 or call.address.len > 0: call.addressUnknown = true
+        call.address = said
       ? facts.addValue(-1, ck, int(a.varnameId), "call " & $k & ", argument #" &
                        $a.varnameId, a.value)
     if c.returnValue.len > 0 and
@@ -528,6 +535,17 @@ proc privatePathShape*(text: string, patterns: PrivatePathPatterns): string =
   ## trace must never carry (Source-Resolution §4.4).
   let name = patterns.firstMatching(text)
   if name.len > 0: "pattern " & name else: ""
+
+type ShapeMemo = Table[string, string]
+  ## What `privatePathShape` said of each text of ONE container under ONE set of patterns.
+  ## A recording repeats the same few texts once per step, and the answer depends on the text
+  ## and the patterns alone. The table compares whole texts, so no two texts share an answer.
+
+proc shapeOf(memo: var ShapeMemo, text: string, patterns: PrivatePathPatterns): string =
+  ## `privatePathShape`, asked once for each distinct text.
+  memo.withValue(text, known): return known[]
+  result = privatePathShape(text, patterns)
+  memo[text] = result
 
 proc containsToken*(text, name: string): bool =
   ## Whether `name` occurs in `text` with no identifier character (letter, digit
@@ -575,12 +593,13 @@ proc privatePathFindings*(f: ContainerFacts, patterns: PrivatePathPatterns,
   ## copy of a listed path among them — and every other member's bytes are judged
   ## unchanged.
   var hit = initHashSet[string]()   # member stems a non-excusable finding covers
+  var memo: ShapeMemo
   proc judge(member: string, stems: openArray[string],
              texts: openArray[tuple[at, text: string]], acc: var seq[ScanFinding]) =
     var count = 0
     var first = ""
     for t in texts:
-      let shape = privatePathShape(t.text, patterns)
+      let shape = memo.shapeOf(t.text, patterns)
       if shape.len > 0:
         inc count
         if first.len == 0: first = t.at & " (" & shape & ")"
@@ -663,7 +682,7 @@ proc privatePathFindings*(f: ContainerFacts, patterns: PrivatePathPatterns,
                 if e notin excuse: excuse.add e
     else:
       for s in rawStrings(m.payload):
-        let x = privatePathShape(s, patterns)
+        let x = memo.shapeOf(s, patterns)
         if x.len > 0:
           shape = x
           break
@@ -679,8 +698,12 @@ proc withheldDebugFindings*(f: ContainerFacts, s: ScanSubject): seq[ScanFinding]
   ## object names no class at all shows nothing, so all of its debug data is judged.
   ##
   ## Whatever the decision, a call at an address the transaction maps to no class
-  ## fails: which class ran there is a doubt, and every doubt withholds.
+  ## fails: which class ran there is a doubt, and every doubt withholds. So does a call that
+  ## states its address in a form the rule does not know.
   for k, c in f.calls:
+    if c.addressUnknown:
+      result.add ScanFinding(member: "calls", what: "call " & $k & " states its contract " &
+        "address in a form the rule does not know, so which class ran there is not known")
     if c.address.len > 0 and c.address.toLowerAscii notin s.classOfAddress:
       result.add ScanFinding(member: "calls", what: "call " & $k & " ('" & c.function &
         "') runs at address " & c.address & ", which the transaction maps to no class")
@@ -824,9 +847,10 @@ proc withheldDebugFindings*(f: ContainerFacts, s: ScanSubject): seq[ScanFinding]
   proc note(kind: int, what: string) =
     inc counts[kind]
     if firsts[kind].len == 0: firsts[kind] = what
+  var memo: ShapeMemo
   for vt in f.valueTexts:
     if classShown(ownerClass(vt.record, vt.call)): continue
-    let shape = privatePathShape(vt.text, s.privatePaths)
+    let shape = memo.shapeOf(vt.text, s.privatePaths)
     if shape.len > 0:
       note(0, vt.at & " holds a private-path-shaped text (" & shape & ")")
     for p in refPaths:

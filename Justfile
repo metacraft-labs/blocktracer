@@ -161,6 +161,9 @@ test: recordings-test prepare-recordings
     # Epoch shards carried forward by path, and the SDK reading through the listing
     # (Static-Site-Architecture §2.1, amended 2026-12-02).
     {{rq}} nim c -r --hints:off tests/tepochshards.nim
+    # A delta over a generation written before the class-decision rule (§2.1a), published.
+    {{rq}} nim c -r --hints:off tests/tunmarkedbase.nim
+    {{rq}} nim c -r --hints:off tests/tscanonce.nim
     # THE TRANSPORT ENCODING OF A PUBLISHED CONTAINER (CCP-6). Its own suite because
     # the property is a RELATION across five modules — the pure policy, the brotli
     # codec, the publication, the producer-side kit and the consumer-side kit — and a
@@ -168,6 +171,8 @@ test: recordings-test prepare-recordings
     # other does. That is the shape the campaign behind it spent two weeks undoing,
     # with three byte figures that had become one.
     {{rq}} nim c -r --hints:off tests/tcontainerencoding.nim
+    {{rq}} nim c -r --hints:off tests/tservedcontainer.nim
+    {{rq}} nim c -r --hints:off tests/tunpackedrecord.nim
     ci/test/client-sdk-boundary.sh
     ci/test/client-sdk-boundary-test.sh
     # ALL FIFTEEN CLIENT SUITES, BY DELEGATION. See the block above this recipe
@@ -451,6 +456,26 @@ test-runquota-bridge:
 # workflow whose assembly is moved back below the branch it refuses by name.
 check-publish-flags *ARGS:
     node tools/deploy/check-publish-flags.mjs {{ARGS}}
+
+# Does every workflow that uploads a site tree run `validate` over that tree first?
+#
+# Reads publish-r2-site.yml, deploy-cloudflare-pages.yml, r2-staging.yml and
+# publish-r2.yml and asserts, per upload job: one step named "Validate the tree about
+# to be uploaded (blocktracer_validate)" runs `just validate-release <dir>` over the
+# directory the upload step reads, unconditionally, before every upload step, with
+# nothing between it and the upload except steps on a read-only allow-list; the
+# validate step passes `--pointer-targets` only in publish-r2.yml's render-over-live
+# branch; and, in every workflow, `--pointer-targets "$LIVE_ORIGIN"` is an argument
+# of the validator's own command line or of check-served-trees.mjs and of no other
+# command (the Pages deploy may give the latter its own directory instead); and,
+# where the publisher uploads (publish-r2-site.yml, r2-staging.yml, publish-r2.yml),
+# the validate step writes the validation receipt and every publisher command reads
+# that same receipt. Each workflow is then mutated in memory, and every mutation must
+# be refused by the rule it breaks; publish-r2.yml's validate step must also carry its
+# own timeout of at most 180 minutes. It checks where the validator runs, not what it
+# judges. CI runs it in `deploy-gates`.
+check-validate-before-upload:
+    node tools/deploy/check-validate-before-upload.mjs
 
 # Nothing the site points at is missing — the gate INCREMENTAL-PUBLISH.md §5 names as
 # the prerequisite for the first incremental publish, "not after".
@@ -1744,9 +1769,30 @@ noir-engine-dap-test: prepare-recordings
 demo-gen out="demo-site" seed="blocktracer-demo-0": prepare-recordings
     nim c -r --hints:off src/blocktracer_demo_gen.nim --out:{{out}} --seed:{{seed}}
 
-# Validate a static tree against the contract.
-validate dir="demo-site":
-    nim c -r --hints:off src/blocktracer_validate.nim {{dir}}
+# Validate a static tree against the contract. ARGS go to the validator, e.g.
+# `--pointer-targets DIR` (read src/blocktracer_validate.nim's header). Each
+# argument reaches it as one word, whatever spaces it holds (`positional-arguments`,
+# `"$@"`): `{{args}}` would be re-split by the shell.
+[positional-arguments]
+validate dir="demo-site" *args:
+    nim c -r --hints:off src/blocktracer_validate.nim "$@"
+
+# The same check, with the validator built `-d:release`: the deploy workflows run it
+# over the site directory before uploading it. It judges the data plane reached from
+# each chain pointer and the tree's own files (links, stray HTML, host control
+# files); its scope is stated in docs/data-contract.md. Any non-zero exit
+# refuses the tree: 1 conformance errors, 2 usage, 3 a check that could not be run
+# (NOT MEASURED). It runs the same program over the same arguments as `validate`
+# and differs only in the compiler flag.
+[positional-arguments]
+validate-release dir *args:
+    nim c -r --hints:off -d:release src/blocktracer_validate.nim "$@"
+
+# The one-time accepted-generations bootstrap (docs/data-contract.md, "Bootstrapping the
+# accepted-generations record"). With only `--tree <snapshot>` it PLANS and writes
+# nothing; `--apply --log FILE --backend …` writes through the publisher's writer.
+accept-generations *args:
+    nim c -r --hints:off -d:release src/blocktracer_accept_generations.nim {{args}}
 
 # Generate a demo tree and validate it (the M5c end-to-end check).
 demo: (demo-gen) (validate)
@@ -2289,9 +2335,10 @@ test-publish-sigterm:
     #!/usr/bin/env bash
     set -euo pipefail
     w=$(mktemp -d); trap 'rm -rf "$w"' EXIT
-    nim c --hints:off --warnings:off -o:"$w/blocktracer-publish" src/blocktracer_publish.nim
-    nim c -r --hints:off --warnings:off -o:"$w/gen" src/blocktracer_demo_gen.nim --out:"$w/tree" --seed:sigterm >/dev/null
-    tests/publish-sigterm-selftest.sh --mutants "$w/blocktracer-publish" "$w/tree"
+    {{rq}} nim c --hints:off --warnings:off -o:"$w/blocktracer-publish" src/blocktracer_publish.nim
+    {{rq}} nim c -r --hints:off --warnings:off -o:"$w/gen" src/blocktracer_demo_gen.nim --out:"$w/tree" --seed:sigterm >/dev/null
+    # It compiles two variants of the publisher itself.
+    {{rq}} tests/publish-sigterm-selftest.sh --mutants "$w/blocktracer-publish" "$w/tree"
 
 # Behind the container scan of the tree over the store (`tools/chain/scanned-publish.mjs`):
 # the publisher switches no chain without that scan's passing verdict.

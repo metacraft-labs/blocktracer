@@ -63,9 +63,10 @@
 ## keeps `putMany` on the same right side of that.
 
 import std/[os, osproc, strutils, posix, times, streams, hashes, tables, json, md5,
-            strtabs, sets]
+            strtabs, sets, sequtils]
 
 import ./cache_policy
+import ./folder_listing
 
 type
   StoredMeta* = object
@@ -110,6 +111,9 @@ type
     ## A `createOnly` item whose key exists by the time it is written. `keys` names
     ## every such item of the call; none of them was overwritten.
     keys*: seq[string]
+
+  ObjectListError* = object of CatchableError
+    ## A listing that did not come to its end.
 
   ObjectStore* = ref object of RootObj
 
@@ -193,6 +197,8 @@ method del*(s: ObjectStore, key: string) {.base.} =
   raise newException(CatchableError, "ObjectStore.del not implemented")
 
 method list*(s: ObjectStore, prefix: string): seq[string] {.base.} =
+  ## Every key under `prefix`, all of them or an exception: "no key" means that the origin
+  ## holds none.
   raise newException(CatchableError, "ObjectStore.list not implemented")
 
 method listMeta*(s: ObjectStore, prefix: string): Table[string, StoredMeta] {.base.} =
@@ -231,6 +237,25 @@ method listMetaMany*(s: ObjectStore, prefixes: seq[string]): Table[string, Store
   for p in prefixes:
     for k, m in s.listMeta(p):
       result[k] = m
+
+proc readBack*(store: ObjectStore, keys: HashSet[string],
+               pauseMs = 1000): tuple[data: Table[string, string], unreadable: HashSet[string]] =
+  ## The bytes of `keys` as the store returns them. One it cannot return is asked for three
+  ## times in all, with one pause of `pauseMs` before each new round, however many are left.
+  ## A key the store says it does not hold (it was listed, and is gone) is in neither.
+  var left = toSeq(keys)
+  for round in 1 .. 3:
+    if round > 1: sleep(pauseMs)
+    var again: seq[string]
+    for k in left:
+      let (data, outcome) = store.fetch(k)
+      case outcome
+      of foFound: result.data[k] = data
+      of foAbsent: discard
+      of foUnreadable: again.add k
+    left = again
+    if left.len == 0: return
+  result.unreadable = left.toHashSet
 
 method getMany*(s: ObjectStore, keys: seq[string]):
     Table[string, tuple[data: string, ok: bool]] {.base.} =
@@ -407,14 +432,30 @@ method del*(s: LocalObjectStore, key: string) =
 
 method list*(s: LocalObjectStore, prefix: string): seq[string] =
   ## Walks only the directory the prefix lies in, so a scoped listing costs what
-  ## it scopes to rather than the whole store each time.
-  let base = s.root
+  ## it scopes to rather than the whole store each time. A folder that cannot be listed
+  ## raises, and what is not a regular file (a link, say) is a key by its own name.
   let i = prefix.rfind('/')
-  let dir = if i < 0: base else: base / prefix[0 ..< i]
-  if not dirExists(dir): return
-  for p in walkDirRec(dir):
-    let rel = p.relativePath(base)
-    if rel.startsWith(prefix) and not rel.endsWith(".cas-lock"): result.add rel
+  let at = if i < 0: "" else: prefix[0 ..< i]
+  var above = s.root
+  for part in at.split('/'):
+    if isAbsent(above): return
+    above = above / part
+  if isAbsent(above): return
+  try:
+    if at.len > 0 and entryKind(above) != ekFolder:
+      raise newException(ObjectListError, "cannot list '" & prefix & "': " & at & " is not a folder")
+    for (path, _) in everythingBelow(above):
+      let rel = (if at.len > 0: at & "/" & path else: path)
+      if rel.startsWith(prefix) and not rel.endsWith(".cas-lock"): result.add rel
+  except OSError as e:
+    raise newException(ObjectListError, "cannot list '" & prefix & "': " & e.msg)
+
+method listMeta*(s: LocalObjectStore, prefix: string): Table[string, StoredMeta] =
+  ## `list`, without what no reader gets: a link that leads nowhere is not an object that
+  ## is present.
+  result = initTable[string, StoredMeta]()
+  for k in s.list(prefix):
+    if s.exists(k): result[k] = StoredMeta(etag: "", size: -1, md5Known: false)
 
 # --- S3 / R2 backend (thin `aws` CLI wrapper) ----------------------------
 
@@ -739,47 +780,6 @@ proc stripPrefix(s: S3ObjectStore, t: string): string =
   else:
     t
 
-method list*(s: S3ObjectStore, prefix: string): seq[string] =
-  let (outp, code) = s.run(@["s3api", "list-objects-v2", "--bucket", s.bucket,
-    "--prefix", s.fullKey(prefix), "--query", "Contents[].Key",
-    "--output", "text"] & s.endpointArgs())
-  if code != 0: return
-  for tok in outp.split({' ', '\t', '\n'}):
-    let t = tok.strip()
-    if t.len == 0 or t == "None": continue
-    result.add s.stripPrefix(t)
-
-method listMeta*(s: S3ObjectStore, prefix: string): Table[string, StoredMeta] =
-  ## ONE `list-objects-v2` in place of one `head-object` per key.
-  ##
-  ## The CLI paginates this call itself and merges the pages before applying
-  ## `--query`, so the result is the whole prefix however many thousand keys it
-  ## holds, in a single process with a single TLS handshake. `--output text`
-  ## emits one tab-separated row per object; S3 keys may not contain a tab or a
-  ## newline, so the split is unambiguous.
-  ##
-  ## An ETag is trusted as an MD5 only when it has no `-<parts>` suffix. A
-  ## multipart ETag is an MD5 of the part MD5s and comparing it to the MD5 of the
-  ## whole object would report every large object as changed — safe (it can only
-  ## over-report a difference, never claim a false match) but pointlessly slow,
-  ## so it is marked unknown and the caller falls back to reading the bytes.
-  result = initTable[string, StoredMeta]()
-  let (outp, code) = s.run(@["s3api", "list-objects-v2", "--bucket", s.bucket,
-    "--prefix", s.fullKey(prefix), "--query", "Contents[].[Key,ETag,Size]",
-    "--output", "text"] & s.endpointArgs())
-  if code != 0: return
-  for line in outp.splitLines():
-    let ln = line.strip()
-    if ln.len == 0 or ln == "None": continue
-    let f = ln.split('\t')
-    if f.len < 3: continue
-    let etag = f[1].strip().strip(chars = {'"'})
-    var size: int64 = -1
-    try: size = parseBiggestInt(f[2].strip()) except CatchableError: discard
-    result[s.stripPrefix(f[0].strip())] =
-      StoredMeta(etag: etag, size: size,
-                 md5Known: etag.len == 32 and '-' notin etag)
-
 # --- concurrency: many `aws` processes at once, none of them on a pipe --------
 
 proc runPool*(s: S3ObjectStore, argvs: seq[seq[string]], outFiles: seq[string]): seq[int] =
@@ -822,6 +822,12 @@ proc poolDir(s: S3ObjectStore, what: string): string =
   createDir result
 
 proc parseListing(s: S3ObjectStore, outp: string, into: var Table[string, StoredMeta]) =
+  ## One tab-separated row per object. A key may not contain a tab or a newline here.
+  ##
+  ## An ETag is trusted as an MD5 only when it has no `-<parts>` suffix. A multipart ETag
+  ## is an MD5 of the part MD5s, and comparing it to the MD5 of the whole object would
+  ## report every large object as changed: safe, but pointlessly slow, so it is marked
+  ## unknown and the caller falls back to reading the bytes.
   for line in outp.splitLines():
     let ln = line.strip()
     if ln.len == 0 or ln == "None": continue
@@ -839,10 +845,7 @@ proc listArgv(s: S3ObjectStore, prefix: string): seq[string] =
     "--output", "text"] & s.endpointArgs()
 
 method listMetaMany*(s: S3ObjectStore, prefixes: seq[string]): Table[string, StoredMeta] =
-  ## Every prefix's listing, concurrently. One that fails RAISES, where `listMeta`
-  ## returns empty: an unanswered listing read as "nothing stored" re-uploads what
-  ## is there (harmless) but also confirms nothing after an upload (not harmless),
-  ## and the caller cannot tell the two apart.
+  ## Every prefix's listing, concurrently. One that fails raises.
   result = initTable[string, StoredMeta]()
   if prefixes.len == 0: return
   let dir = s.poolDir("list")
@@ -858,6 +861,44 @@ method listMetaMany*(s: S3ObjectStore, prefixes: seq[string]): Table[string, Sto
       raise newException(CatchableError, "aws s3api list-objects-v2 failed for prefix '" &
         p & "' (exit " & $codes[i] & "): " & readFile(outs[i] & ".err").strip())
     s.parseListing(readFile(outs[i]), result)
+
+method listMeta*(s: S3ObjectStore, prefix: string): Table[string, StoredMeta] =
+  ## `listMetaMany` of the one prefix: one CLI process with one TLS handshake, however many
+  ## thousand keys it holds, and a call that fails raises.
+  s.listMetaMany(@[prefix])
+
+method list*(s: S3ObjectStore, prefix: string): seq[string] =
+  ## PAGE BY PAGE, to the page that says it is the last one. Anything else raises. JSON
+  ## keeps a space in a key apart from the space between two.
+  let dir = s.poolDir("keys")
+  defer: removeDir dir
+  proc fail(why: string) =
+    raise newException(ObjectListError, "cannot list '" & prefix & "' of the bucket: " & why)
+  var token = ""
+  while true:
+    var argv = @["s3api", "list-objects-v2", "--no-paginate", "--bucket", s.bucket,
+      "--prefix", s.fullKey(prefix), "--output", "json", "--query",
+      "{keys: Contents[].Key, truncated: IsTruncated, next: NextContinuationToken}"]
+    if token.len > 0: argv.add @["--continuation-token", token]
+    let page = dir / "page"
+    let code = s.runPool(@[argv & s.endpointArgs()], @[page])[0]
+    if code != 0:
+      fail("aws s3api list-objects-v2 failed (exit " & $code & "): " & readFile(page & ".err").strip())
+    var doc: JsonNode
+    try: doc = parseJson(readFile(page))
+    except CatchableError: fail("a page is not JSON")
+    if doc.kind != JObject or doc{"truncated"} == nil or doc["truncated"].kind != JBool:
+      fail("a page does not say whether it is the last")
+    let keys = doc{"keys"}
+    if keys != nil and keys.kind notin {JNull, JArray}: fail("a page's keys are not a list")
+    if keys != nil and keys.kind == JArray:
+      for k in keys:
+        if k.kind != JString: fail("a key is not a string")
+        result.add s.stripPrefix(k.getStr)
+    if not doc["truncated"].getBool: return
+    let next = doc{"next"}.getStr
+    if next.len == 0 or next == token: fail("a page says that more follow and names no next one")
+    token = next
 
 method getMany*(s: S3ObjectStore, keys: seq[string]):
     Table[string, tuple[data: string, ok: bool]] =

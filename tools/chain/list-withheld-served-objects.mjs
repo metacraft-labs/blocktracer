@@ -38,6 +38,12 @@
 // printed as NOT COVERED: removing the listed keys will not make the deploy pass while one
 // remains. Exit 0 when every finding is covered, 1 when some is not, 2 on bad input.
 //
+// ALARMS. What the check names and does not refuse, because the origin serves it already, in a
+// directory of a --tx transaction that the upload does not carry, is listed too, apart from the
+// findings (`alarms` in the --json document): removing it is as much the operator's, and the
+// deploy passes without it, so it is no part of an excuse. An alarm anywhere else is in
+// `otherAlarms`. Neither changes the exit code.
+//
 // Removal is the operator's, one delete per listed key, from the runbook that governs it; this
 // tool only names the keys.
 
@@ -100,14 +106,15 @@ function manifestOf(root, dir) {
 
 /**
  * The listing, from the helper's findings: `{ listed: Map<tx, [{dir, findings, keys}]>,
- * uncovered: [finding] }`. Pure over its inputs; exported for the selftest.
+ * uncovered: [finding] }`. Pure over its inputs; exported for the selftest. `checks` are the
+ * checks whose findings may be listed, or null for all (the alarms).
  */
-export function listFromFindings(findings, { site, live, chain, txs }) {
+export function listFromFindings(findings, { site, live, chain, txs, checks = WITHHELD_CHECKS }) {
   const wanted = new Set(txs.map((t) => t.toLowerCase()));
   const byDir = new Map();
   const uncovered = [];
   for (const f of findings) {
-    const dir = WITHHELD_CHECKS.has(f.check) ? traceDirOf(f.object) : null;
+    const dir = !checks || checks.has(f.check) ? traceDirOf(f.object) : null;
     if (dir === null) { uncovered.push({ ...f, why: 'not a withheld-trace finding' }); continue; }
     if (uploadCarriesTraceDir(site, dir)) { // the upload's own
       uncovered.push({ ...f, why: 'the upload itself carries this trace directory' });
@@ -164,6 +171,9 @@ export function main(argv = process.argv.slice(2)) {
     return 2;
   }
   const { listed, uncovered } = listFromFindings(out.findings, { site: o.site, live: o.live, chain: o.chain, txs: o.txs });
+  // Kept apart: a listing used as an excuse states only what the check refuses.
+  const alarms = listFromFindings(out.alreadyServed ?? [],
+    { site: o.site, live: o.live, chain: o.chain, txs: o.txs, checks: null });
   // THE TREES AND THE GENERATION THE LISTING WAS MADE FOR, inside it, so the sha256 the operator
   // records covers them: a deploy that uses the listing as its excuse recomputes both identities
   // from the trees it reads and is refused unless they are these (check-served-trees.mjs).
@@ -185,7 +195,10 @@ export function main(argv = process.argv.slice(2)) {
     console.log(JSON.stringify({ chain: o.chain, generation, stagedIdentity, uploadIdentity,
       listed: Object.fromEntries([...listed].map(([tx, dirs]) => [tx, dirs.map((d) => ({
         dir: d.dir, keys: d.keys, findings: d.findings.map((f) => `[${f.check}] ${f.object}: ${f.what}`) }))])),
-      uncovered: uncovered.map((f) => ({ finding: `[${f.check}] ${f.object}: ${f.what}`, why: f.why })) }, null, 1));
+      uncovered: uncovered.map((f) => ({ finding: `[${f.check}] ${f.object}: ${f.what}`, why: f.why })),
+      alarms: Object.fromEntries([...alarms.listed].map(([tx, dirs]) => [tx, dirs.map((d) => ({
+        dir: d.dir, keys: d.keys, alarms: d.findings.map((f) => `[${f.check}] ${f.object}: ${f.what}`) }))])),
+      otherAlarms: alarms.uncovered.map((f) => ({ alarm: `[${f.check}] ${f.object}: ${f.what}`, why: f.why })) }, null, 1));
   } else {
     for (const tx of o.txs.map((t) => t.toLowerCase())) {
       const dirs = listed.get(tx) ?? [];
@@ -194,7 +207,13 @@ export function main(argv = process.argv.slice(2)) {
         for (const f of d.findings) console.log(`  finding  [${f.check}] ${f.object}: ${f.what}`);
         for (const k of d.keys) console.log(`  key      ${k}`);
       }
+      for (const d of alarms.listed.get(tx) ?? []) {
+        for (const f of d.findings) console.log(`  alarm    [${f.check}] ${f.object}: ${f.what}`);
+        if (dirs.some((x) => x.dir === d.dir)) continue;   // its keys are above
+        for (const k of d.keys) console.log(`  key      ${k}`);
+      }
     }
+    for (const f of alarms.uncovered) console.log(`ALARM NOT LISTED  [${f.check}] ${f.object}: ${f.what} (${f.why})`);
     for (const f of uncovered) console.log(`NOT COVERED  [${f.check}] ${f.object}: ${f.what} (${f.why})`);
   }
   return uncovered.length ? 1 : 0;

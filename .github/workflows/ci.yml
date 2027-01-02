@@ -360,6 +360,24 @@ jobs:
         # the workflow with the assembly moved back below the branch.
         run: node tools/deploy/check-publish-flags.mjs
 
+      # Every workflow that uploads a site tree validates that tree first: the step
+      # exists, runs the release recipe over the uploaded directory, is unconditional,
+      # comes before every upload step, and nothing outside a read-only allow-list
+      # runs between it and the upload. In every workflow, `--pointer-targets
+      # "$LIVE_ORIGIN"` is an argument only of the validator's own command line or
+      # of check-served-trees.mjs (V8); only the Pages deploy, which replaces all that
+      # its origin serves, may name its own directory there, and only for the latter.
+      # Where the publisher uploads, the validate step writes the validation receipt and
+      # the publisher reads that same receipt (V9).
+      # It then mutates each workflow in memory (step removed, moved after the
+      # upload, aimed elsewhere, an unknown step inserted, allowed to fail, the flag
+      # passed elsewhere, the debug recipe, the condition rebound, its timeout
+      # removed, the receipt dropped or mismatched, a second tree handed to the
+      # publisher) and requires every mutation to be refused by the rule it breaks,
+      # and runs V8's accept and refuse cases. 60 arms.
+      - name: Is every uploaded site tree validated before the upload?
+        run: node tools/deploy/check-validate-before-upload.mjs
+
       - name: Does the stale-neighbour gate bite? (nothing the site points at is missing)
         # Thirty-seven arms over synthetic published trees, fifteen of them over a
         # chain's ledger-version index with one fixture per shape a version takes
@@ -1439,7 +1457,7 @@ jobs:
         run: node tools/chain/follow-to-tip-selftest.mjs
 
       - name: Does the site path publish store-sourced traces, apply re-decided sets, and seal its history?
-        # 270 arms, host-independent: a stub node and body store on loopback, no network.
+        # 298 arms, host-independent: a stub node and body store on loopback, no network.
         #
         # Chain-Data-Ingestion §4.8 as amended 2026-12-16 (the TxFileStore is cleared): the
         # delta publishes node, store and unlabelled traces with their `bodySource`; a sealed
@@ -1454,7 +1472,7 @@ jobs:
         run: node tools/chain/site-publish-selftest.mjs
 
       - name: Does the daily full store-body re-verify record every outcome, and does its read-back fail on each incident?
-        # 110 arms, host-independent: a stub verifier over computed deltas (one over a real sealed
+        # 117 arms, host-independent: a stub verifier over computed deltas (one over a real sealed
         # history), the reporter run as a CLI; plus one per source mutant.
         #
         # Chain-Data-Ingestion §6.2 ③b: the full run refuses --base and re-reads every store body;
@@ -1772,6 +1790,12 @@ jobs:
         # and reads no secret.
         run: nix develop .#ci --command nim c -r --hints:off tests/tservedtrees.nim
 
+      - name: CI runs the container scan against the judge that searches every text
+        # tests/tscanonce.nim: each distinct text of a container is searched once, and the
+        # findings are those of tests/scan_judge.nim, which searches every text. The searches
+        # are counted, not timed. It needs only the `.#ci` shell and reads no secret.
+        run: nix develop .#ci --command nim c -r --hints:off tests/tscanonce.nim
+
       - name: CI runs the executed-class mutation sweep
         # tools/chain/executed-class-gate-mutation-test.sh mutates the
         # executed-class binding rule, its ingest gate, the client and the
@@ -1790,6 +1814,63 @@ jobs:
           nix develop .#ci --command bash -c '
             nim c -r --hints:off src/blocktracer_demo_gen.nim --out:demo-site &&
             nim c -r --hints:off src/blocktracer_validate.nim demo-site'
+
+      - name: The validator refuses a broken copy of the demo tree
+        # The step above is the control: the intact demo-site validates. This
+        # breaks two copies of it in ways the validator checks, and runs the same
+        # `just validate` recipe the upload workflows run before uploading, which
+        # must refuse each one with a verdict that names the defect:
+        #
+        #   * a chain pointer (`d/<chain>/current.json`) that is not JSON, which
+        #     the walk always reads ("invalid JSON");
+        #   * every trace container (`*.ct`) removed while the manifests still
+        #     name them ("container file missing").
+        #
+        # A non-zero exit alone is not enough, since a compile failure exits
+        # non-zero too, so each arm also requires the `FAIL:` verdict and the
+        # finding's own words.
+        run: |
+          set -uo pipefail
+          expect_refused() {
+            local dir="$1" phrase="$2" out rc
+            out="$(nix develop .#ci --command just validate "$dir" 2>&1)"
+            rc=$?
+            printf '%s\n' "$out" | tail -n 15
+            if [ "$rc" -eq 0 ]; then
+              echo "::error::the validator accepted $dir"; return 1
+            fi
+            if ! printf '%s\n' "$out" | grep -q '^FAIL: '; then
+              echo "::error::the validator reached no verdict on $dir (exit $rc)"; return 1
+            fi
+            if ! printf '%s\n' "$out" | grep -qF -- "$phrase"; then
+              echo "::error::the validator refused $dir without reporting: $phrase"; return 1
+            fi
+            echo "refused as expected: $dir ($phrase)"
+          }
+          fail=0
+
+          rm -rf demo-site-bad-pointer
+          cp -r demo-site demo-site-bad-pointer
+          chain_dir="$(find demo-site-bad-pointer/d -mindepth 1 -maxdepth 1 -type d | sort | awk 'NR == 1')"
+          if [ -z "$chain_dir" ] || [ ! -f "$chain_dir/current.json" ]; then
+            echo "::error::the demo tree has no d/<chain>/current.json to break"; fail=1
+          else
+            printf '{' >"$chain_dir/current.json"
+            expect_refused demo-site-bad-pointer "invalid JSON" || fail=1
+          fi
+
+          rm -rf demo-site-no-container
+          cp -r demo-site demo-site-no-container
+          removed="$(find demo-site-no-container -name '*.ct' -type f -print -delete | wc -l)"
+          echo "removed $removed container(s)"
+          if [ "$removed" -eq 0 ]; then
+            echo "::error::the demo tree has no .ct container to remove"; fail=1
+          else
+            expect_refused demo-site-no-container "container file missing" || fail=1
+          fi
+
+          rm -rf demo-site-bad-pointer demo-site-no-container
+          exit "$fail"
 
       - name: Publisher releases its lease on SIGTERM
         # Publishing-And-Caching §2.5: a stopped or timed-out publish must not
@@ -3056,7 +3137,7 @@ jobs:
   # `client/hydrate/hydrate.js` re-rendering every pane on top of it.
   #
   # WHY IT BUILDS WITH NIX RATHER THAN WITH `just export-hydrated`. `nix build
-  # .#default` is what `deploy-cloudflare-pages.yml` uploads. Running the local
+  # .#default` is the packaged site. Running the local
   # exporter here would test a build no visitor is served, and this repository
   # has already been bitten by driving the wrong one of the two.
   #

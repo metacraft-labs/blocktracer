@@ -47,10 +47,11 @@
 //     UPLOAD (the upload carries its `summary.json`) or STATE THE MARKER
 //     (`summary.json` `sourceDecision: "class-decision@1"`). A generation carries
 //     the marker for real only when every generation its root reads shards from
-//     states it too: a delta inherits the marker only from a marked base. A
-//     generation rebuilt here counts only when its own summary states the marker,
-//     because a delta rebuilt over an unmarked base carries that base's pointers
-//     forward unread.
+//     states it too. Both are read as they will be served: a root or summary that the
+//     origin holds already is kept, so it is judged before the upload's copy. A
+//     generation rebuilt here is judged by the upload's own copies as well. (A delta
+//     over an unmarked base states the marker only when it wrote every shard and every
+//     source pointer of that base again.)
 //  3. THE TREES (`src/blocktracer_served_trees.nim`, built against the pinned
 //     trace-format library): the deploy-time pointer check over the origin as the
 //     upload leaves it, the drop rule against `tools/chain/source-display-drops.json`,
@@ -70,6 +71,15 @@
 //     resolve the class to that release with no other contract positioned, and
 //     never for a class the current decision withholds. The helper reads that file
 //     too, and refuses the run when it is missing or malformed.
+//     The manifest, position stream, call trace and instruction listing beside a container
+//     are matched too, and a file of any other kind in a trace directory, or a link, fails
+//     by name; a listed path is excused there only as a stream's `paths` entry or a frame's
+//     `path`, under the same conditions. One of these files that the origin already serves
+//     and the upload leaves as it is is named as an ALARM and does not fail the check.
+//     Where a transaction's or a class's source is withheld, these files hold only the
+//     members their writers write (`served_trace_rules`); any other is refused by name.
+//     A source bundle that either tree keeps for a withheld class and that cannot be read,
+//     or is no bundle whose `sources` carry text, is refused by name too.
 //  4. THE TRACES AND THE FACTS (the same helper): every trace directory holds a
 //     manifest stating a chain and a tx that derive a key and naming a container the
 //     directory holds; every facts object sits at the path its tx derives
@@ -77,14 +87,15 @@
 //     (`native.replay.sourceWithheld`, or any `artifacts[].bindingRefusal`) shows
 //     none anywhere: no bundle, position, source-level claim or source path, no
 //     debug data in its own containers, call trace or listing, and no refused
-//     class's pointer naming a bundle.
+//     class's pointer naming a bundle. Facts whose replay has a form the rule does not
+//     know are refused by name.
 //
 // THE VERDICT THE PUBLISH IS BOUND TO (`--verdict-out FILE`). Static-Site-Architecture
 // §2.1a, "The publish runs the container scan itself": `blocktracer-publish` switches a
 // chain only behind a passing scan verdict for exactly the generation it switches to
 // (`--container-scan-verdict FILE`, `publisher.containerScanVerdictFindings`). This
 // check writes that document when it completes, whether it passed or not:
-// `{format, verdict: "pass"|"fail", findings, checkerVersion,
+// `{format, verdict: "pass"|"fail", findings, alarms, checkerVersion,
 // privatePathPatternsSha256, privatePathAllowlistSha256, generations: {chain: gen},
 // containers: {key: "sha256:…"}}` — the generation each checked chain will serve, and
 // the digest of every container the scan judged. A refused run (exit 2) writes none,
@@ -233,44 +244,56 @@ export async function servedGenerationFindings({ chain, site, read, generation =
   if (cur.state === 'found' && (typeof cur.json?.generation !== 'string' || !cur.json.generation)) {
     findings.push(`the origin's d/${chain}/current.json names no generation`);
   }
-  const rebuilt = !!gen && existsSync(join(site, `d/${chain}/g/${gen}/summary.json`));
+  const dir = gen ? `d/${chain}/g/${gen}` : null;
+  const rebuilt = !!gen && ['summary.json', 'root.json'].some((f) => existsSync(join(site, dir, f)));
   if (!gen) {
     if (cur.state === 'absent') {
       findings.push(`the origin does not serve d/${chain}/current.json and this upload builds no generation of the chain`);
     }
     return { generation: null, rebuilt, findings };
   }
-  if (rebuilt) {
-    const s = readLocal(site, `d/${chain}/g/${gen}/summary.json`);
-    if (s?.sourceDecision !== SOURCE_DECISION_RULE) {
-      findings.push(`generation ${gen} of ${chain} is built by this upload and its summary.json `
-        + `does not state sourceDecision "${SOURCE_DECISION_RULE}" (a delta over an unmarked base)`);
-    }
-    return { generation: gen, rebuilt, findings };
-  }
-  if (cur.state === 'absent') {
+  if (cur.state === 'absent' && !rebuilt) {
     findings.push(`the origin does not serve d/${chain}/current.json and this upload does not build generation ${gen}`);
     return { generation: gen, rebuilt, findings };
   }
-  // Served, not rebuilt: the generation and every generation its root reads must be marked.
-  const rootRes = await read(`d/${chain}/g/${gen}/root.json`);
-  const chainGens = [gen];
-  if (rootRes.state !== 'found') {
-    findings.push(`d/${chain}/g/${gen}/root.json cannot be read from the origin`
-      + (rootRes.why ? `: ${rootRes.why}` : ''));
-  } else {
-    for (const g of generationsReadBy(rootRes.json, chain)) if (!chainGens.includes(g)) chainGens.push(g);
-  }
-  for (const g of chainGens) {
-    const s = await read(`d/${chain}/g/${g}/summary.json`);
-    if (s.state !== 'found') {
-      findings.push(`d/${chain}/g/${g}/summary.json cannot be read from the origin`
-        + (s.why ? `: ${s.why}` : ''));
-    } else if (s.json?.sourceDecision !== SOURCE_DECISION_RULE) {
-      findings.push(`the origin serves generation ${gen} of ${chain}`
-        + (g === gen ? '' : `, which reads generation ${g},`)
-        + ` and d/${chain}/g/${g}/summary.json does not state sourceDecision "${SOURCE_DECISION_RULE}";`
-        + ' re-render it under the rule before this client is deployed');
+  // The generation and every generation its root reads must be marked, as they WILL BE SERVED:
+  // an object below /g/ that the origin holds is kept, so it is read there first, and the
+  // upload's copy counts only where the origin has none. An upload that rebuilds the generation
+  // is held to the same by itself: a marked object the origin kept does not speak for it.
+  const upload = async (rel) => {
+    const json = readLocal(site, rel);
+    if (json === null) return { state: 'absent' };
+    return json === undefined ? { state: 'unreachable', why: `${rel}: not JSON` } : { state: 'found', json };
+  };
+  const either = (first, second) => async (rel) => {
+    const a = await first(rel);
+    return a.state === 'absent' ? second(rel) : a;
+  };
+  const views = [[either(read, upload), 'the origin serves', 'the origin']];
+  if (rebuilt) views.unshift([either(upload, read), 'this upload builds', 'the upload or the origin']);
+  for (const [at, does, where] of views) {
+    const root = await at(`${dir}/root.json`);
+    const gens = [gen];
+    if (root.state !== 'found') {
+      findings.push(`${dir}/root.json cannot be read from ${where}${root.why ? `: ${root.why}` : ''}`);
+    } else if (!root.json?.maps || typeof root.json.maps !== 'object') {
+      findings.push(`${dir}/root.json, from ${where}, has no maps, so the generations it reads are not known`);
+    } else {
+      for (const g of generationsReadBy(root.json, chain)) if (!gens.includes(g)) gens.push(g);
+    }
+    for (const g of gens) {
+      const rel = `d/${chain}/g/${g}/summary.json`;
+      const s = await at(rel);
+      if (s.state !== 'found') {
+        findings.push(`${rel} cannot be read from ${where}${s.why ? `: ${s.why}` : ''}`);
+      } else if (s.json?.sourceDecision !== SOURCE_DECISION_RULE) {
+        findings.push(`${does} generation ${gen} of ${chain}`
+          + (g === gen ? '' : `, which reads generation ${g},`)
+          + ` and ${rel} does not state sourceDecision "${SOURCE_DECISION_RULE}"`
+          + (does === 'this upload builds'
+            ? ' (a delta over an unmarked base that did not write all its shards and pointers again)'
+            : '; re-render it under the rule, as another generation, before this client is deployed'));
+      }
     }
   }
   return { generation: gen, rebuilt, findings };
@@ -619,6 +642,7 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
   }
   let stats = null;
   let judged = null;
+  let alarms = [];
   if (helper && chains.length) {
     const args = helperArgs({ site: o.site, live: o.live, chains, cacheDir, drops,
       patterns: o.patterns, allowlist: o.allowlist });
@@ -646,6 +670,12 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
       }
       for (const f of treeFindings) fail(f.chain, findingText(f));
       if (r.status === 1 && out.findings.length === 0) fail('', 'the tree check failed and named no finding');
+      // Side files the origin already serves and this upload leaves as they are: named, and
+      // not a reason to refuse (the refusal would not take them away).
+      alarms = out.alreadyServed ?? [];
+      for (const f of alarms) {
+        console.error(`check-served-trees: ALARM, already served and left as it is: ${f.chain}: ${findingText(f)}`);
+      }
       stats = out.stats;
       judged = out;
     }
@@ -666,6 +696,8 @@ export async function main(argv = process.argv.slice(2), { fetchImpl } = {}) {
       format: CONTAINER_SCAN_VERDICT_FORMAT,
       verdict: findings.length === 0 ? 'pass' : 'fail',
       findings,
+      // Named above and not refused: how many there are, so a passing verdict shows them.
+      alarms: alarms.length,
       checkerVersion: stats?.checkerVersion ?? '',
       privatePathPatternsSha256: judged?.privatePathPatternsSha256 ?? '',
       privatePathAllowlistSha256: judged?.privatePathAllowlistSha256 ?? '',

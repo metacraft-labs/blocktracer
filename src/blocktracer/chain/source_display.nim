@@ -24,6 +24,8 @@ import std/[json, sequtils, strutils, tables]
 import ../contract/sha256
 import std/sha1
 import ../contract/[shards, identifier_encoding, trace_record]
+import ./frame_names
+export frame_names
 
 const sourceDisplayJson = staticRead("../../../tools/chain/source-display.json")
 
@@ -166,6 +168,14 @@ proc readTable(): SourceDisplayTable =
     result.releases.add rel
 
 const SourceDisplayTableData = readTable()
+
+# `frame_names` spells the frame names again for the browser builds, which cannot
+# import this module. They are the table's, or nothing builds.
+static:
+  doAssert SourceDisplayTableData.frameNamesExact == @RecorderFrameNamesExact and
+    SourceDisplayTableData.frameNamesNumbered == @RecorderFrameNamesNumbered,
+    "src/blocktracer/chain/frame_names.nim and `recorderFrameNames` in " &
+    "tools/chain/source-display.json name different call frames"
 
 const SyntheticFixtureProvider* = SourceDisplayTableData.fixtureProvider
   ## The provider `demo/generator.nim` writes on the bundles of the synthetic demo
@@ -768,23 +778,6 @@ const SourceDecisionRule* = "class-decision@1"
   ## The value a generation's `summary.json` states as `sourceDecision` when its
   ## pointers were written under this rule (Static-Site-Architecture.md §2.1a).
 
-const BytecodeFrameName* = "<internal call>"
-  ## The label a call frame carries when its class may not be shown at source level:
-  ## the frame, its depth and its step range are the recording's own facts, and its
-  ## name, path and line came from debug information whose binding to the class is
-  ## not established. It is one of the table's `recorderFrameNames`.
-
-proc isRecorderFrameName*(name: string): bool =
-  ## Whether a call frame's name is one the judged recorders write themselves
-  ## (`recorderFrameNames` in `tools/chain/source-display.json`) rather than one taken
-  ## from a contract's debug information.
-  if name in SourceDisplayTableData.frameNamesExact: return true
-  for p in SourceDisplayTableData.frameNamesNumbered:
-    if name.len > p.len and name.startsWith(p) and
-       name[p.len .. ^1].allCharsInSet(Digits):
-      return true
-  false
-
 proc isRecorderRegisterName*(recorderId, name: string): bool =
   ## THE ONE DEFINITION of a recorder register (SEC-962): whether a variable or
   ## call argument named `name` is one the judged recorder `recorderId` writes
@@ -1037,7 +1030,8 @@ proc servedSourceWithheld*(read: PublishedRead, chain, txHash: string, height: i
 proc ownTraceVersions*(read: PublishedRead, chain: string): tuple[versionOf: Table[string, string], error: string] =
   ## The transactions whose trace record has a version of its own in the generation the
   ## chain's `d/<chain>/current.json` serves, by state key (`txStateKey`), and why they
-  ## cannot be known. A chain that serves nothing has none.
+  ## cannot be known: a list or a version in a form that no writer writes is such a reason.
+  ## A chain that serves nothing has none, and neither has a root that lists no state entries.
   let cur = read("d/" & chain & "/current.json")
   let gen = (if cur.node != nil and cur.node.kind == JObject: cur.node{"generation"}.getStr else: "")
   if gen.len == 0: return
@@ -1045,8 +1039,19 @@ proc ownTraceVersions*(read: PublishedRead, chain: string): tuple[versionOf: Tab
   if root == nil or root.kind != JObject:
     result.error = "the root of the generation " & gen & " cannot be read"
     return
-  let listed = root{"maps"}{"txstate"}
+  let maps = root{"maps"}
+  let listed = maps{"txstate"}
+  if (maps != nil and maps.kind notin {JNull, JObject}) or
+     (listed != nil and listed.kind notin {JNull, JArray}):
+    result.error = "the root of the generation " & gen & " lists its state entries in a form " &
+      "the rule does not know"
   if listed == nil or listed.kind != JArray: return
+  proc versionIn(state: JsonNode, rel: string, error: var string): string =
+    ## The version `state` names, "" where it names none.
+    let v = (if state.kind == JObject: state{"traceVersion"} else: nil)
+    if v != nil and v.kind notin {JNull, JString}:
+      error = "a state entry at " & rel & " names its trace record in a form the rule does not know"
+    v.getStr
   for p in listed:
     let rel = p.getStr
     let node = read(rel).node
@@ -1054,11 +1059,11 @@ proc ownTraceVersions*(read: PublishedRead, chain: string): tuple[versionOf: Tab
       result.error = "the state entries at " & rel & " cannot be read"
       return
     if txStateShardEpoch(rel) < 0:
-      let v = node{"traceVersion"}.getStr
+      let v = versionIn(node, rel, result.error)
       if v.len > 0: result.versionOf[rel.rsplit('/', maxsplit = 1)[^1][0 ..< ^".json".len]] = v
     elif node{"states"} != nil and node{"states"}.kind == JObject:
       for key, st in node["states"]:
-        let v = (if st.kind == JObject: st{"traceVersion"}.getStr else: "")
+        let v = versionIn(st, rel, result.error)
         if v.len > 0: result.versionOf[key] = v
 
 proc servedReplayRecord*(read: PublishedRead, own: tuple[versionOf: Table[string, string], error: string],

@@ -19,6 +19,8 @@
 import std/[algorithm, sets, strutils, tables]
 import blocktracer_client
 import blocktracer/chain/source_display  # the one source-display rule (SEC-962)
+import ./debugger/live_frame_gate
+export live_frame_gate
 export TraceAvailability, OutcomeOverall, ExecutionEnding, BlockDetail, Role, Cost
 # The read seam itself, so a consumer of THIS module can hand `newDataRoot` a
 # transport of its own — a recording wrapper, a synthetic tree, a store that
@@ -1335,6 +1337,60 @@ type
       ##
       ## Nil is a valid tree and renders the pane's standing note, exactly as a
       ## nil `instructions` does.
+    liveFrameGate*: LiveFrameGate
+      ## Which steps ran in a class whose source may be shown, for the panes the
+      ## replay engine draws once the page hydrates (`live_frame_gate`). Set by
+      ## `gateTraceView` from the same frames and the same class decision as
+      ## `callFrames`; ungated where no withheld class carries debug-derived data.
+
+type ClassRecords = enum
+  crUnresolved   ## the records say the class resolved to no artifact
+  crResolved     ## the records say it resolved
+  crUnreadable   ## the records needed to say either are missing or malformed
+
+proc classRecordsOf(info: ChainInfo, facts: TransactionFacts,
+                    cls: string): ClassRecords =
+  ## What the published records say about whether `cls` RESOLVED, read from the
+  ## same two objects the source-display decision reads:
+  ##
+  ## * the transaction's `native.replay.artifacts` entries (`ingest.nim` writes
+  ##   `contractClassId`, `resolved` — a bool — `origin`, `corroboration`,
+  ##   `address`, `measuredPostHoc`). An entry for `cls` with `resolved: true` is
+  ##   a resolved class; `resolved: false` an unresolved one. A missing or
+  ##   non-array list (`null` is "nobody looked"), no entry for `cls`, or a
+  ##   `resolved` that is not a bool cannot be read.
+  ## * the class's `/src/<chain>/<codeHash>/current.json` pointer. A published
+  ##   pointer that names a bundle names one the ingest wrote for the class, which
+  ##   carries its `attestation.debugDigest` and `attestation.binding`: the class
+  ##   resolved, whatever its binding is. A WITHDRAWAL (`pkWithheld`) names no
+  ##   bundle and says only that the class is shown at the bytecode level, which
+  ##   a class is whether or not it resolved, so it says nothing either way and
+  ##   the artifact records decide. Any other published pointer, including one
+  ##   that is malformed, reads as resolved. A pointer the store fails to read
+  ##   cannot be read.
+  ##
+  ## This answer only decides whether the page is GATED. It never makes a class
+  ## shown: which classes are withheld is `withheldClasses`, from the pointer and
+  ## its bundle alone, and a withdrawal withholds its class whatever the records
+  ## say. Unresolved is the only answer that lets a withheld class leave the page
+  ## ungated, so every doubt reads as `crUnreadable` or `crResolved`.
+  let pointer = info.store.getJson(sourceBundlePointerPath(info.slug, cls))
+  if pointer.error.len > 0: return crUnreadable
+  if pointer.found and
+     readSourcePointer(pointer.node, info.slug, cls).kind != pkWithheld:
+    return crResolved
+  let replay = facts.native{"replay"}
+  let arts = (if replay != nil and replay.kind == JObject: replay{"artifacts"}
+              else: nil)
+  if arts == nil or arts.kind != JArray: return crUnreadable
+  var seen = false
+  for a in arts:
+    if a.kind != JObject or a{"contractClassId"}.getStr != cls: continue
+    let r = a{"resolved"}
+    if r == nil or r.kind != JBool: return crUnreadable
+    if r.getBool: return crResolved
+    seen = true
+  if seen: crUnresolved else: crUnreadable
 
 proc gateTraceView*(info: ChainInfo, v: TransactionView, t: var TraceView) =
   ## THE DEBUG-DERIVED HALF OF A TRACE VIEW, THROUGH THE SAME DECISION AS ITS
@@ -1362,8 +1418,13 @@ proc gateTraceView*(info: ChainInfo, v: TransactionView, t: var TraceView) =
   if not sourceDisplayJudges(info.session): return
   var classOf = initTable[string, string]()
   var hashes: seq[string]
+  # An edge with an address and no class: the transaction ran a contract whose class
+  # the records do not give.
+  var unmapped = false
   for e in boundCodeEdges(v):
-    if e.codeHash.len == 0: continue
+    if e.codeHash.len == 0:
+      if e.address.len > 0: unmapped = true
+      continue
     if e.address.len > 0: classOf[e.address.toLowerAscii] = e.codeHash
     if e.codeHash notin hashes: hashes.add e.codeHash
   let withheld = withheldClasses(info, hashes)
@@ -1388,6 +1449,45 @@ proc gateTraceView*(info: ChainInfo, v: TransactionView, t: var TraceView) =
         if shownClass(cls): continue
         stripDebugFromFrame(f)
       retallyFolds(t.callFrames)
+  # THE SAME DECISION, FOR THE ENGINE'S PANES. The engine reads the container,
+  # whatever the tree publishes beside it, so the page is gated by the decision
+  # and the class records, not by what the published call trace carries. It is
+  # gated when a withheld class (`shownClass` false) RESOLVED, or when its
+  # records cannot be read (`classRecordsOf`), and when no executed class is
+  # known at all (with no code edge, `shownClass` shows nothing).
+  #
+  # A withheld class that resolved to NO artifact leaves the page ungated, and
+  # that is safe: it contributes no debug-derived data to the container. The
+  # runtime writes Noir names, files and lines only from the source map of a
+  # class that is bound and admitted, and older recorders took names only from a
+  # resolved class's source map; the deploy-time container scan checks the same.
+  #
+  # The call-trace rows carry no contract address, so the gate lists the steps
+  # whose class is shown, attributed from these frames exactly as the positions
+  # below are and judged by the same `shownClass`; with no frames, no step is
+  # attributed and none is shown.
+  # A frame at an address no code edge names ran a contract whose class the
+  # records do not give: unknown, so the page is gated and its steps (attributed
+  # to no class) are not shown. So did a code edge that names no class, whether or
+  # not a frame says when it ran.
+  for sp in spans:
+    if sp.address.len > 0 and sp.address.toLowerAscii notin classOf:
+      unmapped = true
+  var gatedByRecords = hashes.len == 0 or unmapped
+  for cls in withheld:
+    if classRecordsOf(info, v.facts, cls) != crUnresolved:
+      gatedByRecords = true
+      break
+  if gatedByRecords:
+    var steps = t.steps
+    for s in spans: steps = max(steps, max(s.step, s.endStep))
+    let pid = (if t.positions != nil and t.positions.kind == JObject:
+                 t.positions{"pathId"} else: nil)
+    if pid != nil and pid.kind == JArray: steps = max(steps, pid.len)
+    proc liveShown(cls: string): bool =
+      if cls.len == 0 and unmapped: false else: shownClass(cls)
+    t.liveFrameGate = liveFrameGateFor(stepClasses(spans, steps, classOf),
+                                       liveShown)
   if t.sourceBundles.len == 0:
     t.positions = nil
     t.sourceLevel = false
@@ -1448,7 +1548,8 @@ proc traceView*(r: DataRoot, info: ChainInfo, hash: string;
   else:
     idx = bestTrace(traces)
   if idx < 0:
-    return TraceView(outcome: tvNone,
+    # No frames were read, so nothing was decided about any step: the strict gate.
+    return TraceView(outcome: tvNone, liveFrameGate: LiveFrameGate(gated: true),
       reason: "no execution to open for " & hash &
               (if selector.len > 0: " (selector '" & selector & "')" else: ""))
 
@@ -1456,7 +1557,12 @@ proc traceView*(r: DataRoot, info: ChainInfo, hash: string;
   result.selector = t.selector
   result.availability = t.availability
   result.reason = t.reason
-  result.containerPath = t.containerPath
+  # ONLY A CONTAINER WHOSE MANIFEST IS AT THE DERIVED ADDRESS. The address is a
+  # function of the display decision (`trace.resolveExec`), and it is derived
+  # before anything is fetched. Where no readable manifest is there, the page
+  # names no container: the engine is never pointed at an address that holds
+  # nothing, and no other address is offered in its place.
+  result.containerPath = (if t.hasManifest: t.containerPath else: "")
   result.containerBytes = containerBytes(t)
   result.contentHash = contentHash(t)
   result.reconstructed = t.reconstructed

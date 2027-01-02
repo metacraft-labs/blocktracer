@@ -9,12 +9,14 @@
 ##   - M5b test_both_producers_satisfy_one_contract (demo + a hand-built EVM tree)
 
 import std/[unittest, os, json, strutils, algorithm, sha1, sequtils, tables, sets, unicode, times]
-import ../src/blocktracer/contract/[blake3, model, version, ids, searchidx, entrypage]
+import ../src/blocktracer/contract/[blake3, model, version, ids, searchidx, entrypage,
+                                   accepted]
 import ../client/src/viewmodel/search_shapes
 import ../src/blocktracer/validator
 import ../src/blocktracer/demo/generator
 import ../src/blocktracer/contract/container_encoding
-import ../src/blocktracer/publish/encoding
+import ../src/blocktracer/publish/[cache_policy, encoding]
+import ./runtmp
 
 # The synthetic demo tree's slug. It is no longer `aztec`: that slug is the Aztec
 # MAINNET's, served at blocktracer.org/aztec, and the fixture moved off it.
@@ -33,7 +35,7 @@ const fixture = fixtureDir / "zk_shields.ct"
 const sourcesDir = fixtureDir / "sources"
 
 proc tmp(name: string): string =
-  result = getTempDir() / "blocktracer-test" / name
+  result = testRunDir("blocktracer-test-") / name
   removeDir result
   createDir result
 
@@ -1369,6 +1371,147 @@ suite "M5b — malformed trees fail conformance":
     check errs.anyIt("has empty content" in it)
     check not errs.anyIt("not to its sourceBundleId" in it)
 
+  # --- a data-plane object of the wrong JSON shape is a NAMED finding ----------
+  #
+  # Each arm below replaces one published object, or one member of it, with a
+  # value of another JSON kind. The validator must report it as a finding that
+  # names the object and the shape it has, and must go on producing its list:
+  # an object of the wrong kind is a defect of the tree, never a reason for the
+  # validator itself to stop. An abort is caught here and turned into a failing
+  # line, so a red arm says which object stopped the walk.
+  proc findingsOrAbort(d: string): seq[string] =
+    try:
+      result = validateTree(d)
+    except AssertionDefect as e:
+      result = @["ABORTED: AssertionDefect: " & e.msg]
+    for f in result:
+      if f.startsWith("ABORTED"): checkpoint f
+
+  proc rel(d, p: string): string = p.relativePath(d).replace('\\', '/')
+
+  # Overlays carrying an `executions` member, sorted for the reason
+  # `firstOverlayAdvertisingBytes` gives.
+  proc overlaysWithExecutions(dir: string): seq[string] =
+    for p in walkDirRec(dir / "d" / DemoChain / "ts"):
+      let n = parseFile(p)
+      if n{"executions"} != nil and n{"executions"}.kind == JArray and
+         n{"executions"}.len > 0:
+        result.add p
+    sort(result)
+
+  proc firstManifestPath(dir: string): string =
+    var all: seq[string]
+    for p in walkDirRec(dir / "t"):
+      if p.endsWith("manifest.json"): all.add p
+    sort(all)
+    if all.len > 0: all[0] else: ""
+
+  test "an overlay whose `executions` is not an array is a named finding":
+    let d = freshDemo("shape-executions")
+    let ovs = overlaysWithExecutions(d)
+    check ovs.len > 0
+    let op = ovs[0]
+    var n = parseFile(op)
+    n["executions"] = %*{"selector": "public", "availability": "ready"}
+    writeFile(op, n.pretty & "\n")
+    let errs = findingsOrAbort(d)
+    check errs.anyIt(it.startsWith(rel(d, op)) and "executions" in it and
+                     "not an array" in it)
+    check not errs.anyIt(it.startsWith("ABORTED"))
+
+  test "transaction facts whose `executions` is not an array are a named finding":
+    let d = freshDemo("shape-facts-executions")
+    let fp = firstTxFactsPath(d)
+    check fp.len > 0
+    var n = parseFile(fp)
+    n["executions"] = %"not a list"
+    writeFile(fp, n.pretty & "\n")
+    let errs = findingsOrAbort(d)
+    check errs.anyIt(it.startsWith(rel(d, fp)) and "executions" in it and
+                     "not an array" in it)
+    check not errs.anyIt(it.startsWith("ABORTED"))
+
+  test "a manifest that is not a JSON object is a named finding":
+    let d = freshDemo("shape-manifest")
+    let mp = firstManifestPath(d)
+    check mp.len > 0
+    writeFile(mp, "[1, 2, 3]\n")
+    let errs = findingsOrAbort(d)
+    check errs.anyIt(it.startsWith(rel(d, mp)) and "not an object" in it)
+    check not errs.anyIt(it.startsWith("ABORTED"))
+
+  test "transaction facts that are not a JSON object are a named finding":
+    let d = freshDemo("shape-facts")
+    let fp = firstTxFactsPath(d)
+    check fp.len > 0
+    writeFile(fp, "[\"not\", \"facts\"]\n")
+    let errs = findingsOrAbort(d)
+    check errs.anyIt(it.startsWith(rel(d, fp)) and "not an object" in it)
+    check not errs.anyIt(it.startsWith("ABORTED"))
+
+  test "an overlay that is not a JSON object is a named finding":
+    let d = freshDemo("shape-overlay")
+    let ovs = overlaysWithExecutions(d)
+    check ovs.len > 0
+    let op = ovs[0]
+    writeFile(op, "[]\n")
+    let errs = findingsOrAbort(d)
+    check errs.anyIt(it.startsWith(rel(d, op)) and "not an object" in it)
+    check not errs.anyIt(it.startsWith("ABORTED"))
+
+  test "an overlay execution row that is not an object is a named finding":
+    let d = freshDemo("shape-exec-row")
+    let ovs = overlaysWithExecutions(d)
+    check ovs.len > 0
+    let op = ovs[0]
+    var n = parseFile(op)
+    n["executions"] = %*["ready", 7]
+    writeFile(op, n.pretty & "\n")
+    let errs = findingsOrAbort(d)
+    check errs.anyIt(it.startsWith(rel(d, op) & ".executions[") and
+                     "not an object" in it)
+    check not errs.anyIt(it.startsWith("ABORTED"))
+
+  test "an address list that is not a JSON object is a named finding":
+    let d = freshDemo("shape-addr-list")
+    # The address lists the generation root references, which are the ones the
+    # walk reads.
+    let root = parseFile(d / "d" / DemoChain / "g" / "1" / "root.json")
+    var all: seq[string]
+    for p in root{"maps"}{"addr"}.getElems: all.add d / p.getStr
+    sort(all)
+    check all.len > 0
+    check fileExists(all[0])
+    let ap = all[0]
+    writeFile(ap, "[\"segment\"]\n")
+    let errs = findingsOrAbort(d)
+    check errs.anyIt(it.startsWith(rel(d, ap)) and "not an object" in it)
+    check not errs.anyIt(it.startsWith("ABORTED"))
+
+  test "a registry whose `chains` is not an object is a named finding":
+    let d = freshDemo("shape-registry-chains")
+    let rp = d / "registry" / ("chains.v" & $ContractVersion & ".json")
+    check fileExists(rp)
+    var n = parseFile(rp)
+    n["chains"] = %*[DemoChain]
+    writeFile(rp, n.pretty & "\n")
+    let errs = findingsOrAbort(d)
+    check errs.anyIt(it.startsWith("registry") and "chains" in it and
+                     "not an object" in it)
+    check not errs.anyIt(it.startsWith("ABORTED"))
+
+  test "a tree that publishes under d/ with no chain registry is named up front":
+    let d = freshDemo("shape-no-registry")
+    let rr = "registry/chains.v" & $ContractVersion & ".json"
+    check fileExists(d / rr)
+    removeFile(d / rr)
+    let errs = findingsOrAbort(d)
+    # FIRST, and by its own sentence: whether a later check happens to read the
+    # registry must not decide whether its absence is reported.
+    check errs.len > 0
+    check errs.len > 0 and errs[0].startsWith(rr) and "carries no chain registry" in errs[0]
+    check not errs.anyIt(it.startsWith("ABORTED"))
+
 suite "contract version wiring":
   test "the artifact-schema constant is in lock-step with version.nim":
     check ArtifactSchemaVersion == 3
@@ -2351,3 +2494,472 @@ suite "a source bundle's bytes hash to the id its pointer names":
     writeFile(outDir / bundleRel, readFile(outDir / bundleRel) & " ")
     let errs = validateTree(outDir)
     check errs.anyIt(pointerRel in it and ("not to its sourceBundleId " & id) in it)
+
+suite "pointer targets — a tree whose chain pointers name generations held elsewhere":
+  # A tree rendered over another deployment's data carries its own pages and the
+  # chain pointers it publishes, while the generations those pointers name, and
+  # the data plane under them, are already in the bucket and are read from a
+  # staged copy of it. `validateTree(site, live)` resolves data-plane objects
+  # absent from `site` against `live`, and must check them exactly as if they
+  # were in `site`.
+  #
+  # The shape is built from one demo tree: `live` is a full copy, and `site` is a
+  # copy with every generation (`d/<chain>/g/`) and every container (`t/`)
+  # removed, so those can only be found in `live`.
+  proc splitTree(name: string): tuple[full, site, live: string] =
+    result.full = tmp(name & "-full")
+    discard generate(DemoConfig(outDir: result.full, seed: "pointer-targets",
+                                traceFixturePath: fixture, traceSourcesDir: sourcesDir))
+    result.site = tmp(name & "-site")
+    result.live = tmp(name & "-live")
+    copyDir(result.full, result.site)
+    copyDir(result.full, result.live)
+    for kind, chainDir in walkDir(result.site / "d"):
+      if kind == pcDir: removeDir(chainDir / "g")
+    removeDir(result.site / "t")
+
+  proc firstContainer(dir: string): string =
+    for p in walkDirRec(dir / "t"):
+      if p.extractFilename == "trace.ct": return p
+    ""
+
+  test "control: the whole tree validates, with and without a pointer-targets tree":
+    let t = splitTree("pt-control-full")
+    check validateTree(t.full).len == 0
+    check validateTree(t.full, t.live).len == 0
+    # The run the command line uses walks the same tree to the same findings,
+    # and counts the objects it read.
+    let run = validateTreeRun(t.full, progressEvery = 0)
+    check run.findings.len == 0
+    check run.objects > 0
+
+  test "control: without pointer targets the split tree fails as it always has":
+    let t = splitTree("pt-control-split")
+    check not dirExists(t.site / "d" / DemoChain / "g")
+    let errs = validateTree(t.site)
+    check errs.anyIt("dangling" in it and "root.json" in it)
+
+  test "a pointer whose generation lives only in the pointer-targets tree PASSES":
+    let t = splitTree("pt-good")
+    check not dirExists(t.site / "d" / DemoChain / "g")
+    check not dirExists(t.site / "t")
+    let errs = validateTree(t.site, t.live)
+    if errs.len > 0:
+      for e in errs: echo "  ERR ", e
+    check errs.len == 0
+
+  test "a pointer to a generation neither tree holds FAILS":
+    let t = splitTree("pt-dangling")
+    let ptrPath = t.site / "d" / DemoChain / "current.json"
+    var cur = parseFile(ptrPath)
+    cur["generation"] = %"gen-that-was-never-published"
+    writeJsonNl(ptrPath, cur)
+    let errs = validateTree(t.site, t.live)
+    check errs.anyIt("gen-that-was-never-published" in it and "dangling" in it)
+
+  test "a corrupted object resolved from the pointer-targets tree FAILS (hash mismatch)":
+    let t = splitTree("pt-corrupt")
+    check validateTree(t.site, t.live).len == 0     # the same split, intact, passes
+    let ct = firstContainer(t.live)
+    check ct.len > 0
+    let f = open(ct, fmAppend)
+    f.write("\0")
+    f.close()
+    check firstContainer(t.site).len == 0           # so only `live` holds it
+    let errs = validateTree(t.site, t.live)
+    if errs.len == 0: echo "  no finding after corrupting ", ct
+    check errs.anyIt("container." in it and "does not match" in it)
+
+  test "the pointer-targets tree cannot stand in for the tree's own pages":
+    let t = splitTree("pt-pages")
+    removeFile(t.site / "index.html")
+    check fileExists(t.live / "index.html")
+    let errs = validateTree(t.site, t.live)
+    check errs.anyIt(it.startsWith("index.html"))
+
+  test "a pointer-targets tree that does not exist FAILS":
+    let t = splitTree("pt-absent")
+    let errs = validateTree(t.site, t.live & "-absent")
+    check errs.anyIt("does not exist" in it)
+
+
+suite "pointer targets: a path in both trees is judged from the tree under test":
+  # `pathOf`'s invariant: a data-plane path the tree under test carries is read from
+  # it, whatever the pointer-targets tree holds at the same path, and the walk over
+  # `/src` lists both trees, so a path only the pointer-targets tree holds is still
+  # judged. The two trees here carry the same demo `/src`; each arm makes one copy
+  # of one bundle disagree with the other.
+  proc twoTrees(name: string): tuple[site, live: string] =
+    let full = tmp(name & "-full")
+    discard generate(DemoConfig(outDir: full, seed: "both-trees",
+                                traceFixturePath: fixture, traceSourcesDir: sourcesDir))
+    result.site = tmp(name & "-site")
+    result.live = tmp(name & "-live")
+    copyDir(full, result.site)
+    copyDir(full, result.live)
+    for kind, chainDir in walkDir(result.site / "d"):
+      if kind == pcDir: removeDir(chainDir / "g")
+    removeDir(result.site / "t")
+
+  proc aBundle(dir: string): string =
+    ## A published bundle object, tree-relative, chosen deterministically.
+    var all: seq[string]
+    for p in walkDirRec(dir / "src"):
+      if p.endsWith(".json") and p.extractFilename != "current.json":
+        all.add p.relativePath(dir)
+    all.sort()
+    doAssert all.len > 0, "the demo tree publishes no source bundle"
+    all[0]
+
+  test "site good and pointer-targets copy corrupt: passes, judged from the site":
+    let t = twoTrees("both-live-corrupt")
+    let rel = aBundle(t.site)
+    writeFile(t.live / rel, "{ not json")
+    let errs = validateTree(t.site, t.live)
+    for e in errs: echo "  ERR ", e
+    check errs.len == 0
+
+  test "site corrupt and pointer-targets copy good: fails":
+    let t = twoTrees("both-site-corrupt")
+    let rel = aBundle(t.site)
+    writeFile(t.site / rel, "{ not json")
+    let errs = validateTree(t.site, t.live)
+    check errs.anyIt(rel in it and "invalid JSON" in it)
+
+  test "a path only the pointer-targets tree holds is still judged":
+    let t = twoTrees("both-live-only")
+    let rel = aBundle(t.site)
+    let extra = rel.parentDir / "0000000000000000000000000000000000000000.json"
+    writeFile(t.live / extra, "{ not json")
+    check not fileExists(t.site / extra)
+    check validateTree(t.site, t.live).anyIt(extra in it and "invalid JSON" in it)
+
+  test "a path in both trees is listed once":
+    # Each object read is counted. The split tree over its pointer targets reads
+    # exactly what the whole tree reads alone; listing `/src` in both trees without
+    # judging each path once would read every bundle and pointer a second time.
+    let t = twoTrees("both-once")
+    let full = tmp("both-once-whole")
+    copyDir(t.live, full)
+    let whole = validateTreeRun(full, progressEvery = 0)
+    let split = validateTreeRun(t.site, t.live, progressEvery = 0)
+    check whole.findings.len == 0
+    check split.findings.len == 0
+    check whole.objects > 0
+    check split.objects == whole.objects
+
+suite "the tree's own files: links, stray HTML, host control files":
+  # What the uploaders upload is every regular file under the tree. The checks here
+  # hold the tree to that: a symbolic link is refused (the publisher skips one, so
+  # the validated tree and the uploaded tree would differ), an HTML file that is not
+  # a page shape the explorer serves is refused, a static host's control file is
+  # refused unless it is a well-formed `_headers`.
+  let filesBase = tmp("files-base")
+  let seed = "files"
+  discard generate(DemoConfig(outDir: filesBase, seed: seed, traceFixturePath: fixture,
+                              traceSourcesDir: sourcesDir))
+  let txHash = synthHash(seed, "tx", 0)
+
+  proc filesTree(name: string): string =
+    result = tmp(name)
+    copyDir(filesBase, result)
+
+  proc txPage(d: string): string = d / DemoChain / "tx" / txHash / "index.html"
+
+  test "control: the demo tree validates":
+    check validateTree(filesTree("files-control")).len == 0
+
+  test "a symbolic link to a file is refused, not followed":
+    let d = filesTree("files-link-file")
+    let target = tmp("files-link-target") / "index.html"
+    copyFile(txPage(filesBase), target)
+    createDir(d / DemoChain / "tx" / "linked")
+    createSymlink(target, d / DemoChain / "tx" / "linked" / "index.html")
+    check validateTree(d).anyIt("symbolic link" in it)
+
+  test "a symbolic link to a directory is refused, and a loop ends the walk":
+    let d = filesTree("files-link-loop")
+    createSymlink("..", d / "d" / DemoChain / "loop")
+    let errs = validateTree(d)
+    check errs.anyIt("d/" & DemoChain & "/loop" in it and "symbolic link" in it)
+    # The loop is reported once, not walked: no page is found under it.
+    check not errs.anyIt("/loop/" in it)
+
+  test "an HTML file that is not a page shape is refused":
+    for (name, rel) in [("files-html-stray", "about.html"),
+                        ("files-html-deep", DemoChain / "tx" / "page.html"),
+                        ("files-html-404-deep", DemoChain / "404.html"),
+                        ("files-html-upper", "chains" / "INDEX.HTML")]:
+      let d = filesTree(name)
+      createDir(parentDir(d / rel))
+      writeFile(d / rel, "<!doctype html><html><head></head><body></body></html>")
+      let errs = validateTree(d)
+      if not errs.anyIt("not a page" in it): echo "  not refused: ", rel
+      check errs.anyIt("not a page" in it)
+
+  test "a 404.html at the root is accepted, and carries no island":
+    let d = filesTree("files-404")
+    writeFile(d / "404.html", "<!doctype html><html><head>" &
+      "<meta name=\"robots\" content=\"noindex,nofollow\"></head><body></body></html>")
+    let errs = validateTree(d)
+    for e in errs: echo "  ERR ", e
+    check errs.len == 0
+    writeFile(d / "404.html", "<!doctype html><html><head></head><body>" &
+      dataScriptOpen & "{}" & dataScriptClose & "</body></html>")
+    check validateTree(d).anyIt("404.html" in it and "#bt-data" in it)
+
+  test "a static host's control file other than _headers is refused":
+    for f in ["_redirects", "_routes.json", "_worker.js"]:
+      let d = filesTree("files-ctl-" & f.replace(".", "-"))
+      writeFile(d / f, "/* /index.html 200\n")
+      let errs = validateTree(d)
+      if not errs.anyIt(f in it and "control file" in it): echo "  not refused: ", f
+      check errs.anyIt(f in it and "control file" in it)
+    let d = filesTree("files-ctl-worker-dir")
+    createDir(d / "_worker.js")
+    writeFile(d / "_worker.js" / "index.js", "export default {}\n")
+    check validateTree(d).anyIt("_worker.js" in it and "control file" in it)
+
+  test "a _headers file is accepted only as the store's own rules for files it holds":
+    var container = ""
+    for p in walkDirRec(filesBase / "t"):
+      if p.endsWith(".ct"): container = p.relativePath(filesBase); break
+    doAssert container.len > 0, "the demo tree publishes no container"
+    let good = filesTree("files-headers-good")
+    let pointer = "d" / DemoChain / "current.json"
+    doAssert fileExists(good / pointer), "the demo tree publishes no pointer"
+    let immutableYear = "public, max-age=31536000, immutable"
+    # A key may hold `=`, as a padded base64 identifier does.
+    let padded = "aGFzaA==/index.html"
+    createDir(good / "aGFzaA==")
+    writeFile(good / padded, "<!doctype html>")
+    writeFile(good / "_headers", "/" & container & "\n  Content-Encoding: br\n" &
+      "/" & pointer & "\n  Cache-Control: " & cacheControlFor(pointer) & "\n" &
+      "/" & padded & "\n  Cache-Control: " & cacheControlFor(padded) & "\n")
+    let errs = validateTree(good)
+    for e in errs: echo "  ERR ", e
+    check errs.len == 0
+    for (name, body, why) in [
+        ("files-headers-other", "/" & container & "\n  Access-Control-Allow-Origin: *\n",
+         "Content-Encoding"),
+        # A pointer kept for a year, and a key the policy gives no header: both refused.
+        ("files-headers-cache", "/" & pointer & "\n  Cache-Control: " & immutableYear & "\n",
+         "cache policy"),
+        ("files-headers-cache-none", "/" & container & "\n  Cache-Control: " &
+         immutableYear & "\n", "it has none"),
+        ("files-headers-cache-empty", "/" & container & "\n  Cache-Control:\n",
+         "it has none"),
+        ("files-headers-cache-orphan", "  Cache-Control: no-store\n", "no path"),
+        # A path the file lookup and the host would read differently: cut at a NUL, or
+        # decoded, or cut at a query. Each starts with a name the tree holds.
+        ("files-headers-nul", "/" & container & "\0/%2e%2e/index.html\n" &
+         "  Content-Encoding: br\n", "printable ASCII"),
+        ("files-headers-percent", "/%64/" & DemoChain & "/current.json\n" &
+         "  Content-Encoding: br\n", "names no file"),
+        ("files-headers-percent-name", "/odd%2ejson\n  Content-Encoding: br\n",
+         "names no file"),
+        ("files-headers-query-name", "/odd?x\n  Content-Encoding: br\n", "names no file"),
+        ("files-headers-cr", "/" & container & "\r\n  Content-Encoding: br\n",
+         "printable ASCII"),
+        ("files-headers-non-ascii", "/" & container & "\n  Content-Encoding: br\n# \xc3\xa9\n",
+         "printable ASCII"),
+        ("files-headers-glob", "/*\n  Content-Encoding: br\n", "names no file"),
+        ("files-headers-missing", "/t/none.ct\n  Content-Encoding: br\n", "names no file"),
+        ("files-headers-enc", "/" & container & "\n  Content-Encoding: gzip\n", "gzip"),
+        ("files-headers-orphan", "  Content-Encoding: br\n", "no path"),
+        # A path that climbs out of the tree, or reaches its file the long way round,
+        # names no file in it even when the file it lands on exists.
+        ("files-headers-up", "/t/../" & container & "\n  Content-Encoding: br\n",
+         "names no file"),
+        ("files-headers-double", "//" & container & "\n  Content-Encoding: br\n",
+         "names no file"),
+        ("files-headers-outside", "/../outside.txt\n  Content-Encoding: br\n",
+         "names no file")]:
+      let d = filesTree(name)
+      writeFile(d / "_headers", body)
+      # The file the escaping path lands on exists, so only the path rule refuses it.
+      if name == "files-headers-outside": writeFile(d.parentDir / "outside.txt", "x")
+      # A file whose name holds the character exists too, for the same reason.
+      if name == "files-headers-percent-name": writeFile(d / "odd%2ejson", "{}")
+      if name == "files-headers-query-name": writeFile(d / "odd?x", "{}")
+      let errs = validateTree(d)
+      if not errs.anyIt("_headers" in it and why in it):
+        echo "  not refused: ", name
+        for e in errs: echo "    ERR ", e
+      check errs.anyIt("_headers" in it and why in it)
+
+suite "the accepted-generations record, as published":
+  # `d/<chain>/accepted.json` and the pointer's `acceptedHead`, judged as the
+  # publisher writes them: the record parses, its hash chain verifies, the pointer
+  # names its head, and every generation it lists is still published with the root
+  # bytes it was accepted with, at the schema floor, under a rule set the validator
+  # knows. No page is judged against the record. The generations besides the current
+  # one are whole copies of it, so a finding is the record's and nothing else's.
+  let genBase = tmp("acc-base")
+  discard generate(DemoConfig(outDir: genBase, seed: "acc", traceFixturePath: fixture,
+                              traceSourcesDir: sourcesDir))
+  let cur = parseFile(genBase / "d" / DemoChain / "current.json")["generation"].getStr
+
+  proc genTree(name: string): string =
+    result = tmp(name)
+    copyDir(genBase, result)
+
+  proc copyGeneration(tree, gen: string) =
+    ## Generation `cur` copied as generation `gen`, its root's paths rewritten to
+    ## name its own objects: a whole generation the chain pointer does not name.
+    let src = tree / "d" / DemoChain / "g" / cur
+    let dst = tree / "d" / DemoChain / "g" / gen
+    copyDir(src, dst)
+    var root = parseJson(readFile(dst / "root.json").replace(
+      "/g/" & cur & "/", "/g/" & gen & "/"))
+    root["generation"] = %gen
+    writeJsonNl(dst / "root.json", root)
+
+  proc recordFor(d: string, gens: openArray[string],
+                 under = ValidationRules): AcceptedRecord =
+    ## A record accepting `gens`, in order, over the roots `d` holds now.
+    result = AcceptedRecord(chain: DemoChain)
+    for g in gens:
+      let bytes = readFile(d / rootPath(DemoChain, g))
+      result.entries.add result.nextEntry(g, MinArtifactSchemaVersion, rootDigest(bytes),
+                                          under)
+
+  proc publishRecord(d: string, r: AcceptedRecord, head = "") =
+    ## `r` as the chain's record, and `head` (the record's own by default) in
+    ## `current.json`, as the publisher writes them.
+    writeFile(d / acceptedPath(DemoChain), serialize(r))
+    var c = parseFile(d / "d" / DemoChain / "current.json")
+    c["acceptedHead"] = %(if head.len > 0: head else: r.head)
+    writeJsonNl(d / "d" / DemoChain / "current.json", c)
+
+  proc withGenerations(name: string): string =
+    result = genTree(name)
+    copyGeneration(result, "2")
+    copyGeneration(result, "3")
+
+  test "control: a record over three published generations conforms":
+    let d = withGenerations("acc-control")
+    publishRecord(d, recordFor(d, [cur, "2", "3"]))
+    let errs = validateTree(d)
+    for e in errs: echo "  ERR ", e
+    check errs.len == 0
+
+  test "a tampered entry, a truncated record, a foreign head, a broken link: each fails":
+    let base = withGenerations("acc-chain-base")
+    let good = recordFor(base, [cur, "2", "3"])
+    # A tampered entry: generation 2's digest changed, so entry 3's link breaks.
+    block:
+      let d = withGenerations("acc-chain-tamper")
+      var r = good
+      r.entries[1].rootSha256 = rootDigest("something else")
+      publishRecord(d, r, head = good.head)
+      check validateTree(d).anyIt("hash chain does not verify" in it)
+    # Truncated: the last entry removed; the pointer's head names it.
+    block:
+      let d = withGenerations("acc-chain-trunc")
+      var r = good
+      r.entries.setLen(2)
+      publishRecord(d, r, head = good.head)
+      check validateTree(d).anyIt("acceptedHead" in it and "truncated" in it)
+    # A head that is no entry's hash.
+    block:
+      let d = withGenerations("acc-chain-head")
+      publishRecord(d, good, head = rootDigest("not a head"))
+      check validateTree(d).anyIt("acceptedHead" in it and "hash of no entry" in it)
+    # A broken prev link: entry 2 linked to the genesis.
+    block:
+      let d = withGenerations("acc-chain-prev")
+      var r = good
+      r.entries[1].prev = genesis(DemoChain)
+      publishRecord(d, r, head = good.head)
+      check validateTree(d).anyIt("hash chain does not verify" in it and "links to" in it)
+    # The rule set is inside the hash: changing it breaks the chain too.
+    block:
+      let d = withGenerations("acc-chain-under")
+      var r = good
+      r.entries[0].validatedUnder = "blocktracer/validation-rules/other"
+      publishRecord(d, r, head = good.head)
+      check validateTree(d).anyIt("hash chain does not verify" in it)
+
+  test "a listed root that changed, a schema below the floor, a mismatched schema: not accepted":
+    let d = withGenerations("acc-listed-bad")
+    var r = AcceptedRecord(chain: DemoChain)
+    r.entries.add r.nextEntry(cur, MinArtifactSchemaVersion,
+      rootDigest(readFile(d / rootPath(DemoChain, cur))), ValidationRules)
+    r.entries.add r.nextEntry("2", MinArtifactSchemaVersion,
+      rootDigest(readFile(d / rootPath(DemoChain, "2"))), ValidationRules)
+    r.entries.add r.nextEntry("3", MinArtifactSchemaVersion - 1,
+      rootDigest(readFile(d / rootPath(DemoChain, "3"))), ValidationRules)
+    publishRecord(d, r)
+    # Generation 2's root is changed after it was accepted.
+    var root2 = parseFile(d / rootPath(DemoChain, "2"))
+    root2["probe"] = %1
+    writeJsonNl(d / rootPath(DemoChain, "2"), root2)
+    let errs = validateTree(d)
+    check errs.anyIt("entries[2]" in it and "root changed after it was accepted" in it)
+    check errs.anyIt("entries[3]" in it and "below the schema floor" in it)
+    check not errs.anyIt("entries[" & cur & "]" in it)
+
+  test "an entry made under a rule set the validator does not know is a finding":
+    let d = withGenerations("acc-unknown-rules")
+    publishRecord(d, recordFor(d, [cur, "2"], under = "blocktracer/validation-rules/later"))
+    check validateTree(d).anyIt("entries[" & cur & "]" in it and
+      "a rule set this validator does not know" in it)
+
+  test "an acceptedHead with no record, and a record with no acceptedHead, each fail":
+    block:
+      let d = genTree("acc-head-only")
+      var c = parseFile(d / "d" / DemoChain / "current.json")
+      c["acceptedHead"] = %recordFor(d, [cur]).head
+      writeJsonNl(d / "d" / DemoChain / "current.json", c)
+      check validateTree(d).anyIt("record was removed" in it)
+    block:
+      let d = genTree("acc-record-only")
+      writeFile(d / acceptedPath(DemoChain), serialize(recordFor(d, [cur])))
+      check validateTree(d).anyIt("records no acceptedHead" in it)
+
+  test "an entry with a member outside its hash, or a malformed digest, is refused":
+    block:
+      let d = genTree("acc-extra-member")
+      let r = recordFor(d, [cur])
+      publishRecord(d, r)
+      var n = parseFile(d / acceptedPath(DemoChain))
+      n["entries"][0]["note"] = %"outside the hash"
+      writeFile(d / acceptedPath(DemoChain), n.pretty & "\n")
+      check validateTree(d).anyIt("outside the entry's hash" in it)
+    block:
+      let d = genTree("acc-bad-digest")
+      var r = AcceptedRecord(chain: DemoChain)
+      r.entries.add r.nextEntry(cur, MinArtifactSchemaVersion, "sha256:NOT-HEX",
+                                ValidationRules)
+      publishRecord(d, r)
+      check validateTree(d).anyIt("64 lowercase hex digits" in it)
+
+  test "the receipt: issued for a conforming tree, with the rule set; never for a refused one":
+    let d = genTree("acc-receipt")
+    let r = validateTreeRunWithReceipt(d)
+    check r.findings.len == 0 and r.notMeasured.len == 0
+    check r.receipt != nil
+    check r.receipt["format"].getStr == ValidationReceiptFormat
+    let gens = r.receipt["generations"].getElems
+    check gens.len == 1
+    check gens[0]["chain"].getStr == DemoChain
+    check gens[0]["generation"].getStr == cur
+    check gens[0]["rootSha256"].getStr == rootDigest(readFile(d / rootPath(DemoChain, cur)))
+    check gens[0]["artifactSchemaVersion"].getInt == MinArtifactSchemaVersion
+    check gens[0]["validatedUnder"].getStr == ValidationRules
+    # A tree with a finding gets no receipt.
+    let bad = genTree("acc-receipt-refused")
+    writeFile(bad / "stray.html", "<p>not a page</p>")
+    let rb = validateTreeRunWithReceipt(bad)
+    check rb.findings.len > 0
+    check rb.receipt == nil
+    # A root that declares no schema version gets no receipt, and says why.
+    let nov = genTree("acc-receipt-noversion")
+    var root = parseFile(nov / rootPath(DemoChain, cur))
+    root.delete("artifactSchemaVersion")
+    writeJsonNl(nov / rootPath(DemoChain, cur), root)
+    let rn = validateTreeRunWithReceipt(nov)
+    check rn.receipt == nil
+    check rn.findings.anyIt("no artifactSchemaVersion" in it.message and
+                            "no validation receipt" in it.message)

@@ -72,6 +72,7 @@ if [ -e "$AWS_LOG.leased" ]; then touch "$AWS_LOG.held"; sleep 30; fi
 case "$*" in
   *head-object*) echo "An error occurred (404) when calling the HeadObject operation: Not Found"; exit 254 ;;
   *get-object*|*" cp s3://"*) echo "An error occurred (NoSuchKey)"; exit 1 ;;
+  *list-objects-v2*IsTruncated*) echo '{"keys": null, "truncated": false, "next": null}' ;;
 esac
 exit 0
 AWS
@@ -153,7 +154,7 @@ mutant_build() {
   [ "$n" = 1 ] || { echo "FAIL: $name: the line to mutate occurs $n times in $file"; return 1; }
   awk -v from="$from" -v to="$to" '$0 == from { print to; next } { print }' \
     "$dir/$file" > "$dir/$file.new" && mv "$dir/$file.new" "$dir/$file"
-  (cd "$dir" && nim c --hints:off --warnings:off -o:"$dir/publisher" src/blocktracer_publish.nim) \
+  (cd "$dir" && nim c --parallelBuild:"${RUNQUOTA_RUN_WIDTH:-0}" --hints:off --warnings:off -o:"$dir/publisher" src/blocktracer_publish.nim) \
     > "$dir/build.log" 2>&1 || { echo "FAIL: $name did not compile (see $dir/build.log)"; tail -20 "$dir/build.log"; return 1; }
 }
 missed=0

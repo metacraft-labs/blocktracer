@@ -71,6 +71,7 @@ import blocktracer/chain/bundle_choice
 import blocktracer/contract/container_encoding
 import blocktracer/contract/entrypage
 import blocktracer/publish/chain_host
+from blocktracer/publish/encoding import FollowerBrotliQuality
 
 proc usage() =
   stderr.writeLine """usage:
@@ -98,6 +99,10 @@ proc usage() =
   judges, from the debug information the bundle carries; a bundle whose digest is not
   every recorded one is withheld. Without it every such bundle is withheld.
 
+  --pack-store names a folder of the caller's own in which the ingest keeps what it
+  learned of each recording and packed, by the recording's sha256. A later run reads and
+  packs only what the folder and the base don't have. Everything in it can be made again.
+
   --render-layer states the entry-page layer the generation root declares (`render`,
   Rendering-And-Delivery.md §4.2): `entry-pages` (the site renders this chain's home
   and per-entity pages, and they are judged against /d) or `none` (data only). A full
@@ -121,6 +126,7 @@ proc main() =
     generation = ""
     scope = isFull
     baseDir = ""
+    packStore = ""
     wantDelta = false
     encoding = ceBrotli
     pending = ""
@@ -152,6 +158,7 @@ proc main() =
           "'curatedIfWhole', got '" & v & "'"
         quit 2
     of "base": baseDir = v
+    of "pack-store": packStore = v
     of "rederive-tool": rederiveTool = v
     of "rederive-releases": rederiveReleases = v
     of "debug-digest-tool": debugDigestTool = v
@@ -167,7 +174,7 @@ proc main() =
     else: discard
 
   const valueFlags = ["snapshot", "s", "out", "o", "generation", "g", "scope",
-                      "container-encoding", "base", "rederive-tool",
+                      "container-encoding", "base", "pack-store", "rederive-tool",
                       "rederive-releases", "debug-digest-tool", "render-layer",
                       "bundle-conflicts"]
   var p = initOptParser()
@@ -212,6 +219,8 @@ proc main() =
     ing = ingestSnapshot(IngestConfig(outDir: outDir, snapshotDir: snapshotDir,
                                       generation: generation, scope: scope,
                                       containerEncoding: encoding,
+                                      containerQuality: FollowerBrotliQuality,
+                                      packStore: packStore,
                                       baseDir: baseDir,
                                       renderLayer: renderNode,
                                       bundleConflicts: conflicts,

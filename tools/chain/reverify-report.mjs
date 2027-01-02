@@ -61,6 +61,7 @@ export function report(argv, { now = Date.now(), log = console.log } = {}) {
       `exit=${r.exitCode}`, `generation=${r.generation ?? 'none'}`, `fromBlock=${r.fromBlock ?? 'none'}`,
       `blocks=${r.range ? `${r.range.fromBlock}-${r.range.toBlock}` : 'none'}`,
       `sets=${r.sets.history.length}h+${r.sets.redecided.length}r`,
+      r.traceFiles ? `traceFiles=${r.traceFiles.checked} checked, ${r.traceFiles.noDigest} NOT CHECKED (no digest)` : 'traceFiles=not counted',
       `storeBodyRows=${r.storeBodyRows}`, `refused=${r.refusalCount}`,
       `verifier=${r.verifier?.rev ?? 'none'}`, expect ? 'coverage=checked' : 'coverage=unchecked',
       `start=${r.recordStart ?? 'none'}`, `continuityFrom=${r.continuityFrom ?? 'none'}`,

@@ -314,7 +314,9 @@ export const LANDINGS = {
   generate: ["awaitingGeneration"],
   // "absent, unsupported -> The metadata, with the reason stated. No debugger,
   //  and no pretence of one"
-  stated: ["unavailable"],
+  // ...and a recorded transaction whose recording is not published at the address its
+  // source pointers give: the same page, with its own reason.
+  stated: ["unavailable", "notPublished"],
 };
 
 export function landingOf(phase) {

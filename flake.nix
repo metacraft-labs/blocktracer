@@ -3,6 +3,11 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixpkgs-unstable";
+    # Node.js, brotli and the tools that carry them (curl, git, wrangler) ONLY, so those
+    # can be raised without moving the Nim, Rust and browser versions every output is
+    # built with. The capture harness (tools/capture) keeps the Node of `nixpkgs`: its pin
+    # is part of the baselines.
+    nixpkgs-node.url = "github:NixOS/nixpkgs/dc6ea0273c338051f4e9a3cbfc6f6525e1a04aa0";
     flake-utils.url = "github:numtide/flake-utils";
 
     # isonim framework + nim-everywhere as pinned, source-only flake inputs, so a
@@ -242,7 +247,7 @@
     # ancestor of abd5aade, so the move is linear.
     #
     # MOVED 2026-11-26 TO 6c28eb93 (the merge of aztec-avm-runtime#25), FOR THE
-    # FOLLOWER. On node 22.21.1 and later, which includes `followerNodejs`'s 22.23.2,
+    # FOLLOWER. On node 22.21.1 and later, which includes `followerNodejs`'s 22.24.0,
     # avm.wasm's `fd_write` goes through node:wasi's V8 fast API callback. uvwasi's
     # allocation in that callback can start a full GC, and the GC's stack walk
     # segfaults (exit 139, no output). That was the 104 unnamed refusals in
@@ -489,7 +494,7 @@
     # removed rather than either set being re-pinned.)
   };
 
-  outputs = { self, nixpkgs, flake-utils, isonim, nim-everywhere, isonim-tui, codetracer-design-system, metacraft-github-actions
+  outputs = { self, nixpkgs, nixpkgs-node, flake-utils, isonim, nim-everywhere, isonim-tui, codetracer-design-system, metacraft-github-actions
             , aztec-avm-runtime, aztec-avm-runtime-historical
             , codetracer-trace-format, aztec-trace-format-nim, noir-fixture-recorder
             , codetracer-evm-recorder, evm-trace-format, codetracer-trace-format-nim
@@ -512,7 +517,15 @@
     }
     // flake-utils.lib.eachDefaultSystem (system:
       let
-        pkgs = import nixpkgs { inherit system; };
+        # Replaced as attributes and not by an overlay: an overlay's brotli would rebuild
+        # everything that links it. curl and git link brotli, wrangler carries a Node, and
+        # curl's dev output puts the brotli it was built with on a shell's PATH. What
+        # `callPackage` fills in by itself still comes from `nixpkgs`, so a package that
+        # needs one of these at run time is handed it by name.
+        nodePkgs = import nixpkgs-node { inherit system; };
+        pkgs = import nixpkgs { inherit system; } // {
+          inherit (nodePkgs) nodejs_22 nodejs_24 brotli curl git wrangler;
+        };
 
         fixtureRecorder = import "${noir-fixture-recorder}/nix/fixture-recorder.nix" { inherit pkgs; };
         fixtureContainerTools = import ./tools/fixtures/compact-container.nix {
@@ -853,6 +866,8 @@
 
         chain = pkgs.callPackage ./tools/chain/nix {
           nodejs = followerNodejs;
+          # The follower ships this git, whose curl unpacks brotli answers: the same raise.
+          inherit (pkgs) git;
           blocktracerSrc = ./.;
           avmRuntimeSrc = aztec-avm-runtime;
           avmRuntimeRev = aztec-avm-runtime.rev;
@@ -1083,9 +1098,8 @@
 
         # The site with the STAGING-ONLY chains added: `default` plus the Ethereum
         # (mainnet and Sepolia), Flow, Solana, Starknet and Sui trees, and Aptos on x86_64-linux, placed where the exporter already looks for a live-chain capture.
-        # deploy.yml builds this for every deploy except `live`, so `live` (the
-        # production Pages project) keeps `default` and carries no chain the
-        # operator has not cleared for production; Chain-Expansion's environment
+        # deploy.yml and r2-staging.yml build this for dev, previews and staging. `default`
+        # carries no chain the operator has not cleared for production; Chain-Expansion's environment
         # target is that only Aztec goes there. `postPatch` and not `preBuild`,
         # because `default`'s custom buildPhase never runs the preBuild hook.
         packages.site-staging = self.packages.${system}.default.overrideAttrs (old: {
@@ -1161,8 +1175,9 @@
 
         # THE CONTINUOUS SITE PUBLISHER'S BINARIES (Chain-Data-Ingestion §6.2 ③):
         # `blocktracer-chain-ingest` (the delta ingest), `static-export` (the
-        # render pack, `--routes-affected-by`) and `blocktracer-publish` (the
-        # guarded, merged, compare-and-set publish). Compiled with the SAME
+        # render pack, `--routes-affected-by`), `blocktracer-validate` (the
+        # conformance check of the tree about to be uploaded) and
+        # `blocktracer-publish` (the guarded, merged, compare-and-set publish). Compiled with the SAME
         # bundle defines `packages.default` renders with, and wrapped with the SAME
         # `packages.hydration-bundle`, so a pack's pages name the bundles the full
         # render published. `static-export` reads the design tokens at run time and
@@ -1188,6 +1203,7 @@
             export HOME=$TMPDIR
             nim c --hints:off -d:release -o:bin/blocktracer-publish src/blocktracer_publish.nim
             nim c --hints:off -d:release -o:bin/blocktracer-chain-ingest src/blocktracer_chain_ingest.nim
+            nim c --hints:off -d:release -o:bin/blocktracer-validate src/blocktracer_validate.nim
             (cd client && nim c --mm:orc -d:isServer -d:release --hints:off \
               -d:hydrationBundle=/assets/hydrate.js \
               -d:searchBundle=/assets/search.js \
@@ -1201,6 +1217,11 @@
             # PATH. Wrapped like the ingest, so the host's PATH is not what decides.
             install -m 0755 bin/blocktracer-publish $out/bin/.blocktracer-publish-unwrapped
             makeWrapper $out/bin/.blocktracer-publish-unwrapped $out/bin/blocktracer-publish \
+              --prefix PATH : ${pkgs.brotli}/bin
+            # THE VALIDATOR CARRIES ITS OWN `brotli` for the same reason: without one it cannot
+            # check a brotli-stored container, exits 3 and the tree is not uploaded.
+            install -m 0755 bin/blocktracer-validate $out/bin/.blocktracer-validate-unwrapped
+            makeWrapper $out/bin/.blocktracer-validate-unwrapped $out/bin/blocktracer-validate \
               --prefix PATH : ${pkgs.brotli}/bin
             install -m 0755 bin/blocktracer-chain-ingest $out/bin/.blocktracer-chain-ingest-unwrapped
             # THE RE-DERIVATION, OFFLINE, FROM THE PINNED RELEASES (SEC-962). A delta re-derives a
@@ -1247,6 +1268,8 @@
             # The publisher finds `brotli` through its wrapper on every platform.
             grep -qF -- '${pkgs.brotli}/bin' $out/bin/blocktracer-publish \
               || { echo "blocktracer-publish is not wrapped with brotli on PATH"; exit 1; }
+            grep -qF -- '${pkgs.brotli}/bin' $out/bin/blocktracer-validate \
+              || { echo "blocktracer-validate is not wrapped with brotli on PATH"; exit 1; }
             test -x ${pkgs.brotli}/bin/brotli
             ${staticExportBundleCheck}
             runHook postInstallCheck
@@ -1267,6 +1290,30 @@
             grep -qF -- '${pkgs.brotli}/bin' $out/bin/blocktracer-publish \
               || { echo "blocktracer-publish is not wrapped with brotli on PATH"; exit 1; }
             test -x ${pkgs.brotli}/bin/brotli
+            # And so does the validator. The tree below holds no container (the recorded ones are
+            # not in the source), so the wrapper is what is read here; what the program says of a
+            # container with and without `brotli` is tests/tcontainerencoding.nim's.
+            grep -qF -- '${pkgs.brotli}/bin' $out/bin/blocktracer-validate \
+              || { echo "blocktracer-validate is not wrapped with brotli on PATH"; exit 1; }
+            # A caller asks the publisher's usage text whether it takes the validator's receipt.
+            $out/bin/blocktracer-publish --help > publish-help.txt 2>&1
+            grep -q -- '--accept-receipt' publish-help.txt || { cat publish-help.txt; exit 1; }
+            # It judges a tree the packaged ingest made: 0 and a receipt, and 1 and no receipt
+            # once a block that the tree lists is gone.
+            $out/bin/blocktracer-chain-ingest --out validate-tree --generation check --scope full \
+              --snapshot tests/fixtures/chain-snapshots/aztec-mainnet-live > validate-ingest.json \
+              || { cat validate-ingest.json; exit 1; }
+            validates() { # WANTED-EXIT RECEIPT
+              local rc=0
+              PATH=/nonexistent $out/bin/blocktracer-validate validate-tree --receipt "$2" > validate.txt 2>&1 || rc=$?
+              test "$rc" = "$1" || { cat validate.txt; echo "blocktracer-validate: exit $rc, not $1"; exit 1; }
+            }
+            validates 0 good.json
+            ${pkgs.jq}/bin/jq -e '.generations | length == 1' good.json > /dev/null
+            rm "$(find validate-tree/d/aztec-mainnet/block -name '*.json' | sort | head -n 1)"
+            validates 1 bad.json
+            grep -q 'dangling reference' validate.txt || { cat validate.txt; exit 1; }
+            test ! -e bad.json
             runHook postInstallCheck
           '';
         };
@@ -1305,7 +1352,9 @@
         # `chain-runtime` cannot do this itself, by design: it is a source tree with no embedded
         # pin, so its `classRecomputers()` refuses.
         packages.aztec-recomputer-runtime =
-          pkgs.callPackage "${aztec-avm-runtime}/nix/replay-recomputer-runtime.nix" { };
+          pkgs.callPackage "${aztec-avm-runtime}/nix/replay-recomputer-runtime.nix" {
+            inherit (pkgs) nodejs_24;
+          };
         packages.aztec-ct-writer-wasm = chain.ctWriterWasm;
         packages.chain-follower = chain.follower;
         packages.chain-follower-nodejs = chain.nodePackage;

@@ -33,11 +33,10 @@ name: Deploy to Cloudflare Pages (reusable)
 #   PRODUCTION deployment. You therefore cannot serve `staging.<domain>` /
 #   `dev.<domain>` from branch aliases of one project. The proven model is ONE
 #   PAGES PROJECT PER ENVIRONMENT, each with its own production branch + custom
-#   domain. The caller now maps only:
-#       live    branch -> blocktracer          project (prod branch `live`)
-#   staging (2026-10-25) and dev and pull requests (2026-12-03) are served from
-#   R2 instead (r2-staging.yml, publish-r2-site.yml): the site outgrew Pages'
-#   20,000-file deployment cap. Their projects are left in place, undeployed.
+#   domain. NO WORKFLOW CALLS THIS ONE NOW. Staging (2026-10-25), dev and pull
+#   requests (2026-12-03) and live (2026-12-31) are served from R2 instead
+#   (r2-staging.yml, publish-r2-site.yml, publish-r2.yml): the site outgrew Pages'
+#   20,000-file deployment cap. The projects are left in place, undeployed.
 #   Cloudflare decides production-vs-preview by comparing the deployed `branch`
 #   against the TARGET project's configured production branch (set at project
 #   creation with wrangler), so this workflow only deploys the right branch to
@@ -46,7 +45,8 @@ name: Deploy to Cloudflare Pages (reusable)
 # NOTE, SUPERSEDED: this paragraph said the Pages deploy publishes EVERY
 # BlockTracer host, the apex included. None of that holds now: the apex is the
 # `blocktracer` R2 bucket (docs/PRODUCTION-DATA-PLANE.md), and staging, dev and
-# previews are R2 buckets too. This workflow publishes blocktracer.pages.dev.
+# previews are R2 buckets too. A call of this workflow would publish a
+# *.pages.dev host only.
 # ---------------------------------------------------------------------------
 
 on:
@@ -227,7 +227,7 @@ jobs:
         # (each chain's routes live under its slug), so the chain spending the budget is
         # named, and fails here, before the upload, when the total is over.
         #
-        # It now guards `live`'s `default` build only. The `site-staging` build passed the
+        # The `site-staging` build passed the
         # budget at d9cb5be (23,258 files, run 46867301287), and dev and previews moved to R2,
         # which has no file cap (publish-r2-site.yml), rather than shrinking to fit.
         run: |
@@ -609,6 +609,12 @@ jobs:
           nix develop .#ci --command node tools/chain/check-served-trees.mjs \
             --site site --origin site --pointer-targets site \
             --cache "${RUNNER_TEMP:?}/served-trees"
+
+      - name: Validate the tree about to be uploaded (blocktracer_validate)
+        # Runs over `site/` after its last change (the stamp above) and before
+        # `Deploy to Cloudflare Pages` uploads it. A conformance error fails the job here,
+        # before any upload.
+        run: nix develop .#ci --command just validate-release site
 
       - name: Deploy to Cloudflare Pages
         id: deploy

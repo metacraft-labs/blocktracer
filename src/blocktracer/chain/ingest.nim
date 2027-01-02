@@ -92,9 +92,11 @@
 ## actually had. Both are answers about source that nobody measured, so neither
 ## is published.
 
-import std/[json, os, algorithm, sequtils, sha1, strutils, tables, times]
+import std/[json, os, algorithm, sequtils, sets, sha1, strutils, tables, times]
 import ../contract/[model, ids, version, identifier_encoding, chain_profile, trace_record]
 import ../publish/encoding
+import ../publish/folder_listing
+import ./raw_container
 import ./refusal_reasons
 import ./snapshot_format
 import ./contract_rules
@@ -264,7 +266,9 @@ type
       ##   * a generation-scoped shard (height, block list, txstate, address index)
       ##     identical to the one the base generation's root lists is NOT written —
       ##     the new root lists the base's path for it, under whichever generation
-      ##     wrote it;
+      ##     wrote it. Over a base generation written before the class-decision rule
+      ##     (`baseStatesSourceDecision` is false) every shard is written instead, so
+      ##     the new root reads nothing of that generation;
       ##   * the root, the summary, the registry and `current.json` are always
       ##     written.
       ##
@@ -308,6 +312,12 @@ type
       ## No production entry point sets it (`tests/tchainsnapshot.nim` checks both).
     generation*: string   ## "" => "1"
     scope*: IngestScope   ## see `IngestScope`; the zero value is `isFull`
+    packStore*: string
+      ## A folder of the caller's in which this reader keeps what it learned of recordings and
+      ## packed (`chain/raw_container`); "" keeps nothing.
+    containerQuality*: int
+      ## The quality a container that is not published yet is packed with. 0, the zero value,
+      ## is `BrotliQuality`.
     containerEncoding*: ContainerEncoding
       ## ── HOW `/t/**/trace.ct` IS STORED (CCP-6) ─────────────────────────────
       ##
@@ -635,6 +645,32 @@ proc baseStatesSourceDecision*(cfg: IngestConfig, chain: string): bool =
   if not fileExists(summary): return false
   parseJson(readFile(summary)){"sourceDecision"}.getStr == SourceDecisionRule
 
+proc pointersAllWritten*(tree, chain: string, written: HashSet[string]): bool =
+  ## Whether `written` (the source pointers this run wrote, by tree path) holds every
+  ## source pointer `tree` has for `chain`. What a delta over a generation written before
+  ## the class-decision rule has to show, of its base and of the tree it writes, before it
+  ## states the rule (Static-Site-Architecture.md §2.1a): a pointer it leaves in place may
+  ## predate the rule. A tree without one leaves none.
+  ##
+  ## EVERY DOUBT IS A POINTER LEFT IN PLACE. "None" is only ever read from a listing that
+  ## worked: a folder that cannot be listed, a link, or a file where a folder belongs
+  ## answers false, and so does a `current.json` that is not a regular file.
+  proc isFolder(path: string): bool = entryKind(path) == ekFolder
+  var dir = tree
+  try:
+    for name in ["src", chain]:
+      if name notin entriesOf(dir): return true
+      dir = dir / name
+      if not isFolder(dir): return false
+    for cls in entriesOf(dir):
+      if not isFolder(dir / cls): return false
+      if "current.json" in entriesOf(dir / cls) and
+         ("src/" & chain & "/" & cls & "/current.json" notin written or
+          entryKind(dir / cls / "current.json") != ekFile): return false
+  except OSError:
+    return false
+  true
+
 proc writeGenShard(cfg: IngestConfig, listing: Table[string, string],
                    rel: string, node: JsonNode): string =
   ## Write a generation-scoped shard, or — when the base generation lists an
@@ -704,6 +740,69 @@ proc readStated(snapPath, txHash, path, member: string, stated: JsonNode,
       "transaction refused in three runs in a row is not that, and is an error. " &
       ruleStatement("S5-CONTAINER-BYTES"))
   bytes
+
+proc servedContainer(cfg: IngestConfig, dir, rawHash: string, rawBytes: int): string =
+  ## Delta mode: the stored bytes of the container that the base serves in trace directory
+  ## `dir`, when it is this recording under this run's encoding; "" when there is none. A trace
+  ## is never written over at its address, so what is published there keeps its bytes, whatever
+  ## quality packed it. Its manifest has to describe it: the raw length and hash are this
+  ## recording's, the stored ones are the file's.
+  if cfg.baseDir.len == 0: return
+  let manifest = cfg.baseDir.fileBelow(dir / "manifest.json")
+  let file = cfg.baseDir.fileBelow(dir / "trace.ct")
+  if not fileExists(manifest) or not fileExists(file): return
+  var c: JsonNode
+  try: c = parseJson(readFile(manifest)){"container"}
+  except CatchableError: return
+  if c == nil or c.kind != JObject or c{"file"}.getStr != "trace.ct" or
+     c{"encoding"}.getStr != $cfg.containerEncoding or
+     c{"hash"}.getStr != rawHash or c{"bytes"}.getInt(-1) != rawBytes: return
+  let stored = readFile(file)
+  if stored.len == c{"storedBytes"}.getInt(-1) and contentHashSha1(stored) == c{"storedHash"}.getStr:
+    result = stored
+
+proc storedContainer(cfg: IngestConfig, dir, txHash: string, raw: var RawContainer): string =
+  ## The bytes to store for the recording `raw` of trace directory `dir`: the ones the base
+  ## serves, else the ones an earlier run packed, else packed now.
+  if cfg.containerEncoding == ceIdentity: return raw.data
+  let quality = if cfg.containerQuality > 0: cfg.containerQuality else: BrotliQuality
+  result = cfg.servedContainer(dir, raw.hash, raw.bytes)
+  if result.len > 0:
+    cfg.packStore.dropPacked(raw, cfg.containerEncoding, quality)
+    return
+  result = cfg.packStore.packed(raw, cfg.containerEncoding, quality)
+  if result.len > 0: return
+  raw.load()
+  let encoded = encodeContainer(raw.data, cfg.containerEncoding, quality)
+  if not encoded.ok:
+    raise newException(ValueError,
+      "cannot publish the container for " & shortHash(txHash) & ": " & encoded.why)
+  result = encoded.data
+  cfg.packStore.keepPacked(raw, cfg.containerEncoding, quality, result)
+
+proc rawContainer(cfg: IngestConfig, listed: Table[string, ListedContainer],
+                  snapPath, txHash, rel, path: string, stated: JsonNode): RawContainer =
+  ## The recording of a row, `rel` as the row names it: from `path`, its place in the snapshot
+  ## folder, read whole; or from the file the delta lists for it, read only when the pack store
+  ## doesn't know it. `path` is put together at the call, where the contract census sees which
+  ## member of the row names it.
+  if rel notin listed:
+    var present = false
+    result.data = readStated(snapPath, txHash, path, "containerSha256", stated, true, present,
+                             mayBeAbsent = false)
+    result.bytes = result.data.len
+    result.path = path
+    result.hash = contentHashSha1(result.data)
+    return
+  let c = listed[rel]
+  if stated != nil and stated.kind == JString and stated.getStr != c.sha256:
+    raise newException(ValueError, RuleContainerBytes & "transaction " & shortHash(txHash) & " of " & snapPath &
+      " states containerSha256 " & stated.getStr & " and the file listed for it, " & c.path & ", has sha256 " &
+      c.sha256 & ". " & ruleStatement("S5-CONTAINER-BYTES"))
+  result = cfg.packStore.knownRaw(c)
+  if result.hash.len == 0 or cfg.containerEncoding == ceIdentity:
+    result.load()
+    if looksLikeContainer(result.data): cfg.packStore.rememberRaw(result)
 
 proc sourceBundleObject(chain, codeHash, provider, language: string,
                         files: seq[tuple[path, content: string]],
@@ -1291,6 +1390,7 @@ proc objectAt(nodes: seq[JsonNode], i: int): JsonNode =
 proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   ## Read the snapshot and write the real chain's whole generation.
   let snapPath = cfg.snapshotDir / "snapshot.json"
+  let listedContainers = readContainerList(cfg.snapshotDir)
   if not fileExists(snapPath):
     raise newException(IOError, RuleSnapshotPresent & "chain snapshot not found: " & snapPath)
   let snap = parseJson(readFile(snapPath))
@@ -2523,7 +2623,12 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     withdrawnThisRun[cls] = true
   # Delta mode's view of what the base generation lists, and the per-epoch
   # transaction states the loop below collects (M1/M2; see `IngestConfig.baseDir`).
-  let baseShards = cfg.baseListing(chain)
+  let listedByBase = cfg.baseListing(chain)
+  # A generation's root reads no shard of a generation written before the class-decision
+  # rule, or it could not state the rule itself (Static-Site-Architecture.md §2.1a). So
+  # over such a base there is no shard to carry forward, and every one is written.
+  let baseMarked = baseStatesSourceDecision(cfg, chain)
+  let baseShards = (if baseMarked: listedByBase else: initTable[string, string]())
   var traceRecords: seq[tuple[tx: string, node: JsonNode, edges: seq[CodeEdge],
                               factsBlock, nowIn: string, trace: TraceAt]]   # written at the end
   var traceRecordAt: Table[string, int]
@@ -3443,13 +3548,21 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
     chosenBundle[cls] = (bundleId: o.bundleId, language: o.bundle{"language"}.getStr,
                          files: files)
     chosenObject[cls] = o.bundle
+    # Whether a bundle's files are all in the chosen one, with their text, is decided
+    # once per distinct bundle id: offers with one id carry the same bytes.
+    var covered = initTable[string, bool]()
     for raw in offersOf[cls]:
       if raw.bundleId == o.bundleId: continue
-      let rawSrcs = raw.bundle["sources"]
-      for path in rawSrcs.keys:
-        if chosenSrcs{path} != rawSrcs[path]:
-          substituted[raw.txHash & " " & cls] = true
-          break
+      if raw.bundleId notin covered:
+        var all = true
+        let rawSrcs = raw.bundle["sources"]
+        for path in rawSrcs.keys:
+          if chosenSrcs{path} != rawSrcs[path]:
+            all = false
+            break
+        covered[raw.bundleId] = all
+      if not covered[raw.bundleId]:
+        substituted[raw.txHash & " " & cls] = true
   if bundleConflicts.len > 0 and cfg.bundleConflicts == bcpRefuse:
     # THE MESSAGE IS BOUNDED (`conflictRefusal`), AND THE WHOLE LIST TRAVELS WITH THE
     # EXCEPTION, which the ingest CLI and the site build print in full.
@@ -4101,11 +4214,9 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # ---- the artifact: manifest + the real container --------------------
       # Its address is derived below, after the source bundles: the display
       # decision is one of its inputs (Trace-Artifacts.md §2.1a).
-      var ctPresent = false
-      let ctBytes = readStated(snapPath, txHash, cfg.snapshotDir / t["container"].getStr,
-                               "containerSha256", t{"containerSha256"}, true, ctPresent,
-                               mayBeAbsent = false)
-      if ctBytes.len == 0:
+      var raw = cfg.rawContainer(listedContainers, snapPath, txHash, t["container"].getStr,
+                                 cfg.snapshotDir / t["container"].getStr, t{"containerSha256"})
+      if raw.bytes == 0:
         raise newException(ValueError,
           RuleContainerNonEmpty &
           "the snapshot's container for " & txHash & " at " &
@@ -4121,12 +4232,12 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # nothing in it to look up. The container's bytes are in hand on the line
       # above, so this is the place the comparison belongs: §5.2's argument for
       # `counts` one level down, on a row rather than on a snapshot.
-      if ctBytes.len != t["containerBytes"].getInt:
+      if raw.bytes != t["containerBytes"].getInt:
         raise newException(ValueError,
           RuleContainerBytes &
           "transaction " & shortHash(txHash) & " in block " & $height & " of " & snapPath &
           " states containerBytes " & $t["containerBytes"].getInt & " and its container at " &
-          (cfg.snapshotDir / t["container"].getStr) & " is " & $ctBytes.len &
+          raw.path & " is " & $raw.bytes &
           " bytes. " & ruleStatement("S5-CONTAINER-BYTES"))
       # ── DOUBLE ENCODING IS REFUSED, AND THE RULE IS CONDITIONAL (CCP-6) ─────
       #
@@ -4147,7 +4258,10 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       # rule invented to catch a hazard that does not exist under identity. A
       # snapshot container under identity is whatever the producer wrote; this
       # reader has never claimed otherwise and must not start here.
-      if cfg.containerEncoding != ceIdentity and not looksLikeContainer(ctBytes):
+      #
+      # A recording that was not read this time was read by an earlier run, which remembers
+      # only what begins like a container (`rawContainer`).
+      if cfg.containerEncoding != ceIdentity and raw.data.len > 0 and not looksLikeContainer(raw.data):
         raise newException(ValueError,
           RuleContainerNotPreEncoded &
           "the snapshot's container for " & shortHash(txHash) & " at " &
@@ -4160,17 +4274,14 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
           ruleStatement("S5-CONTAINER-NOT-PREENCODED"))
       # ── THE OBJECT AT REST, WHICH MAY BE THE COMPRESSED ONE (CCP-6) ─────────
       #
-      # `ctBytes` stays the RAW container everywhere below: it is what
+      # `raw` stays the RAW container everywhere below: it is what
       # `container.bytes` / `container.hash` describe, what a negotiating consumer
       # holds, and what the format reader parses. `storedCt` is what goes on disk.
       # Two names because they are two facts, and because the campaign that added
       # this spent its first two weeks with "at rest", "on the wire" and "as the
       # loader sees it" sharing one.
-      let encoded = encodeContainer(ctBytes, cfg.containerEncoding)
-      if not encoded.ok:
-        raise newException(ValueError,
-          "cannot publish the container for " & shortHash(txHash) & ": " & encoded.why)
-      let storedCt = encoded.data
+      # It is packed further down (`storedContainer`), once the trace's address is known: one
+      # that the base serves there is not packed again.
 
       # ---- the source bundles, when the recording measured itself as source
       # level ---------------------------------------------------------------
@@ -4410,6 +4521,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
       let shards = traceShards(tid)
       let dir = "t" / shards.a / shards.b / tid
       traceAt = TraceAt(dir: dir, recorder: txRRef.id, build: txRRef.build)
+      let storedCt = cfg.storedContainer(dir, txHash, raw)
       cfg.writeBytes(dir / "trace.ct", storedCt)
 
 
@@ -4810,8 +4922,8 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
         # so this manifest is byte-identical to the one this line wrote before
         # CCP-6 unless pre-compression was asked for. See `ContainerRef`.
         container: ContainerRef(
-          file: "trace.ct", bytes: ctBytes.len,
-          blockSize: 4096, hash: contentHashSha1(ctBytes),
+          file: "trace.ct", bytes: raw.bytes,
+          blockSize: 4096, hash: raw.hash,
           encoding: (if cfg.containerEncoding == ceIdentity: ""
                      else: $cfg.containerEncoding),
           storedBytes: (if cfg.containerEncoding == ceIdentity: 0 else: storedCt.len),
@@ -5263,7 +5375,7 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # ran it, and those pages are written again. No reader decides by it: they read the pointers.
   let tsv = cfg.baseTraceSelection(chain)
   let noClass = deriveDisplayDecisionId(newSeq[DisplayDecisionPair]())
-  let ownVersions = cfg.baseTraceVersions(baseShards)
+  let ownVersions = cfg.baseTraceVersions(listedByBase)
   var decisions = initTable[string, string]()
   var tracesKept: seq[KeptTrace]
   var ownInBase: Table[string, seq[string]]
@@ -5709,11 +5821,16 @@ proc ingestSnapshot*(cfg: IngestConfig): IngestResult =
   # §2.1a) ──
   #
   # Every pointer this run wrote under `/src` was written under the class-decision
-  # rule, so a full generation says so. A delta carries the base's pointers forward
-  # unread, and those may predate the rule, so a delta says so only when its base
-  # generation does: the first generation of a chain written under the rule is a
-  # full one.
-  if cfg.baseDir.len == 0 or baseStatesSourceDecision(cfg, chain):
+  # rule, so a full generation says so, and so does a delta over a generation that
+  # does. Over one that does not, the base's pointers may predate the rule. The delta
+  # then says so only when it wrote every one of them again, which a base without any
+  # leaves nothing of; otherwise it stays silent and the publisher does not switch to it.
+  var pointersWritten = initHashSet[string]()
+  for classes in [admittedThisRun, withdrawnThisRun]:
+    for cls in classes.keys: pointersWritten.incl sourcePointerPath(chain, cls)
+  if cfg.baseDir.len == 0 or baseMarked or
+     (pointersAllWritten(cfg.baseDir, chain, pointersWritten) and
+      pointersAllWritten(cfg.outDir, chain, pointersWritten)):
     summaryNode["sourceDecision"] = %SourceDecisionRule
   cfg.writeJson(summaryRel, summaryNode)
 

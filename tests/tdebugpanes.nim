@@ -56,6 +56,7 @@ import ../client/src/debugger/source_document
 import ../client/src/debugger/source_island
 import ../client/src/components/debugger as panes
 import ../client/hydrate/session_project
+import ../client/hydrate/shared_mount
 import ../client/hydrate/session_watch
 import ../client/hydrate/step_gate
 # The shared views the live build mounts (Shared-DOM-Front-Ends Q6/D10), for
@@ -81,7 +82,8 @@ proc launched(mock: MockBackendService; sourceIsPublished: bool;
   ## the browser reports what it measures (`hydrate.measureViewports`), this
   ## reports a fixed size, and the ViewModels ask for the windows those sizes
   ## call for either way.
-  result = openLiveSession(mock.toBackendService(), sourceIsPublished, totalSteps)
+  result = openLiveSession(mock.toBackendService(), sourceIsPublished, totalSteps,
+                           frameGate = LiveFrameGate(), shownFiles = @[])
   result.launchLive(localFolderTrace("trace"))
   doAssert result.ready, "the mock answers the handshake synchronously"
   result.calltrace.setViewport(Viewport(rows: 64, cols: 9))
@@ -626,7 +628,7 @@ suite "M8a — the debug panes render the Embed SDK's own ViewModels":
       for k in 0 ..< section.len: section[k].index = int64(k)
       s.store.updateCalltraceSection(section, startIndex = 0'i64, totalCount = 5'u64)
 
-      let before = projectCalltrace(s.calltrace)
+      let before = projectCalltrace(s.calltrace, gate = LiveFrameGate())
       check before.frames.len == 5
 
       # THE PREMISE, COUNTED. Four frames on one tick, five distinct anchors —
@@ -647,7 +649,7 @@ suite "M8a — the debug panes render the Embed SDK's own ViewModels":
 
       for i in 1 ..< before.frames.len:
         check s.selectCalltraceFrame(before.frames[i].anchor)
-        let after = projectCalltrace(s.calltrace)
+        let after = projectCalltrace(s.calltrace, gate = LiveFrameGate())
         var marked: seq[int]
         for k in 0 ..< after.frames.len:
           if after.frames[k].current: marked.add k
@@ -661,7 +663,7 @@ suite "M8a — the debug panes render the Embed SDK's own ViewModels":
       # and the honest answer to "which frame did the reader choose" is none.
       check not s.selectCalltraceFrame("call:9.9.9")
       var stillMarked = 0
-      for f in projectCalltrace(s.calltrace).frames:
+      for f in projectCalltrace(s.calltrace, gate = LiveFrameGate()).frames:
         if f.current: inc stillMarked
       check stillMarked == 0
 
@@ -699,7 +701,7 @@ suite "M8a — the debug panes render the Embed SDK's own ViewModels":
       for k in 0 ..< section.len: section[k].index = int64(k)
       s.store.updateCalltraceSection(section, startIndex = 0'i64, totalCount = 5'u64)
 
-      let before = projectCalltrace(s.calltrace)
+      let before = projectCalltrace(s.calltrace, gate = LiveFrameGate())
       check before.frames.len == 5
       # THE PREMISE. Nothing is marked before the landing writes anything — so a
       # mark counted afterwards is one this proc put there.
@@ -713,7 +715,7 @@ suite "M8a — the debug panes render the Embed SDK's own ViewModels":
       # four is a different row every time.
       check s.selectLandingFrame(before.frames[2].anchor)
       var byLink: seq[int]
-      for k, f in projectCalltrace(s.calltrace).frames:
+      for k, f in projectCalltrace(s.calltrace, gate = LiveFrameGate()).frames:
         if f.current: byLink.add k
       check byLink == @[2]
 
@@ -725,7 +727,7 @@ suite "M8a — the debug panes render the Embed SDK's own ViewModels":
       s.store.updateDebuggerPosition(59'u64, file = "src/poseidon2.nr", line = 16)
       check s.selectLandingFrame("")
       var byPosition: seq[int]
-      for k, f in projectCalltrace(s.calltrace).frames:
+      for k, f in projectCalltrace(s.calltrace, gate = LiveFrameGate()).frames:
         if f.current: byPosition.add k
       check byPosition == @[4]
 
@@ -736,7 +738,7 @@ suite "M8a — the debug panes render the Embed SDK's own ViewModels":
       s.store.updateDebuggerPosition(0'u64, file = "src/main.nr", line = 1)
       check s.selectLandingFrame("")
       var byFallback: seq[int]
-      for k, f in projectCalltrace(s.calltrace).frames:
+      for k, f in projectCalltrace(s.calltrace, gate = LiveFrameGate()).frames:
         if f.current: byFallback.add k
       check byFallback == @[0]
 
@@ -1432,7 +1434,8 @@ suite "D10 — a mounted shared row links to the URL its row always had":
       drainPlatformCallbacks()
 
       # ── the call trace ───────────────────────────────────────────────────
-      let frames = projectCalltrace(s.calltrace, LinkContentHash).frames
+      let frames = projectCalltrace(s.calltrace, LinkContentHash,
+                                    gate = LiveFrameGate()).frames
       let callHrefs = calltrace.hrefsOf("call-text")
       check frames.len == 5
       check callHrefs.len == frames.len
@@ -1585,7 +1588,8 @@ proc openScripted(script: WorkerScript): ScriptedOpening =
   o.backend.onControl(proc(message: JsonNode) = o.watch.noteControl(message))
   o.service = o.backend.toBackendService()
   o.session = openLiveSession(o.service, sourceIsPublished = false,
-                              totalSteps = 1315)
+                              totalSteps = 1315, frameGate = LiveFrameGate(),
+                              shownFiles = @[])
   # The worker's bootstrap, in the order the real one posts it.
   o.feed $(%*{"type": "wasm-loaded"})
   o.feed $(%*{"type": "trace-loaded", "files": [{"vfsPath": "trace/trace.ct"}]})
@@ -1842,3 +1846,257 @@ suite "a step control drawn live acts when clicked":
                              "body": {"reason": "step"}})) == -1
     check requestSeqOf("""{"request_seq":"x"}""") == -1
     check requestSeqOf("") == -1
+
+proc gateOver(classes: openArray[string], withheld: openArray[string]): LiveFrameGate =
+  ## A gate over synthetic step classes, judged as `reader.gateTraceView` judges
+  ## a transaction that executed classes: a listed class is withheld.
+  let w = @withheld
+  liveFrameGateFor(classes, proc(cls: string): bool = cls.len > 0 and cls notin w)
+
+suite "the live source pane reads the served class decision":
+
+  proc gatedSourceSession(gate: LiveFrameGate; ticks: uint64; line: int;
+                          file = "src/shield.nr"; flowFile = ""):
+      tuple[s: LiveSession, mock: MockBackendService, island: string,
+            text: string, position: JsonNode] =
+    ## A source-level session stopped at `ticks` on `src/shield.nr:line`, the
+    ## captured flow window for that file delivered as the engine delivers it,
+    ## and an island that carries the source AND an instruction listing (as the
+    ## export publishes beside source for a recording whose steps it cannot all
+    ## place). `src/shield.nr` stands for a library file two classes share: the
+    ## file is published, and whether a stop in it may be shown is the step's.
+    let capture = capturedWindow()
+    var text = ""
+    for l in capture{"sourceLines"}: text.add l.getStr("") & "\n"
+    var pane: EditorPane
+    pane.availability = SourceAvailabilityView.srcSourceLevel
+    pane.documents = @[newSourceDocument("src/shield.nr", "noir", text)]
+    var listing = SourceDocument(path: ListingPath, language: "avm")
+    for n in 0 ..< 200:
+      listing.lines.add SourceLine(number: n, text: "pc " & $n, executed: true)
+    pane.documents.add listing
+    let island = encodeSourceIsland(pane)
+    let mock = newMockBackendService(autoRespond = true)
+    let s = openLiveSession(mock.toBackendService(), sourceIsPublished = true,
+                            totalSteps = 200, frameGate = gate,
+                            shownFiles = islandSourcePaths(island))
+    s.launchLive(localFolderTrace("trace"))
+    s.store.setSourceAvailability(savVerified)
+    s.store.setSessionMode(completedReplay)
+    s.store.updateDebuggerPosition(ticks, file = file, line = line)
+    var position = capture{"position"}.copy
+    position["rrTicks"] = %int(ticks)
+    position["line"] = %line
+    # The engine names the flow window's file the way it names the stop's.
+    position["path"] = %(if flowFile.len > 0: flowFile else: file)
+    mock.emitEvent(%*{"kind": "ct/updated-flow",
+      "data": {"location": position, "viewUpdates": [capture{"viewUpdate"}]}})
+    (s, mock, island, text, position)
+
+  proc marked(p: EditorPane; path: string): seq[int] =
+    for d in p.documents:
+      if d.path == path:
+        for l in d.lines:
+          if l.current: result.add l.number
+
+  # Steps 0..120 ran in class A, 121 onward in class B, which is withheld.
+  var classes: seq[string]
+  for i in 0 ..< 200: classes.add (if i < 121: "A" else: "B")
+
+  test "a stop at a withheld step in a published file marks nothing in it":
+    createRoot proc(dispose: proc()) =
+      let gate = gateOver(classes, ["B"])
+      let (s, _, island, _, _) = gatedSourceSession(gate, 125'u64, 4)
+      check s.flow.layoutWindow.val.steps.len > 0     # the engine sent values
+      let v = projectReplayPanes(s, servedFrame(125, 200), island)
+      check marked(v.editor, "src/shield.nr").len == 0
+      check paneLabels(v.editor, "src/shield.nr").len == 0
+      check v.editor.currentLine != 4
+      # The listing stands in, at the step's own row.
+      check v.editor.activeIndex >= 0 and v.editor.activeIndex < v.editor.documents.len
+      if v.editor.activeIndex >= 0 and v.editor.activeIndex < v.editor.documents.len:
+        check v.editor.documents[v.editor.activeIndex].path == ListingPath
+      check marked(v.editor, ListingPath) == @[125]
+      dispose()
+
+  test "CONTROL: a stop at a shown step in the same file is marked as before":
+    createRoot proc(dispose: proc()) =
+      let gate = gateOver(classes, ["B"])
+      let (s, _, island, _, _) = gatedSourceSession(gate, 121'u64 - 1, 4)
+      let v = projectReplayPanes(s, servedFrame(120, 200), island)
+      check marked(v.editor, "src/shield.nr") == @[4]
+      check v.editor.currentLine == 4
+      dispose()
+
+  test "a page whose decision cannot be read marks nothing either":
+    createRoot proc(dispose: proc()) =
+      let (s, _, island, _, _) = gatedSourceSession(islandFrameGate(""), 50'u64, 4)
+      let v = projectReplayPanes(s, servedFrame(50, 200), island)
+      check marked(v.editor, "src/shield.nr").len == 0
+      check paneLabels(v.editor, "src/shield.nr").len == 0
+      check v.editor.currentLine != 4
+      dispose()
+
+  test "the address a withheld stop publishes names no file":
+    createRoot proc(dispose: proc()) =
+      let gate = gateOver(classes, ["B"])
+      let (s, _, _, _, _) = gatedSourceSession(gate, 125'u64, 4)
+      let q = s.stopQuery(LinkContentHash, 125'u64, "src/shield.nr", 4)
+      check "src:" notin q and "shield.nr" notin q
+      check q == positionQuery(LinkContentHash, 125, "")
+      dispose()
+
+  test "CONTROL: a shown stop's address carries its source anchor as before":
+    createRoot proc(dispose: proc()) =
+      let gate = gateOver(classes, ["B"])
+      let (s, _, _, _, _) = gatedSourceSession(gate, 120'u64, 4)
+      check s.stopQuery(LinkContentHash, 120'u64, "src/shield.nr", 4) ==
+        positionQuery(LinkContentHash, 120, "src:src/shield.nr:4")
+      dispose()
+
+  test "a shown tick with a file the page does not publish names no file":
+    # The tick and the file reach the page by different replies, so a tick that
+    # is shown can arrive with a file from another stop: the file must be one
+    # the island publishes as well.
+    createRoot proc(dispose: proc()) =
+      let gate = gateOver(classes, ["B"])
+      let (s, _, _, _, _) = gatedSourceSession(gate, 120'u64, 4)
+      # Every Noir contract has `src/main.nr`, so a withheld class's file can end
+      # in a published path: a suffix match would name it. Only the published
+      # path itself, after stripping one leading `./`, is a match.
+      for file in ["src/withheld.nr", "/aztec/0x0a807e4e.avm", ListingPath, "",
+                   "/home/dev/withheld_contract/src/shield.nr",
+                   "lib/src/shield.nr", "shield.nr", "SRC/shield.nr",
+                   "src/shield.nr/", "src%2Fshield.nr", "././src/shield.nr"]:
+        let q = s.stopQuery(LinkContentHash, 120'u64, file, 4)
+        check "src:" notin q
+        check q == positionQuery(LinkContentHash, 120, "")
+      dispose()
+
+  test "another package's file of the same name paints nothing":
+    # Every Noir package has `src/main.nr`. A stop whose engine file is ANOTHER
+    # package's copy of the published `src/shield.nr` — at a shown tick, or a
+    # stale one — must not mark a line, overlay values or name the file.
+    createRoot proc(dispose: proc()) =
+      let gate = gateOver(classes, ["B"])
+      for (ticks, file) in [(120'u64, "/home/dev/other_pkg/src/shield.nr"),
+                            (60'u64, "lib/src/shield.nr")]:
+        let (s, _, island, _, _) = gatedSourceSession(gate, ticks, 4, file)
+        let v = projectReplayPanes(s, servedFrame(int(ticks), 200), island)
+        check marked(v.editor, "src/shield.nr").len == 0
+        check paneLabels(v.editor, "src/shield.nr").len == 0
+        check v.editor.currentLine != 4
+        check "src:" notin s.stopQuery(LinkContentHash, ticks, file, 4)
+      dispose()
+
+  test "a flow window for another package's file overlays nothing":
+    createRoot proc(dispose: proc()) =
+      let gate = gateOver(classes, ["B"])
+      let (s, _, island, _, _) = gatedSourceSession(gate, 120'u64, 4,
+        flowFile = "/home/dev/other_pkg/src/shield.nr")
+      let v = projectReplayPanes(s, servedFrame(120, 200), island)
+      check marked(v.editor, "src/shield.nr") == @[4]
+      check paneLabels(v.editor, "src/shield.nr").len == 0
+      dispose()
+
+  test "CONTROL: the shown class's own file still paints, overlays and anchors":
+    createRoot proc(dispose: proc()) =
+      let gate = gateOver(classes, ["B"])
+      let (s, _, island, _, _) = gatedSourceSession(gate, 120'u64, 4)
+      let v = projectReplayPanes(s, servedFrame(120, 200), island)
+      check marked(v.editor, "src/shield.nr") == @[4]
+      check paneLabels(v.editor, "src/shield.nr").len > 0
+      check s.stopQuery(LinkContentHash, 120'u64, "src/shield.nr", 4) ==
+        positionQuery(LinkContentHash, 120, "src:src/shield.nr:4")
+      dispose()
+
+  test "a stop's anchor names the published document, never the engine's string":
+    createRoot proc(dispose: proc()) =
+      let gate = gateOver(classes, ["B"])
+      let (s, _, _, _, _) = gatedSourceSession(gate, 120'u64, 4)
+      let want = positionQuery(LinkContentHash, 120, "src:src/shield.nr:4")
+      check s.stopQuery(LinkContentHash, 120'u64, "src/shield.nr", 4) == want
+      check s.stopQuery(LinkContentHash, 120'u64, "./src/shield.nr", 4) == want
+      dispose()
+
+  test "an unreadable decision publishes no anchor either":
+    createRoot proc(dispose: proc()) =
+      let (s, _, _, _, _) = gatedSourceSession(islandFrameGate(""), 50'u64, 4)
+      check "src:" notin s.stopQuery(LinkContentHash, 50'u64, "src/shield.nr", 4)
+      dispose()
+
+suite "a gated page draws its own panes and mounts none of the engine's":
+
+  proc gatedSession(gate: LiveFrameGate): LiveSession =
+    ## One session whose engine names a class the page withholds (`B::f`,
+    ## opening at static step 4, so tick 5) beside one it shows (`main`).
+    let mock = newMockBackendService(autoRespond = true)
+    let s = openLiveSession(mock.toBackendService(), sourceIsPublished = true,
+                            totalSteps = 8, frameGate = gate, shownFiles = @[])
+    s.launchLive(localFolderTrace("trace"))
+    s.calltrace.setViewport(Viewport(rows: 16, cols: 9))
+    s.eventLog.setViewport(Viewport(rows: 50))
+    s.store.updateCalltraceSection(@[
+      makeCallLine("main", 0, 1'u64, file = "src/main.nr", line = 12),
+      makeCallLine("B::f", 1, 5'u64, file = "src/b.nr", line = 3),
+    ], startIndex = 0'i64, totalCount = 2'u64)
+    s.store.applyEventLogRows(@[
+      writeRow(0, "Call", "src/b.nr", 3, "secret=1", 5'u64)], 0, recordsTotal = 1)
+    drainPlatformCallbacks()
+    s
+
+  proc gatedPanes(gate: LiveFrameGate): DebugSessionView =
+    ## The live projection of `gatedSession`.
+    projectReplayPanes(gatedSession(gate), servedFrame(1, 8),
+                       sourceIsland("src/shield.nr", "noir", ShieldNr))
+
+  proc builtViews(s: LiveSession): int =
+    ## How many of the three shared views the mount path builds for `s`, asked
+    ## of the builders directly: `hydrate.mountSharedPanes`' own early return is
+    ## not in the way, so this is the builders' own refusal.
+    let r = MockRenderer()
+    let links = s.rowLinksFor("")
+    let views = [
+      calltraceViewBuilder[MockRenderer, MockNode](r, s, links),
+      stateViewBuilder[MockRenderer, MockNode](r, s),
+      eventLogViewBuilder[MockRenderer, MockNode](r, s, links)]
+    for build in views:
+      if build != nil and build() != nil: inc result
+
+  test "the State and Event Log say they are hidden, and the call trace is gated":
+    createRoot proc(dispose: proc()) =
+      var classes = @["A", "A", "A", "A", "B", "B", "B", "B"]
+      let gate = gateOver(classes, ["B"])
+      check not mountsSharedPanes(gate)
+      let v = gatedPanes(gate)
+      check v.state.values.len == 0 and v.state.note == HiddenSharedPaneNote
+      check v.eventLog.rows.len == 0 and v.eventLog.note == HiddenSharedPaneNote
+      check v.calltrace.frames.len == 2
+      if v.calltrace.frames.len == 2:
+        check v.calltrace.frames[0].fn == "main"
+        check v.calltrace.frames[0].module == "src/main.nr"
+        check v.calltrace.frames[1].fn == "<internal call>"
+        check v.calltrace.frames[1].module == "" and v.calltrace.frames[1].line == 0
+      dispose()
+
+  test "CONTROL: an ungated page keeps the engine's values, events and names":
+    createRoot proc(dispose: proc()) =
+      check mountsSharedPanes(LiveFrameGate())
+      let v = gatedPanes(LiveFrameGate())
+      check v.state.note != HiddenSharedPaneNote
+      check v.eventLog.note != HiddenSharedPaneNote
+      check v.eventLog.rows.len == 1
+      check v.calltrace.frames.len == 2
+      if v.calltrace.frames.len == 2:
+        check v.calltrace.frames[1].fn == "B::f"
+        check v.calltrace.frames[1].module == "src/b.nr"
+      dispose()
+
+  test "the mount path itself refuses a gated page, and mounts a shown one":
+    createRoot proc(dispose: proc()) =
+      let gate = gateOver(@["A", "A", "A", "A", "B", "B", "B", "B"], ["B"])
+      check builtViews(gatedSession(gate)) == 0
+      check builtViews(gatedSession(LiveFrameGate())) == 3
+      # A gated page whose decision cannot be read is gated too.
+      check builtViews(gatedSession(islandFrameGate(""))) == 0
+      dispose()

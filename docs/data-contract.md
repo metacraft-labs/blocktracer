@@ -68,11 +68,29 @@ direction, one source) is the additive way to add it without a second truth.
   (§4, §2.1);
 - **walkability** — every reference reachable from `current.json` resolves; a
   dangling reference is an error.
+- **the tree's files as an uploader sees them**: a symbolic link anywhere in the tree
+  is refused (the publisher uploads regular files and skips a link, so the walk does
+  not follow one); an HTML file other than an `index.html` and the root
+  `404.html` is refused, and `404.html` carries no island; of a static host's control
+  files at the root (`_headers`, `_redirects`, `_routes.json`, `_worker.js`), only
+  `_headers` is accepted, and only as rules that name a file the tree
+  holds, in printable ASCII with no encoded character, and set `Content-Encoding` to an encoding this build implements, or
+  `Cache-Control` to exactly the value the cache policy gives that key;
 - the **optional render + `/idx/**` layers** the generation root enumerates: when
   `root.render` is present, every walked entity has an HTML entry page whose inlined
   `#bt-data` matches the `/d` data plane and whose robots policy is correct; when
   `root.idx` is present, every walked hash resolves in the global hash index and the
   name shards decode, place their terms correctly and carry provenance (§ D4–D6).
+
+**Scope.** The validator's verdict covers exactly the checks listed above: the data
+plane reached from each chain's `current.json`, every published `/src` bundle, the
+entry pages those checks name, and the tree's files as listed. It does not judge a
+data-plane object that nothing it walks reaches, nor an `index.html` at a path no walked
+entity has, nor the content of a non-HTML asset
+(a script, a style sheet, an image) beyond the file rules above. Data read from
+`--pointer-targets` is judged as it stood when it was staged, not as it is served
+later. A claim that a deploy path validated its upload states it in these terms, as
+the checks above, and not as "every file".
 
 The `traceArtifactId` is *derived* (not stored in the overlay), exactly as the
 browser derives it: `H(executionInputId ‖ recorder ‖ profile ‖ traceSchema ‖
@@ -82,6 +100,135 @@ displayDecisionId)`. `executionInputId` comes from the immutable facts
 `/src/{chain}/{codeHash}/current.json` pointers of the code hashes the transaction
 lists — so the validator finds each artifact with **no lookup**, the same property
 the client relies on.
+
+### The accepted-generations record
+
+`d/<chain>/accepted.json` lists, per chain, the generations that validated in full,
+and the rule set each was validated under. It sits beside `current.json`: it is
+per-chain state about that chain's generations, it is under `d/`, which every reader
+and every staged copy of the live data already carries, and it is outside
+`g/<gen>/`, which holds a generation's immutable objects.
+
+```json
+{ "format": "blocktracer/accepted-generations/v1", "chain": "<chain>",
+  "entries": [ { "generation": "<gen>", "artifactSchemaVersion": 3,
+                 "rootSha256": "sha256:<hex>",
+                 "validatedUnder": "blocktracer/validation-rules/tree-v1",
+                 "prev": "sha256:<hex>" } ] }
+```
+
+`rootSha256` is SHA-256 over the exact published bytes of
+`d/<chain>/g/<gen>/root.json`. It binds the root's bytes only: the root carries no
+digests of the maps and objects below it, so an object under an accepted root that is
+changed later is not detected by the record. `validatedUnder` names the validator's
+rule set (`ValidationRules` in `src/blocktracer/contract/accepted.nim`). `tree-v1` is
+the data-plane walk of the generation the chain pointer names: its root, every map and
+every object they reach, and the chain's published source bundles. It does not include
+rules that judge an entry page against the data plane, so an entry made under it says
+nothing about the pages rendered from that generation. The checks of an uploaded
+tree's own files judge an upload, not a generation, and are not part of it either. A
+validator with more rules names a new rule set, and can tell the entries made without
+them. The entries form a hash chain (`src/blocktracer/contract/accepted.nim`):
+
+```
+genesis(chain) = "sha256:" ‖ hex(SHA-256("blocktracer/accepted-generations/v1\n" ‖ chain ‖ "\n"))
+entryHash(e)   = "sha256:" ‖ hex(SHA-256("blocktracer/accepted-entry/v1\n" ‖ chain ‖ "\n" ‖
+                   e.generation ‖ "\n" ‖ e.artifactSchemaVersion ‖ "\n" ‖ e.rootSha256 ‖ "\n" ‖
+                   e.validatedUnder ‖ "\n" ‖ e.prev ‖ "\n"))
+```
+
+The first entry's `prev` is `genesis(chain)`, each later one's is the previous entry's
+hash, and the head is the last entry's hash. `current.json` records the head as
+`acceptedHead`. The validator recomputes the chain and refuses a record whose links do
+not hold (an entry changed, removed or reordered), an `acceptedHead` that is no entry's
+hash (a truncated record, or a head from another record), a record with no
+`acceptedHead` or an `acceptedHead` with no record, a listed root that is missing,
+hashes differently or declares another schema version, a listed schema below the
+floor (the `artifactSchemaVersion` the client derives trace addresses under), and an
+entry made under a rule set it does not know. It does not judge pages against the
+record.
+
+Only the publisher writes the record, through one append-only writer
+(`publisher.appendAccepted`): it reads the stored record, requires it to be an exact
+prefix of what it writes and to still hold the head the stored `current.json`
+records (so a record cut back to an older prefix is refused, not extended), and
+writes by compare-and-set. An entry is judged by the same rule before it is written
+and when the validator reads it (`accepted.entryWhyNot`), so the writer never appends
+one the validator would refuse. It appends a generation only
+on the validator's receipt for it (`blocktracer-validate PATH --receipt FILE`, written
+only on exit 0, naming each chain's validated generation, its root digest, its schema
+version and the rule set), passed as `blocktracer-publish --accept-receipt FILE`, and
+only when the receipt's digest is the digest of the root it publishes. A tree that
+carries an `accepted.json` of its own is refused: the record is never content. (The
+Cloudflare Pages upload does not go through the publisher; its tree is built from the
+commit by the site package, which writes no record.) The pointer records only the head
+the run established; an `acceptedHead` in the tree's own `current.json` is not passed
+through. The write order is: every content object, then the record's new entry, then
+the deploy-time checks of the served tree, then `current.json` naming the new
+generation and the record's head. A publish that those checks refuse leaves its
+generation in the record: the entry says the generation passed validation, and it
+did. A publish that stops
+between the last two leaves the record one entry ahead of the pointer's head; the
+validator accepts that state, and the next run's append of the same generation
+changes nothing. A publish without a receipt appends nothing and carries the stored
+head into its flip.
+
+The receipt is a file the validate step writes and the publish step reads in the
+same CI job; it is not signed. That an entry was made "on a passing receipt" is
+therefore the CI procedure's guarantee, not a cryptographic one: whoever holds the
+store's write credential can write a record.
+
+### Bootstrapping the accepted-generations record
+
+A store published before the record existed holds generations that nothing has
+accepted, and the publisher does not write the first record of such a chain: a
+receipt for it appends nothing until the bootstrap has run.
+`blocktracer-accept-generations` writes the first entry, once:
+
+0. **Obtain a local snapshot of the store.** The plan reads a directory, never the
+   store. Either:
+
+   - with a credential that can only READ the bucket, copy the whole bucket except
+     its `_leases/` prefix into a local directory, for example
+     `aws s3 sync "s3://<bucket>" "<snapshot>" --exclude '_leases/*' --endpoint-url <endpoint>`.
+     The pages are needed too: a generation whose root declares a render layer is
+     validated with its entry pages;
+   - or, for `--plan` only, a copy fetched over public HTTPS from the site. Such a
+     copy holds only the objects reachable by URL from what the site lists, so it
+     cannot show an object nothing links to; a plan made from it is a preview, and
+     the plan that is reviewed before `--apply` is made from the read-only staging
+     above.
+
+   `--apply` always reads and writes the store itself, through the publisher's object
+   store, and checks every root it writes against the store's bytes.
+1. **Plan** (the default, read-only; it writes nothing anywhere). Over that
+   snapshot:
+
+   ```
+   blocktracer-accept-generations --tree <snapshot>
+   ```
+
+   For each chain it validates the generation `current.json` names in full with the
+   validator, that chain alone (another chain's findings do not fail it), and prints the result, the exact entry (with its hash) it would write
+   when the generation passed, and the `acceptedHead` `current.json` would get. Older
+   generations are not planned.
+2. **Review.** The plan output is reviewed before anything is written.
+3. **Apply.** Against the store, with the same snapshot:
+
+   ```
+   blocktracer-accept-generations --tree <snapshot> --apply --log <run-log> \
+     --backend s3 --bucket <bucket> --endpoint <endpoint>
+   ```
+
+   It recomputes the plan and, before writing anything, refuses when a store root is
+   not the bytes the plan validated, when the store's pointer has moved, or when the
+   pointer already records an `acceptedHead` the plan does not produce (a record
+   existed and was lost: it is restored, not bootstrapped anew). Then it writes the entries of the generations
+   that passed through the publisher's append-only writer, then `current.json`'s
+   `acceptedHead` by compare-and-set, and records everything in the run log, which is
+   kept. It refuses when a record already exists unless that record equals the plan,
+   so it cannot rewrite one. Where the store's write credential is held by an
+   operator, the operator runs this same step.
 
 ### The display decision is part of the address
 
@@ -308,7 +455,9 @@ executions" confirms the per-execution granularity.
 
 **Decision.** The generation root nests its derived-map references under a `maps`
 object (`summary`, `height`, `blocks`, `addr`, `txstate`), alongside
-`contractVersion`, `chain`, `generation` and `traceSelectionVersion`.
+`contractVersion`, `chain`, `generation` and `traceSelectionVersion`, and
+`artifactSchemaVersion`, the trace-address schema its traces were written under
+(see "The accepted-generations record").
 
 **Spec basis / limits.** The spec fixes the root's *role* — "snapshot root: every
 derived map below" (Static-Site-Architecture §2, path table) — and names the concept

@@ -89,6 +89,14 @@ type
       ## The stop identity a host wrote values for itself (`applyLocals`), or
       ## "" — values the stop loader did not fetch but which are this
       ## position's all the same.
+    shownFiles*: seq[string]
+      ## The source files the page publishes (`source_island.islandSourcePaths`),
+      ## which are files of classes it shows. A stop is named in the address only
+      ## in one of them (`stopQuery`).
+    frameGate*: LiveFrameGate
+      ## Which call-trace rows may show their name, file and line: the page's own
+      ## source-display decision (`source_island.islandFrameGate`). The engine
+      ## reads its frames from the container and cannot know it.
     localsTimedOut*: string
       ## The stop identity (`stopIdentityOf`) whose locals the page gave up
       ## waiting for (`LocalsDeadlineMs`), or "". §8 forbids an indeterminate
@@ -128,7 +136,8 @@ proc arrived*(s: LiveSession): bool = s.store.positionReported.val
   ## fact (`ReplayDataStore.positionReported`), not inferred from the step.
 
 proc openLiveSession*(backend: BackendService; sourceIsPublished: bool;
-                      totalSteps: int): LiveSession =
+                      totalSteps: int; frameGate: LiveFrameGate;
+                      shownFiles: seq[string]): LiveSession =
   ## A session over `backend`, not yet launched (`launchLive` opens the
   ## trace). The backend is a parameter so that the browser's worker and
   ## `tests/tdebugpanes.nim`'s `MockBackendService` run the same code.
@@ -152,7 +161,8 @@ proc openLiveSession*(backend: BackendService; sourceIsPublished: bool;
   session.stops = createStopLoader(session.app.session,
     if inlineValuesLoaded(sourceIsPublished, totalSteps): DefaultStopPanes
     else: DefaultStopPanes - {spFlow})
-  LiveSession(debugger: session, sourcePublished: sourceIsPublished)
+  LiveSession(debugger: session, sourcePublished: sourceIsPublished,
+              frameGate: frameGate, shownFiles: shownFiles)
 
 proc whenReady(s: LiveSession) =
   ## The panel ViewModels exist from here on.
@@ -178,6 +188,69 @@ proc applyPosition*(s: LiveSession; ticks: uint64; file: string; line: int) =
   ## the debugger back to idle so the step controls are live again.
   s.store.applyCompleteMove(%*{"location": {
     "path": file, "line": line, "rrTicks": ticks}})
+
+proc stopShown*(s: LiveSession; ticks: uint64): bool =
+  ## The page's source-display decision for the stop at `ticks`: whether the step
+  ## it stands on ran in a class whose source may be shown (`live_frame_gate`,
+  ## the same tick join as the call trace). The ONE place a stop is judged: the
+  ## source pane, the flow overlay (`projectReplayPanes`) and the address the
+  ## page publishes for the stop (`stopQuery`) all read it.
+  s.frameGate.liveFrameShown(int(ticks))
+
+func publishedPathOf*(published: openArray[string]; file: string): string =
+  ## The published document `file` names, or `""`.
+  ##
+  ## AN EXACT MATCH, after one normalisation: a single leading `./` is stripped
+  ## from either side. Nothing else is folded — not case, not a trailing slash,
+  ## not URL-encoding, and above all not a path suffix. Every Noir contract has
+  ## `src/main.nr`, so a withheld class's file (`/home/dev/withheld/src/main.nr`,
+  ## `lib/src/main.nr`) ends in a published path, and a suffix match would name
+  ## it. A file that matches two published documents is ambiguous and matches
+  ## none.
+  func norm(p: string): string =
+    if p.startsWith("./"): p[2 .. ^1] else: p
+  let want = norm(file)
+  if want.len == 0: return ""
+  for p in published:
+    if norm(p) == want:
+      if result.len > 0 and result != p: return ""
+      result = p
+
+proc stopDocument*(s: LiveSession; ticks: uint64; file: string): string =
+  ## The document a stop at `ticks` naming `file` may be shown in, or `""`: the
+  ## ONE answer the source pane, the flow overlay and the stop's address all read,
+  ## so they cannot disagree about which file the session is in.
+  ##
+  ## `""` when `stopShown` withholds the stop. On a gated page, otherwise, the
+  ## published document `publishedPathOf` matches EXACTLY, never by suffix: every
+  ## Noir package has `src/main.nr`, so another package's copy must not land on
+  ## the shown one's. The page publishes each file under the path the recorder
+  ## recorded, which is the path the engine reports, so the exact match is the
+  ## one that fires on a real session. An ungated page withholds nothing and
+  ## takes the engine's file as it always has.
+  if not s.stopShown(ticks): return ""
+  if not s.frameGate.gated: return file
+  publishedPathOf(s.shownFiles, file)
+
+proc stopQuery*(s: LiveSession; contentHash: string; ticks: uint64;
+                file: string; line: int): string =
+  ## The §6.0a query for a stop: the tick and the content witness always, and a
+  ## `src:` anchor only where `stopShown` admits the stop. A stop the page
+  ## withholds is shared by its tick alone, so the address bar and every link
+  ## copied from it name no withheld file.
+  ##
+  ## On a gated page the anchor also needs the file to BE a document the page
+  ## publishes (`publishedPathOf` over `shownFiles`), and it then names that
+  ## document's own path, never the engine's string: the tick and the file
+  ## arrive in different replies, so a shown tick can come with another stop's
+  ## file. An ungated page withholds nothing and names the engine's file as it
+  ## always has.
+  let path = s.stopDocument(ticks, file)
+  let anchor =
+    if path.len > 0 and line > 0:
+      "src:" & path & ":" & $line
+    else: ""
+  positionQuery(contentHash, int(ticks), anchor)
 
 proc close*(s: LiveSession) =
   ## Dispose the session and everything it owns.
@@ -231,7 +304,8 @@ proc noteLocalsDeadline*(s: LiveSession) =
 # ---------------------------------------------------------------------------
 
 proc projectEditor*(vm: EditorVM; store: ReplayDataStore;
-                    island: string): EditorPane =
+                    island: string; stopShown: bool;
+                    stopFile: string): EditorPane =
   ## Position from the session, text from the published bundle, joined on the
   ## interned path — which is how a real session resolves a step to a line.
   ##
@@ -244,6 +318,13 @@ proc projectEditor*(vm: EditorVM; store: ReplayDataStore;
   ## `island` is the inlined source bundle (`source_island.nim`) — the same
   ## bytes the static export rendered from. Passing it in rather than reaching
   ## for the DOM keeps this function callable from a test with no document.
+  ##
+  ## `stopShown` is the page's source-display decision for the step the session
+  ## is stopped at (`live_frame_gate.liveFrameShown`, from `projectReplayPanes`).
+  ## When it is false the engine's file and line are not used at all: a library
+  ## file two classes share is published for the shown one, and a stop of the
+  ## withheld one inside it must not mark a line there. The position is then
+  ## treated as one no published document holds.
   let position = store.debugger.val.location
   case vm.sourceAvailability.val
   of savVerified:
@@ -254,9 +335,14 @@ proc projectEditor*(vm: EditorVM; store: ReplayDataStore;
       result.availability = SourceAvailabilityView.srcUnverified
       result.reason = "The source bundle did not reach this page."
     else:
-      result = decodeSourceIslandAt(island, position.file, position.line)
+      # `stopFile` is the document `stopDocument` resolved, when the caller
+      # resolved one; the engine's own string otherwise.
+      let file = (if not stopShown: "" elif stopFile.len > 0: stopFile
+                  else: position.file)
+      let line = (if stopShown: position.line else: NoRow)
+      result = decodeSourceIslandAt(island, file, line)
       result.availability = SourceAvailabilityView.srcSourceLevel
-      result.currentLine = position.line
+      result.currentLine = line
       # ── AND WHEN THE STEP RESOLVES TO NO PUBLISHED DOCUMENT ────────────────
       #
       # This branch had ONE answer for an unresolvable position — mark nothing —
@@ -297,7 +383,8 @@ proc projectEditor*(vm: EditorVM; store: ReplayDataStore;
       var holdsListing = false
       for docPath in paths:
         if docPath == ListingPath: holdsListing = true
-      if holdsListing and positionDocumentIndex(paths, position.file) < 0:
+      if holdsListing and (not stopShown or
+                           positionDocumentIndex(paths, file) < 0):
         let tick = int(store.debugger.val.rrTicks)
         result = decodeSourceIslandAt(island, ListingPath, tick)
         # The island's availability is `sourceLevel` — this pane HAS resolved
@@ -492,7 +579,8 @@ proc applyLiveFlow*(pane: var EditorPane; vm: FlowVM;
   applyFlow(pane, input)
   true
 
-proc projectCalltrace*(vm: CalltraceVM; contentHash = ""): CallTracePane =
+proc projectCalltrace*(vm: CalltraceVM; contentHash = "";
+                       gate: LiveFrameGate): CallTracePane =
   ## The frames, with the two things that make a row a jump target.
   ##
   ## `contentHash` is the artifact the page is opening — `traceContentHash`,
@@ -501,66 +589,58 @@ proc projectCalltrace*(vm: CalltraceVM; contentHash = ""): CallTracePane =
   ## would be one this product's own reader treats as unverifiable. The hash
   ## therefore reaches the projection rather than the renderer, because the
   ## renderer must not build URLs and the ViewModel does not know it.
+  ##
+  ## `gate` is the page's source-display decision: a row it does not admit keeps
+  ## its depth and its tick and is drawn as the static pane draws a withheld
+  ## class, with no debug-derived name, file or line (`gateLiveFrame`).
   result.costLabel = "ACIR"
   for line in vm.visibleLines.val:
+    var fn = line.name
+    var file = line.location.file
+    var at = line.location.line
+    gate.gateLiveFrame(int(line.rrTicks), fn, file, at)
     result.frames.add CallFrame(
       depth: line.depth,
-      fn: line.name,
-      module: line.location.file,
+      fn: fn,
+      module: file,
       # The frame's own source line, from the same `Location` the path comes
       # from — so a live row's coordinate and its path can never describe two
       # different places. `0` when the recording has no line for the call,
       # which the renderer draws as nothing rather than as `:0`.
-      line: line.location.line,
+      line: at,
       cost: $line.rrTicks,
       costUnit: "ticks",
       # The time coordinate the frame starts at — what `data-step` carries into
       # the markup, and what a click on the row hands back to the engine.
       #
-      # ── OPEN, AND DEFINITIONAL: WHICH TICK IS "THE FRAME'S" (#234) ───────
+      # ── WHICH TICK IS "THE FRAME'S" (#234): MEASURED, AND STILL OPEN ────
       #
       # This value and the STATIC producer's `step` (`demo_session.nim`'s
       # `f{"step"}.getInt`, minted by `tools/chain/lib/calltrace_frames.mjs`)
       # fill the same field, are read by the same `hydrate.rowsOf`, and are
-      # MINTED FROM DIFFERENT DEFINITIONS. Measured over one recording, 44 of
-      # 46 frames present in both differ by exactly one, uniformly.
+      # MINTED FROM DIFFERENT DEFINITIONS. Neither adjusts anything: this line
+      # takes `line.rrTicks` verbatim, and the static side reads a counter it
+      # increments once per `Step` event, at the moment it sees the `Call` --
+      # the index of the callee's FIRST STEP.
       #
-      # THAT IS NOT AN OFF-BY-ONE BUG AND THERE IS NO `±1` ANYWHERE IN THIS
-      # FILE OR IN THE STATIC PATH. The line above takes `line.rrTicks`
-      # verbatim; the static side reads a counter it increments once per `Step`
-      # event, at the moment it sees the `Call`. Neither adjusts anything. Two
-      # honest readings of "the frame's tick" simply differ:
+      # MEASURED with the engine `client/hydrate/engine-pin.txt` pins, over
+      # `aztec-testnet-frames` 0x0a807e4e…: 47 frames in both, with the same
+      # depths and names in the same order; 46 carry `rrTicks == step + 1`, and
+      # the 47th is `<toplevel>`, which opens before any step and is 0 in both.
+      # So the engine's tick is one AFTER the callee's first step. An earlier
+      # reading of this comment ("the call site, one earlier") had the sign the
+      # wrong way round. `live_frame_gate.liveFrameShown` joins on this
+      # measurement, which holds for that engine build only: the build is
+      # `live_frame_gate.OffsetMeasuredOnEngineWasm`, and the suite fails when
+      # `client/hydrate/engine-pin.txt` names another, so it is re-measured.
       #
-      #   static  the callee's FIRST STEP. The counter has consumed every Step
-      #           before the Call, so its value is the index of the next one.
-      #   live    the CALL SITE, on the landing evidence — the caller's step at
-      #           which the call was made, one earlier.
-      #
-      # WHY IT IS NOT FIXED HERE. Two agents have declined to adjudicate it and
-      # both were right: it is a decision about what `data-step` MEANS, and it
-      # is user-visible, because `href` below is
-      # `positionQuery(contentHash, step, anchor)`. Whoever decides is deciding
-      # whether clicking a call-trace row lands a visitor on the call or on the
-      # callee's first instruction. Do NOT settle it by adding a `+1` or a `-1`
-      # to either producer: that makes one silently adopt the other's
-      # convention with neither written down, which is exactly how two
-      # definitions came to share one field name.
-      #
-      # WHAT WOULD SETTLE IT — three checks, in order of cost:
-      #
-      #   1. THE TWO EXCEPTIONS. If the reading above is right, the frames that
-      #      do NOT differ by one are exactly the ones with no call site: the
-      #      frames that open at step 0 before any `Step` event is read
-      #      (`calltrace_frames.mjs` records that shape for the AVM-context
-      #      recording, where both frames open at 0). Check which two they are.
-      #      If they are those, the account holds; if they are not, it is wrong
-      #      and this comment should be deleted rather than believed.
-      #   2. ASK THE ENGINE. For one frame, compare `line.rrTicks` against the
-      #      container's own `Call` event position. If `rrTicks` is the step the
-      #      CALL instruction ran at, `static == live + 1` by construction and
-      #      the question becomes purely which one the product wants.
-      #   3. THEN STATE IT ONCE, in `CallFrame.step`'s own doc comment, and make
-      #      both producers cite it.
+      # WHAT IS STILL OPEN is what `data-step` should MEAN, and it is
+      # user-visible, because `href` below is `positionQuery(contentHash, step,
+      # anchor)`: whoever decides is deciding where clicking a call-trace row
+      # lands a visitor. Do NOT settle it by adding a `+1` or a `-1` to either
+      # producer: that makes one silently adopt the other's convention with
+      # neither written down. Decide it, then state it once in
+      # `CallFrame.step`'s own doc comment and make both producers cite it.
       step: int(line.rrTicks),
       current: vm.selectedEntry.val == some(line.index))
   # The anchors first, because the href carries one. Both derived by the shared
@@ -1057,7 +1137,23 @@ proc projectReplayPanes*(s: LiveSession; base: DebugSessionView;
   result = base
   result.phase = spReady
   result.hasFrame = true
-  result.editor = projectEditor(s.editor, s.store, island)
+  # ONE DECISION FOR THE STOP, read by the source pane, the position it prints
+  # and the flow overlay alike: whether the step the session stands on ran in a
+  # class whose source may be shown (`live_frame_gate`, the same tick join as the
+  # call trace). A stop the page withholds marks no line, prints no source
+  # position and carries no values.
+  #
+  # On a gated page the stop is shown only in the document `stopDocument`
+  # resolves exactly, and the flow overlay only when its window names that same
+  # document: the window and the stop arrive separately.
+  let ticks = s.store.debugger.val.rrTicks
+  let stopFile = s.stopDocument(ticks, s.store.debugger.val.location.file)
+  let stopShown = s.stopShown(ticks) and
+                  (not s.frameGate.gated or stopFile.len > 0)
+  result.editor = projectEditor(s.editor, s.store, island, stopShown, stopFile)
+  let flowShown = stopShown and
+    (not s.frameGate.gated or
+     s.stopDocument(ticks, s.flow.windowPath.val) == stopFile)
   # The engine's flow window, and only where the pane can carry one: §14's
   # instruction-level row has no source to place a value against, and
   # `flow_view.applyFlow` refuses for the same reason on the static side. One
@@ -1069,7 +1165,8 @@ proc projectReplayPanes*(s: LiveSession; base: DebugSessionView;
   # the pane draws — is `applyFlow`'s own output, so there is nothing a second
   # producer could supply and nothing to regress when it does not run. A pane
   # whose window has not arrived keeps the values it was served.
-  if result.editor.availability == SourceAvailabilityView.srcSourceLevel:
+  if flowShown and
+      result.editor.availability == SourceAvailabilityView.srcSourceLevel:
     discard applyLiveFlow(result.editor, s.flow,
                           s.store.debugger.val.rrTicks)
   # `base.traceContentHash` and not a value from the engine: §6.0's witness is
@@ -1077,9 +1174,14 @@ proc projectReplayPanes*(s: LiveSession; base: DebugSessionView;
   # and the engine has no opinion about. Reading it from `base` is also what
   # keeps the rows' links pointing at the same trace the metadata pane
   # describes.
-  result.calltrace = projectCalltrace(s.calltrace, base.traceContentHash)
+  result.calltrace = projectCalltrace(s.calltrace, base.traceContentHash,
+                                      s.frameGate)
   result.state = projectState(s)
   result.eventLog = projectEventLog(s.eventLog, base.traceContentHash)
+  # A gated page shows neither: their rows are the engine's own values and events,
+  # which name the withheld class's code (`live_frame_gate.mountsSharedPanes`).
+  if not mountsSharedPanes(s.frameGate):
+    result.hideSharedPanes()
   # `base.controls` and not `base.controls.totalSteps` alone: the served frame's
   # STEP is inherited for the same reason its total is, and for the window in
   # which the engine has not yet stated one. See `projectControls`.

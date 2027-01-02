@@ -49,6 +49,12 @@
 ##   --overwrite-pages F     the pages a render pack re-rendered (one key per line):
 ##                           written after the pointer even when present, and a
 ##                           page whose stored `bt-head` mark is ahead is skipped
+##   --accept-receipt F      the receipt `blocktracer-validate --receipt F` wrote for
+##                           this tree: each chain's generation is appended to its
+##                           accepted-generations record (d/<chain>/accepted.json)
+##                           before the flip, and the flip records the record's head
+##                           (Rendering-And-Delivery §4.2b). Without it nothing is
+##                           appended and the stored head is carried forward
 ##   --recover-own-lease     once the container scan has passed and before taking
 ##                           leases, delete this writer's OWN dead chain and
 ##                           registry leases (writer id
@@ -139,6 +145,7 @@ proc usage() =
                              the stored ones, each by compare-and-set
   --drops FILE               the reviewed drops allow-list the deploy-time drop check
                              reads (default: the committed tools/chain/source-display-drops.json)
+  --accept-receipt FILE      the receipt blocktracer-validate --receipt wrote for this tree
   --container-scan-verdict FILE
                              a container scan verdict for the generation(s) this publish
                              switches to (tools/chain/check-served-trees.mjs --verdict-out),
@@ -201,12 +208,23 @@ proc main() =
     of "overwrite-pages":
       for ln in readFile(v).splitLines():
         if ln.strip().len > 0: opts.overwritePages.add ln.strip()
+    of "accept-receipt":
+      # Requires a file in the validation-receipt format; the receipt's root digest
+      # must match the root published.
+      var r: JsonNode
+      try: r = parseJson(readFile(v))
+      except CatchableError as e:
+        stderr.writeLine "error: --accept-receipt " & v & ": " & e.msg; quit 2
+      if r.kind != JObject or r{"format"}.getStr != "blocktracer/validation-receipt/v1":
+        stderr.writeLine "error: --accept-receipt " & v & " is not a validation receipt"
+        quit 2
+      opts.acceptReceipt = r
     else: discard
   const valueFlags = ["tree", "t", "backend", "b", "dest", "d", "bucket",
                       "endpoint", "prefix", "chain", "c", "writer", "w",
                       "declared-globals", "base-generation", "overwrite-pages",
                       "parallelism", "transfer-concurrency", "forget-sitemap-part", "reason",
-                      "drops", "container-scan-verdict", "report"]
+                      "drops", "container-scan-verdict", "report", "accept-receipt"]
   var recoverOwn = false
   var breakStale = false
   var p = initOptParser()
@@ -348,6 +366,10 @@ proc main() =
       if r.traceRecordsUncompared > 0:
         echo "  trace records uncompared: ", r.traceRecordsUncompared,
           " kept as stored (no MD5 ETag to compare with)"
+      if r.sideFilesAlreadyServed.len > 0:
+        echo "  ALREADY SERVED, REFUSED : ", r.sideFilesAlreadyServed.len,
+          " finding(s) on objects served before this run, which it did not write"
+        for k in r.sideFilesAlreadyServed: echo "    ! ", k
       if r.determinismIncidents.len > 0:
         incidents += r.determinismIncidents.len
         echo "  DETERMINISM INCIDENTS   : ", r.determinismIncidents.len
@@ -380,6 +402,10 @@ proc main() =
     # EXIT 5: nothing was switched and nothing is wrong with the tree; offer it again.
     stderr.writeLine "publish refused, the same tree may be offered again: " & e.msg
     quit ExitPublishRetry
+  except ObjectListError as e:
+    # A listing outside the publisher's own gates, all before the switch.
+    stderr.writeLine "publish failed: " & e.msg
+    quit 1
   except PublishError as e:
     stderr.writeLine "publish failed: " & e.msg
     quit 1

@@ -112,6 +112,12 @@ proc isSitemapRoute*(route: string): bool =
 
 # ── per-route renderers ─────────────────────────────────────────────────────
 
+const NoRecordingHereNote* =
+  "This transaction was recorded, but no recording is published for the source " &
+  "this page may show now."
+  ## What the page says where a transaction was recorded and no manifest is at the
+  ## address its source pointers give (`reader.traceView`).
+
 proc debugSessionFor*(r: DataRoot, info: ChainInfo, hash: string): DebugSessionView =
   ## The session one transaction's debug route renders.
   ##
@@ -148,6 +154,9 @@ proc debugSessionFor*(r: DataRoot, info: ChainInfo, hash: string): DebugSessionV
   if t.languages.len > 0:
     result.languages = t.languages
   result.reconstructed = t.reconstructed
+  # The engine's call trace is drawn from the container, so the page carries the
+  # class decision for it (`live_frame_gate`), from the same `gateTraceView`.
+  result.liveFrameGate = t.liveFrameGate
   if t.truncated:
     result.integrity = siTruncated
     result.integrityDetail =
@@ -387,6 +396,20 @@ proc debugSessionFor*(r: DataRoot, info: ChainInfo, hash: string): DebugSessionV
     elif v.replay.effectsMismatched > 0:
       result.integrityDetail.add " " & $v.replay.effectsMismatched &
         " published effect(s) differed; this capture does not record which."
+  # A RECORDED TRANSACTION WHOSE RECORDING IS NOT WHERE ITS SOURCE POINTERS PUT IT.
+  # Nothing of the recording was read, so there is no session to show and no engine
+  # on its way: the page states the reason, as it does where no trace exists.
+  if result.hasFrame and t.containerPath.len == 0:
+    result.hasFrame = false
+    result.phase = spNotPublished
+    result.unavailableReason = NoRecordingHereNote
+    result.controls = DebugControlsPane()
+    result.timeCoordinate = 0
+    # The banners speak of a recording the page would be showing.
+    result.integrity = siUnknown
+    result.integrityDetail = ""
+    result.scopeTitle = ""
+    result.scopeDetail = ""
 
 proc debugSessionFor*(r: DataRoot, chain, hash: string): DebugSessionView =
   ## For a caller with no session in hand (a test, a tool, the home page's
@@ -741,6 +764,9 @@ proc renderTx*(r: DataRoot, info: ChainInfo, hash: string): string =
   ##
   ##   `ready`, `divergent`   the debugging interface, with the transaction's
   ##                          facts as the metadata pane inside it (§7.1)
+  ##                          — or, where no recording is published at the
+  ##                          address the source pointers give, that page with
+  ##                          the reason in place of the session
   ##   `onDemand`             the metadata, and the generate action
   ##   `absent`, `unsupported` the metadata, with the reason stated
   ##
@@ -777,7 +803,9 @@ proc renderTx*(r: DataRoot, info: ChainInfo, hash: string): string =
   let canonical = SiteDomain & "/" & chain & "/tx/" & hash
   let robots = $routeClass("/" & chain & "/tx/" & hash)
   let s = debugSessionFor(r, info, hash)
-  if s.hasFrame:
+  # `spNotPublished` too: the transaction is recorded, so the metadata page has no
+  # row for it (`pages/tx` refuses one), and the debug page states why it is empty.
+  if s.hasFrame or s.phase == spNotPublished:
     debugLayout(
       "Transaction " & short & "… — " & chain & " — BlockTracer",
       description,

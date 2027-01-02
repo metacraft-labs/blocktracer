@@ -9,8 +9,10 @@ installExt     = @["nim"]
 bin            = @["blocktracer_demo_gen", "blocktracer_validate", "blocktracer_publish",
                    "blocktracer_chain_ingest", "blocktracer_client_conformance",
                    "blocktracer_conformance", "blocktracer_rehearse",
-                   "blocktracer_verify_published"]
+                   "blocktracer_verify_published", "blocktracer_accept_generations"]
 namedBin["blocktracer_demo_gen"] = "blocktracer-demo-gen"
+# The one-time accepted-generations bootstrap (docs/data-contract.md).
+namedBin["blocktracer_accept_generations"] = "blocktracer-accept-generations"
 namedBin["blocktracer_validate"] = "blocktracer-validate"
 namedBin["blocktracer_publish"] = "blocktracer-publish"
 # The real-chain producer's CLI. `chain/ingest.nim` had no command over it: its two
@@ -62,6 +64,7 @@ task test, "Run the conformance + publisher + Client SDK test suites":
   exec "nim js -r --hints:off tests/tblake3.nim"
   exec "nim c -r --hints:off tests/tislandescape.nim"
   exec "nim c -r --hints:off tests/tepochshards.nim"
+  exec "nim c -r --hints:off tests/tunmarkedbase.nim"
   exec "nim c -r --hints:off tests/tpublish.nim"
   # A publish stopped between its objects and its pointer, then a changed row: which bytes
   # the store serves afterwards. The real delta ingest over a base and the real publisher.
@@ -81,6 +84,9 @@ task test, "Run the conformance + publisher + Client SDK test suites":
   exec "nim c -r --hints:off tests/tidentifierencoding.nim"
   exec "nim c -r --hints:off tests/tchainprofile.nim"
   exec "nim c -r --hints:off tests/tcontainerencoding.nim"
+  # A delta over containers that are served already, and the record of unpacked ones.
+  exec "nim c -r --hints:off tests/tservedcontainer.nim"
+  exec "nim c -r --hints:off tests/tunpackedrecord.nim"
   # Does the publish rehearsal's coverage gate bite? The suite asserts both
   # ends — that a healthy corpus reaches every cell of the contract (a gate
   # that can never be green gets turned off) and that each deliberately broken
