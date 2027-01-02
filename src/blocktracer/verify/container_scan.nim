@@ -48,7 +48,7 @@
 ## The served-tree check (`src/blocktracer_served_trees.nim`) and the publisher's
 ## in-process scan (`verify/publish_scan`) import it.
 
-import std/[json, options, sets, strutils, tables]
+import std/[algorithm, json, options, sequtils, sets, strutils, tables]
 import results
 import codetracer_ctfs/types
 import codetracer_ctfs/compact
@@ -58,7 +58,7 @@ import codetracer_trace_writer/[new_trace_reader, step_map_builder, call_stream,
   io_event_stream, full_document_json, cbor, value_stream, step_encoding, varint]
 
 import ../chain/source_display
-import ../contract/container_encoding
+import ../contract/[container_encoding, sha256]
 import ../publish/encoding
 import ./[checker_version, private_paths, upstream_paths]
 export ContainerScanVersion
@@ -524,6 +524,40 @@ proc recorderOwnPath*(recorderId, txHash: string): string =
   ## hash). `""` for a recorder this module does not know, so every path of such a
   ## container is judged as debug data.
   if recorderId == "aztec-avm": "/aztec/" & txHash.toLowerAscii & ".avm" else: ""
+
+# ── WHAT A VERDICT WAS REACHED FROM, FOR WHOEVER KEEPS ONE ───────────────────────
+#
+# `keyPart` turns one field of the subject into text, and there is one for each kind of field
+# there is. A field of a new kind has none, and then nothing builds: a verdict can't be kept
+# under a key that leaves something out.
+
+proc addPart(h: var string, name, value: string) =
+  ## Its name, its length and its text, so that no two lists of parts read alike.
+  h.add name & " " & $value.len & " " & value & "\n"
+
+proc keyPart(x: string): string = x
+
+proc keyPart(x: seq[string]): string =
+  for v in x: result.addPart("-", v)
+
+proc keyPart(x: HashSet[string]): string =
+  for v in sorted(toSeq(x)): result.addPart("-", v)
+
+proc keyPart(x: Table[string, string]): string =
+  for k in sorted(toSeq(x.keys)):
+    result.addPart("key", k)
+    result.addPart("value", x[k])
+
+proc keyPart(x: PrivatePathPatterns): string = x.digest
+
+proc keyPart(x: ValueReferences): string =
+  for name, value in x.fieldPairs: result.addPart(name, keyPart(value))
+
+proc subjectDigest*(s: ScanSubject): string =
+  ## The sha256 over every field of `s`. Two subjects with one digest are judged alike.
+  var h = ""
+  for name, value in s.fieldPairs: h.addPart(name, keyPart(value))
+  sha256Hex(h)
 
 proc privatePathShape*(text: string, patterns: PrivatePathPatterns): string =
   ## THE PRIVATE-PATH JUDGEMENT of one text (SEC-962): `""` when `text` holds none,

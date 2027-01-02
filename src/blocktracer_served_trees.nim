@@ -41,10 +41,12 @@
 ##   container and from every source bundle either tree holds for that class
 ##   (`src/<chain>/<class>/*.json`) — or holds a text one of the private-path
 ##   patterns matches. A bundle kept for a withheld class that cannot be read, or is no
-##   bundle with sources, fails by its own name (`addSourceBundle`). A verdict is cached under (container hash,
-##   displayDecisionId, checker version with the patterns file's sha256, digest of
-##   those bundle references, digest of the transaction's address-to-class map) and
-##   reused only when all five are equal;
+##   bundle with sources, fails by its own name (`addSourceBundle`). A verdict is cached under
+##   everything it was reached from: the container's hash, the encoding its manifest states,
+##   the whole subject it was judged against (`container_scan.subjectDigest`: transaction,
+##   recorder, address-to-class map, shown and withheld classes, bundle references), the
+##   displayDecisionId and the checker version with the sha256 of its data files. It is reused
+##   only when all of it is equal;
 ## * CONTAINERS OF A CHAIN THE RULE DOES NOT JUDGE: every such container is still
 ##   decoded in full (an undecodable one fails) and every text it carries is
 ##   matched against the private-path patterns;
@@ -203,16 +205,6 @@ proc bundleReferences(roots: openArray[string], chain, cls: string): BundleRefer
   result.refs.paths.sort()
   result.refs.sourceLines.sort()
   result.unusable.sort()
-
-proc referencesDigest(r: ValueReferences): string =
-  ## The fourth half of a verdict's cache key: the bundle references the verdict
-  ## was judged against, so a bundle that appears or changes is never answered
-  ## from a verdict reached without it.
-  var h = ""
-  for p in r.paths: h.add "p\t" & p & "\n"
-  for n in r.names: h.add "n\t" & n & "\n"
-  for l in r.sourceLines: h.add "l\t" & l & "\n"
-  sha256Hex(h)
 
 proc main(): int =
   var site, live, cacheDir, dropsPath, patternsPath, allowPath = ""
@@ -669,14 +661,6 @@ proc main(): int =
         for l in refsOfClass[k].refs.sourceLines: subject.references.sourceLines.add l
       subject.references.paths.sort()
       subject.references.sourceLines.sort()
-      let refDigest = referencesDigest(subject.references)
-      # The address map is part of the key too: which class each address ran is what
-      # attributes a call and its steps, so a verdict reached under another map is
-      # never reused.
-      var addrLines: seq[string]
-      for ad, cls in subject.classOfAddress: addrLines.add ad & "\t" & cls
-      addrLines.sort()
-      let addrDigest = sha256Hex(addrLines.join("\n"))
       let decision = decisionFromPointers(chain,
         (if txWithheld.len > 0 or factsWithhold: newSeq[string]() else: codeHashes), true, synthetic, read)
       # …AND THE OBJECTS BESIDE EACH OF ITS CONTAINERS, in whichever tree holds them:
@@ -703,19 +687,21 @@ proc main(): int =
       let stored = readFile(holder / crel)
       stats["containerBytes"] = %(stats["containerBytes"].getInt + stored.len)
       let storedHash = "sha256:" & sha256Hex(stored)
-      let key = sha256Hex(storedHash & "\n" & decision.id & "\n" & checkerVersion & "\n" &
-                          refDigest & "\n" & addrDigest)
+      let encoding = c{"encoding"}.getStr("")
+      # EVERYTHING THE VERDICT BELOW IS REACHED FROM, and nothing a run decides anew (whether a
+      # finding is excused). The bytes alone don't say it: the same ones are judged otherwise for
+      # another transaction, recorder or set of withheld classes.
+      let reachedFrom = %*{"containerHash": storedHash, "encoding": encoding,
+        "subject": subjectDigest(subject), "displayDecisionId": decision.id,
+        "checkerVersion": checkerVersion}
+      let key = sha256Hex($reachedFrom)
       let cachePath = (if cacheDir.len > 0: cacheDir / key[0 .. 1] / key & ".json" else: "")
       var verdict: JsonNode = nil
       if cachePath.len > 0 and fileExists(cachePath):
         try:
           let cached = parseJson(readFile(cachePath))
-          # Reused only when all five parts of the key are the ones in hand.
-          if cached{"containerHash"}.getStr == storedHash and
-             cached{"displayDecisionId"}.getStr == decision.id and
-             cached{"checkerVersion"}.getStr == checkerVersion and
-             cached{"referencesDigest"}.getStr == refDigest and
-             cached{"addressMapDigest"}.getStr == addrDigest and
+          # Reused only when every part is the one in hand, whatever the file is called.
+          if cached{"reachedFrom"} == reachedFrom and
              cached{"findings"} != nil and cached{"findings"}.kind == JArray:
             verdict = cached{"findings"}
             stats["cacheHits"] = %(stats["cacheHits"].getInt + 1)
@@ -723,14 +709,20 @@ proc main(): int =
       if verdict == nil:
         let t0 = getMonoTime()
         verdict = newJArray()
-        let parsed = parseContainerEncoding(c{"encoding"}.getStr(""))
+        let parsed = parseContainerEncoding(encoding)
         var raw = stored
         var decodeWhy = ""
+        # Unpacking runs a program of the host's. When it fails, that may be the host's doing
+        # (none there, no room), which is no input of the key: such a verdict isn't kept.
+        var ofTheInputs = true
         if not parsed.ok:
           decodeWhy = parsed.why
         elif parsed.enc != ceIdentity:
           let dec = decodeContainer(stored, parsed.enc)
-          if dec.ok: raw = dec.data else: decodeWhy = dec.why
+          if dec.ok: raw = dec.data
+          else:
+            decodeWhy = dec.why
+            ofTheInputs = false
         var valuesDecoded = 0
         if decodeWhy.len == 0:
           let facts = decodeContainerFacts(raw)
@@ -748,13 +740,10 @@ proc main(): int =
         stats["scanMicros"] = %(stats["scanMicros"].getInt + int(us))
         perContainer.add %*{"container": crel, "bytes": stored.len, "us": us,
                             "values": valuesDecoded}
-        if cachePath.len > 0:
+        if cachePath.len > 0 and ofTheInputs:
           createDir parentDir(cachePath)
           let tmp = cachePath & ".tmp." & $getCurrentProcessId()
-          writeFile(tmp, $(%*{"containerHash": storedHash,
-            "displayDecisionId": decision.id, "checkerVersion": checkerVersion,
-            "referencesDigest": refDigest, "addressMapDigest": addrDigest,
-            "findings": verdict}))
+          writeFile(tmp, $(%*{"reachedFrom": reachedFrom, "findings": verdict}))
           moveFile(tmp, cachePath)
       for v in verdict:
         if v{"check"}.getStr == "private-path":

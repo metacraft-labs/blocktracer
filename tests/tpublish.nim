@@ -59,6 +59,7 @@ proc publishChain(store: ObjectStore, treeDir, chain: string,
 import ./runtmp
 import ../src/blocktracer/publish/accept_bootstrap
 import ../src/blocktracer/contract/accepted
+from ../src/blocktracer/contract/sha256 import sha256Hex
 from ../src/blocktracer/chain/ingest import IngestConfig, ingestSnapshot
 from ../src/blocktracer/chain/rederive import nodeDebugDigester
 from ../src/blocktracer/verify/publish_scan import publishContainerScanner, publishScanInputs
@@ -2954,7 +2955,9 @@ suite "SEC-962 — the container scan: no switch without a passing verdict for e
     let want = checkerVersionUnder(patterns, allowlist)
     check unscannedVerdictJson(tree)["checkerVersion"].getStr == want
     check want.startsWith(ServedTreesVersion & "+" & ContainerScanVersion & "+")
-    check want.endsWith("+patterns:" & patterns[0 ..< 16] & "+allow:" & allowlist[0 ..< 16])
+    check want.endsWith("+patterns:" & patterns[0 ..< 16] & "+allow:" & allowlist[0 ..< 16] &
+      "+display:" & sha256Hex(readFile(currentSourcePath().parentDir.parentDir / "tools" / "chain" /
+        "source-display.json"))[0 ..< 16])
 
   test "a verdict stating pass beside a finding is refused":
     var doc = unscannedVerdictJson(tree)

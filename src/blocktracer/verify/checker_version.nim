@@ -7,13 +7,15 @@
 ## with: the same served-trees rules (`ServedTreesVersion`), the same container rules
 ## (`ContainerScanVersion`), the same pinned trace-format library (`TraceFormatSrc`,
 ## the store path both builds are handed; `config.nims` defines it from
-## `$CT_TRACE_FORMAT_NIM_SRC`), under the committed private-path patterns and upstream
-## allow-list (`checkerVersionUnder`). A verdict from an older or newer checker, or from
-## a checker built against another decoder, is refused by name.
+## `$CT_TRACE_FORMAT_NIM_SRC`), the same source-display table, under the committed
+## private-path patterns and upstream allow-list (`checkerVersionUnder`). A verdict from
+## an older or newer checker, or from a checker built against another decoder or table, is
+## refused by name.
 ##
 ## Decoder-free, so the publisher can import it without the trace-format library.
 
 import std/os
+import ../chain/source_display
 
 const ContainerScanVersion* = "container-scan/9"
   ## Part of every cache key a caller derives from this module's verdict: a change
@@ -28,7 +30,7 @@ const ContainerScanVersion* = "container-scan/9"
   ## allow-list entry that lists it (`excuseGroups`), not only the first. `/9`: a call whose
   ## contract address is not one text is refused.
 
-const ServedTreesVersion* = "served-trees/13"
+const ServedTreesVersion* = "served-trees/14"
   ## /8: above both lines it joins, so no verdict cached by either is reused: the
   ## private-path checks (/7) and the per-transaction withholding (/4 on its own line).
   ## A transaction the served generation withholds is judged with every class
@@ -46,15 +48,22 @@ const ServedTreesVersion* = "served-trees/13"
   ## address, a refused artifact's class, the list of state entries and a state's trace version
   ## are refused in a form the rule does not know.
   ## /13: a folder of either tree that cannot be listed is refused by its name.
+  ## /14: a cached verdict is kept under everything it was reached from (`subjectDigest`), so
+  ## none kept under less is reused.
 const TraceFormatSrc* {.strdefine.} = ""
   ## The pinned library's source path the build was handed (its store path names
   ## its content), part of the checker version.
+  ## The Nim libraries it is built with (nim-stew, nim-results and nim-unittest2, which
+  ## `flake.nix` pins) are not in it: whoever moves one of these pins raises
+  ## `ContainerScanVersion` by hand.
 const CheckerVersion* = ServedTreesVersion & "+" & ContainerScanVersion & "+" &
   TraceFormatSrc.extractFilename
 
 proc checkerVersionUnder*(patternsSha256, allowlistSha256: string): string =
   ## The full version a verdict states: `CheckerVersion` under the patterns and the
-  ## allow-list it ran with (their sha256, first 16 hex digits each). The served-trees
-  ## helper states it, and keys its verdict cache by it.
+  ## allow-list it ran with, and the source-display table it was built with (their sha256,
+  ## first 16 hex digits each). The served-trees helper states it, and it is part of its
+  ## verdict cache's key.
   CheckerVersion & "+patterns:" & patternsSha256[0 ..< min(16, patternsSha256.len)] &
-    "+allow:" & allowlistSha256[0 ..< min(16, allowlistSha256.len)]
+    "+allow:" & allowlistSha256[0 ..< min(16, allowlistSha256.len)] &
+    "+display:" & sourceDisplayDigest()[0 ..< 16]

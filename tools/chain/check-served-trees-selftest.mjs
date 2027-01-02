@@ -522,7 +522,7 @@ console.log('variable values: decoded in full; names unscanned, values judged (S
     if (e.isDirectory()) walk(join(d, e.name)); else if (e.name.endsWith('.json')) files.push(join(d, e.name));
   } };
   walk(cache);
-  const rec = JSON.parse(readFileSync(files[0], 'utf8'));
+  const rec = JSON.parse(readFileSync(files[0], 'utf8')).reachedFrom;
   const oldVersion = rec.checkerVersion.replace(/^served-trees\/\d+\+container-scan\/\d+/, 'served-trees/1+container-scan/1');
   ok(oldVersion !== rec.checkerVersion, 'CONTROL: the checker version moved from the previous one');
   rmSync(cache, { recursive: true });
@@ -615,7 +615,7 @@ console.log('the verdict cache: reused only for the same container, decision and
   walk(cache);
   for (const f of files) {
     const v = JSON.parse(readFileSync(f, 'utf8'));
-    v.checkerVersion = 'served-trees/0';
+    v.reachedFrom.checkerVersion = 'served-trees/0';
     writeFileSync(f, JSON.stringify(v));
   }
   const fourth = helperRun();
@@ -1160,6 +1160,67 @@ const passes = async (what, build, check = () => true) => {
 };
 const excusedOf = (r) => Number((/(\d+) upstream path finding\(s\) excused/.exec(r.text) ?? [0, -1])[1]);
 const HS = 'src/blocktracer_served_trees.nim';
+
+console.log('the verdict cache: everything a verdict is reached from is part of its key');
+{
+  // The address map has its arm above; so has everything else. The container's bytes, the admitted
+  // classes, the bundles and the last class of each address stay as they are; one thing changes.
+  const OTHER = `0x${hex('class-other')}`, TX2 = `0x${hex('tx-two')}`;
+  const manifest = (dir, over) => put(dir, `${TRACE}/manifest.json`, { schema: 1, chain: CHAIN, tx: TX,
+    sourceBundles: {}, container: { file: 'trace.ct' }, ...over });
+  const CHANGES = [
+    ['a further withheld class that no address names', (x) => txObject(x.live, [{ address: A, codeHash: CLS }, { codeHash: OTHER }])],
+    ['a second withheld class at the same address', (x) => txObject(x.live, [{ address: A, codeHash: OTHER }, { address: A, codeHash: CLS }])],
+    ['another encoding in the manifest', (x) => manifest(x.live, { container: { file: 'trace.ct', encoding: 'br' } })],
+    ['another recorder in the registry', (x) => {
+      const file = join(x.site, 'registry/chains.v1.json');
+      const doc = JSON.parse(readFileSync(file, 'utf8'));
+      doc.chains[CHAIN].recorder.id = 'aztec-avm-next';
+      writeFileSync(file, JSON.stringify(doc));
+    }],
+    ['another transaction', (x) => {
+      put(x.live, `d/${CHAIN}/g/1/txstate/${TX2.slice(2, 6)}/${TX2}.json`, { canonical: true, sourceWithheld: null });
+      put(x.live, `d/${CHAIN}/tx/${TX2.slice(2, 6)}/${TX2}.json`, { chain: CHAIN, codeEdges: [{ address: A, codeHash: CLS }] });
+      manifest(x.live, { tx: TX2 });
+    }],
+  ];
+  const statsOf = (x, dir, helper = HELPER) => {
+    const r = spawnSync(helper, ['--site', x.site, '--pointer-targets', x.live, '--chain', CHAIN,
+      '--cache', dir, '--drops', join(HERE, 'source-display-drops.json'), ...DATA_ARGS], { encoding: 'utf8' });
+    const { scanned, cacheHits } = JSON.parse(r.stdout).stats;
+    return `${scanned} judged, ${cacheHits} from the cache`;
+  };
+  const JUDGED = '1 judged, 0 from the cache', KEPT = '0 judged, 1 from the cache';
+  const kept = (x, dir) => statsOf(x, dir) === JUDGED && statsOf(x, dir) === KEPT;
+  const withOther = () => scenario((x) => { servedMarked(x); withdraw(x.live, OTHER); });
+  for (const [i, [what, change]] of CHANGES.entries()) {
+    const x = withOther(), dir = join(WORK, `cache-reached-from-${i}`);
+    ok(kept(x, dir), `CONTROL: before ${what}, the verdict is answered from the cache`);
+    change(x);
+    ok(statsOf(x, dir) === JUDGED, `${what} is judged afresh, not answered from the cache`);
+    // What the host's unpacking program refused may be the host's doing.
+    if (what.startsWith('another encoding')) ok(statsOf(x, dir) === JUDGED, 'a container that could not be unpacked is tried again, its verdict is not kept');
+  }
+  // A check that leaves these out of the key answers each of them from the cache.
+  const name = 'a verdict kept under less than it was reached from';
+  const less = buildMutant(name, [
+    ['src/blocktracer/verify/container_scan.nim', '  for name, value in s.fieldPairs: h.addPart(name, keyPart(value))\n',
+      '  for name, value in s.fieldPairs:\n    when name notin ["txHash", "recorderId", "withheld"]: h.addPart(name, keyPart(value))\n'],
+    [HS, '"encoding": encoding,', '"encoding": "",'],
+  ]);
+  for (const [i, [what, change]] of CHANGES.entries()) {
+    const x = withOther(), dir = join(WORK, `cache-reached-from-less-${i}`);
+    statsOf(x, dir, less);
+    change(x);
+    ok(statsOf(x, dir, less) === KEPT, `mutation "${name}": ${what} is answered from the cache (the arm goes red)`);
+  }
+  // The source-display table is compiled in: a check built with another one keeps its own verdicts.
+  const table = buildMutant('another source-display table', [['tools/chain/source-display.json', '  "_comment": [\n', '  "_comment": [\n    "Another table.",\n']]);
+  const x = withOther(), dir = join(WORK, 'cache-another-table');
+  ok(kept(x, dir) && statsOf(x, dir, table) === JUDGED && statsOf(x, dir, table) === KEPT,
+     'a verdict reached under another source-display table is not reused');
+  ok(sourcesDigest() === SOURCES_DIGEST, `mutation "${name}": the sources and data files are unchanged (sha256)`);
+}
 const STR = 'src/blocktracer/verify/served_trace_rules.nim';
 const SD = 'src/blocktracer/chain/source_display.nim';
 const SFR = 'src/blocktracer/verify/served_facts_rules.nim';
@@ -3508,7 +3569,7 @@ console.log('the decoder\'s, the loader\'s and the key derivation\'s own contrac
     `-o:${join(WORK, 'tservedtrees')}`, join(REPO, 'tests', 'tservedtrees.nim')], { encoding: 'utf8', maxBuffer: 1 << 26 });
   if (r.status !== 0) console.log(r.stdout, r.stderr);
   const oks = (r.stdout.match(/\[OK\]/g) ?? []).length;
-  ok(r.status === 0 && oks === 22 && !/\[FAILED\]/.test(r.stdout), `tests/tservedtrees.nim: all ${oks} of 22 cases pass`);
+  ok(r.status === 0 && oks === 24 && !/\[FAILED\]/.test(r.stdout), `tests/tservedtrees.nim: all ${oks} of 24 cases pass`);
 }
 
 console.log(`\nassertion count: ${n}`);
@@ -3519,6 +3580,10 @@ const tally = (18 + 6 + (2 + 3 + 3 + 3 + 1 + 2 + 2 + 1) + (3 + 7 + 2 + 4 + 2 + 4
   // trees, the withheld execution, the trace and facts layout, the facts' strings,
   // and the Nim suite.
   + 28 + 76 + 84 + 34 + 23 + 1
+  // The verdict's key: five things it is reached from, each with its control; one that is not
+  // kept; the mutant (two targets found once, all five red); another table (its target, its
+  // arm); the sources unchanged.
+  + 5 * 2 + 1 + (2 + 5) + 2 + 1
   // The two 6.0.0 entries' release proofs (four each), and the shared paths: the entry
   // order, two controls, one arm, the neither-class case, and the first-match mutant's
   // target found once, its control red, its sources unchanged.

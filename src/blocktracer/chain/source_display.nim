@@ -31,6 +31,11 @@ const sourceDisplayJson = staticRead("../../../tools/chain/source-display.json")
 
 const SourceDisplayFormat* = "blocktracer/source-display@2"
 
+proc sourceDisplayDigest*(): string =
+  ## The sha256 of the table as this build holds it. Which names count as the recorder's own is
+  ## in it, so it is part of what a container's verdict was reached from (`checker_version`).
+  sha256Hex(sourceDisplayJson)
+
 const PinnedPackageBinding* = "pinned-package"
   ## The one `binding` (Source-Resolution.md §4.4) this pipeline shows source for.
   ## `rebuilt` needs a rebuild record (§4.0), which no producer writes yet, so a

@@ -13,7 +13,7 @@
 ## It imports the pinned trace-format library (through `verify/container_scan`), so
 ## it is built inside the dev shell.
 
-import std/[json, os, sets, strutils, unittest]
+import std/[json, os, sets, strutils, tables, unittest]
 import codetracer_ctfs/compact
 import ../src/blocktracer/verify/[container_scan, private_paths, upstream_paths]
 import ../src/blocktracer/contract/shards
@@ -133,6 +133,49 @@ suite "identifierKeyRefusal (a served id that is not an id of its chain has no k
   test "an empty payload or a character outside the alphabet is refused":
     for tx in ["0xnot-a-hex-id", "0xab/cd", "0x", "0x0a/../b", "0xab cd"]:
       check identifierKeyRefusal(enc, KindTransaction, tx).len > 0
+
+suite "subjectDigest (what a kept verdict was reached from)":
+  proc subject(): ScanSubject =
+    ScanSubject(txHash: "0xaa", recorderId: "aztec-avm", classOfAddress: {"0x01": "0x0c"}.toTable,
+      shown: toHashSet(["0x0c"]), withheld: toHashSet(["0x0d", "0x0e"]),
+      references: ValueReferences(paths: @["/a.nr"], names: @["f"], sourceLines: @["let x"]), privatePaths: patterns)
+
+  test "every field is in it: a change of any one gives another digest":
+    var seen = @[subjectDigest(subject())]
+    template changed(what: string, change: untyped) =
+      block:
+        var s {.inject.} = subject()
+        change
+        let d = subjectDigest(s)
+        checkpoint what
+        check d notin seen
+        seen.add d
+    changed("the transaction"): s.txHash = "0xab"
+    changed("the recorder"): s.recorderId = "another"
+    changed("an address"): s.classOfAddress["0x02"] = "0x0c"
+    changed("the class of an address"): s.classOfAddress["0x01"] = "0x0f"
+    changed("a shown class"): s.shown.incl "0x0f"
+    changed("a withheld class"): s.withheld.incl "0x0f"
+    changed("a class withheld instead of shown"):
+      s.shown.excl "0x0c"
+      s.withheld.incl "0x0c"
+    changed("a path of a bundle"): s.references.paths.add "/b.nr"
+    changed("a name of a bundle"): s.references.names.add "g"
+    changed("a line of a bundle"): s.references.sourceLines.add "let y"
+    changed("the patterns"): s.privatePaths.digest = "another"
+
+  test "the order in which a set or a map was filled is not, and no two lists read alike":
+    var s = subject()
+    s.withheld = toHashSet(["0x0e", "0x0d"])
+    check subjectDigest(s) == subjectDigest(subject())
+    var (one, two) = (subject(), subject())
+    one.references.paths = @["/a.nr\n- 1 b"]
+    two.references.paths = @["/a.nr", "b"]
+    check subjectDigest(one) != subjectDigest(two)
+    (one, two) = (subject(), subject())
+    one.references.paths = @["x"]; one.references.names = @[]
+    two.references.paths = @[]; two.references.names = @["x"]
+    check subjectDigest(one) != subjectDigest(two)
 
 suite "the upstream allow-list's loader":
   test "the committed list loads: its entries, their exact paths, their classes":
