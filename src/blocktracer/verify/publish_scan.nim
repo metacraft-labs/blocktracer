@@ -109,13 +109,17 @@ proc bundleReferences(v: ServedView, chain, cls: string):
     try:
       for (path, kind) in everythingBelow(folder):
         if kind == ekFile: keys.incl prefix & path
+        else: result.refs.files.unread = true      # a link, say: what it leads to is not read
     except OSError:
+      result.refs.files.unread = true
       result.unusable.add (prefix, "[source-bundle] " & UnlistableBundles)
   for k in v.store.list(prefix): keys.incl k
   var lines = initHashSet[string]()
   for key in keys:
+    if not key.endsWith(".json"): result.refs.files.unread = true      # no bundle, so not read
     if not key.endsWith(".json") or key == prefix & "current.json": continue
     let (found, data, why) = v.fetchRel(key)
+    if not found or why.len > 0: result.refs.files.unread = true
     let refused = (if not found or why.len > 0: "cannot be read back"
                    else: result.refs.addSourceBundle(lines, data))
     if refused.len > 0: result.unusable.add (key, "[source-bundle] " & unusableBundle(refused))
@@ -289,7 +293,10 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
           continue
         let a = admissionOf(chain, cls, true, synthetic, read)
         if a.error.len > 0: decisionError = a.error
-        if a.admitted and not factsWithhold: subject.shown.incl cls else: subject.withheld.incl cls
+        if a.admitted and not factsWithhold:
+          subject.shown.incl cls
+          subject.shownFiles.addBundleFiles(v.jsonAt(a.bundle))
+        else: subject.withheld.incl cls
       if decisionError.len > 0:
         fail(crel, "the current decision for its classes cannot be formed: " & decisionError)
         continue
@@ -301,6 +308,7 @@ proc servedContainerFindings*(store: ObjectStore, treeDir: string,
         for p in r.paths:
           if p notin subject.references.paths: subject.references.paths.add p
         for l in r.sourceLines: subject.references.sourceLines.add l
+        subject.references.files.addFiles(r.files)
       for sf in withheldDebugFindings(cf, subject):
         fail(crel, "[withheld-debug-data] " & sf.member & ": " & sf.what)
     # Every text it carries, against the private-path patterns.

@@ -44,9 +44,9 @@
 ##   bundle with sources, fails by its own name (`addSourceBundle`). A verdict is cached under
 ##   everything it was reached from: the container's hash, the encoding its manifest states,
 ##   the whole subject it was judged against (`container_scan.subjectDigest`: transaction,
-##   recorder, address-to-class map, shown and withheld classes, bundle references), the
-##   displayDecisionId and the checker version with the sha256 of its data files. It is reused
-##   only when all of it is equal;
+##   recorder, address-to-class map, shown and withheld classes, what the bundles of both
+##   hold), the displayDecisionId and the checker version with the sha256 of its data files.
+##   It is reused only when all of it is equal;
 ## * CONTAINERS OF A CHAIN THE RULE DOES NOT JUDGE: every such container is still
 ##   decoded in full (an undecodable one fails) and every text it carries is
 ##   matched against the private-path patterns;
@@ -193,10 +193,14 @@ proc bundleReferences(roots: openArray[string], chain, cls: string): BundleRefer
     let copy = (if i == 0: " (the site's copy)" else: " (the served copy)")
     var keys: seq[string]
     try: keys = held.list(prefix)
-    except ObjectListError: result.unusable.add (prefix, UnlistableBundles & copy)
+    except ObjectListError:
+      result.refs.files.unread = true
+      result.unusable.add (prefix, UnlistableBundles & copy)
     for key in keys:
+      if not key.endsWith(".json"): result.refs.files.unread = true    # no bundle, so not read
       if not key.endsWith(".json") or key == prefix & "current.json": continue
       let (data, outcome) = held.fetch(key)
+      if outcome != foFound: result.refs.files.unread = true
       let refused = (if outcome != foFound: "cannot be read"
                      else: result.refs.addSourceBundle(lines, data))
       if refused.len > 0:
@@ -649,7 +653,10 @@ proc main(): int =
           continue
         let a = admissionOf(chain, cls, true, synthetic, read)
         if a.error.len > 0: decisionError = a.error
-        if a.admitted and not factsWithhold: subject.shown.incl cls else: subject.withheld.incl cls
+        if a.admitted and not factsWithhold:
+          subject.shown.incl cls
+          subject.shownFiles.addBundleFiles(readJsonAt(roots, a.bundle))
+        else: subject.withheld.incl cls
       for cls in codeHashes:
         if cls notin subject.withheld: continue
         let k = chain & "/" & cls
@@ -659,6 +666,7 @@ proc main(): int =
         for p in refsOfClass[k].refs.paths:
           if p notin subject.references.paths: subject.references.paths.add p
         for l in refsOfClass[k].refs.sourceLines: subject.references.sourceLines.add l
+        subject.references.files.addFiles(refsOfClass[k].refs.files)
       subject.references.paths.sort()
       subject.references.sourceLines.sort()
       let decision = decisionFromPointers(chain,

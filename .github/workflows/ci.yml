@@ -1787,7 +1787,12 @@ jobs:
         # transaction ids. It is not in `nimble test`'s task and no other step
         # ran it, so until now it ran in no job. It needs only the `.#ci` shell
         # and reads no secret.
-        run: nix develop .#ci --command nim c -r --hints:off tests/tservedtrees.nim
+        run: |
+          nix develop .#ci --command nim c -r --hints:off tests/tservedtrees.nim
+          # The container scan over a real recording of a shown class beside a withheld one,
+          # through the publisher's scan and the served-trees check. It needs the prepared
+          # recordings.
+          nix develop .#ci --command nim c -r --hints:off tests/tmixedscan.nim
 
       - name: CI runs the container scan against the judge that searches every text
         # tests/tscanonce.nim: each distinct text of a container is searched once, and the

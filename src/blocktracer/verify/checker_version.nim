@@ -17,7 +17,7 @@
 import std/os
 import ../chain/source_display
 
-const ContainerScanVersion* = "container-scan/9"
+const ContainerScanVersion* = "container-scan/10"
   ## Part of every cache key a caller derives from this module's verdict: a change
   ## to what is decoded or how it is judged changes this, so no verdict reached by
   ## an older rule is reused (`verify/container_scan`'s rules). `/2`: variable values are decoded and judged. `/3`:
@@ -28,9 +28,11 @@ const ContainerScanVersion* = "container-scan/9"
   ## patterns, and a path-table entry an upstream allow-list entry lists is marked
   ## excusable rather than reported outright. `/8`: an excusable text carries EVERY
   ## allow-list entry that lists it (`excuseGroups`), not only the first. `/9`: a call whose
-  ## contract address is not one text is refused.
+  ## contract address is not one text is refused. `/10`: a source file no step stands in
+  ## passes when a shown class's published bundle holds it and the container carries
+  ## nothing else of it (`shownWithoutStep`).
 
-const ServedTreesVersion* = "served-trees/14"
+const ServedTreesVersion* = "served-trees/15"
   ## /8: above both lines it joins, so no verdict cached by either is reused: the
   ## private-path checks (/7) and the per-transaction withholding (/4 on its own line).
   ## A transaction the served generation withholds is judged with every class
@@ -50,6 +52,8 @@ const ServedTreesVersion* = "served-trees/14"
   ## /13: a folder of either tree that cannot be listed is refused by its name.
   ## /14: a cached verdict is kept under everything it was reached from (`subjectDigest`), so
   ## none kept under less is reused.
+  ## /15: the files of the bundles are part of the subject (`BundleFiles`), a shown class's and a
+  ## withheld one's.
 const TraceFormatSrc* {.strdefine.} = ""
   ## The pinned library's source path the build was handed (its store path names
   ## its content), part of the checker version.

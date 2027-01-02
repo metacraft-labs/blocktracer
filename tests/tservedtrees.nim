@@ -15,7 +15,7 @@
 
 import std/[json, os, sets, strutils, tables, unittest]
 import codetracer_ctfs/compact
-import ../src/blocktracer/verify/[container_scan, private_paths, upstream_paths]
+import ../src/blocktracer/verify/[container_scan, private_paths, served_facts_rules, upstream_paths]
 import ../src/blocktracer/contract/shards
 
 const Here = currentSourcePath().parentDir
@@ -162,6 +162,15 @@ suite "subjectDigest (what a kept verdict was reached from)":
     changed("a path of a bundle"): s.references.paths.add "/b.nr"
     changed("a name of a bundle"): s.references.names.add "g"
     changed("a line of a bundle"): s.references.sourceLines.add "let y"
+    changed("a file of a withheld class's bundle"): s.references.files.addFile("/a.nr", "let x")
+    changed("a withheld class's bundle that is not read"): s.references.files.unread = true
+    changed("a file of a shown class's bundle"): s.shownFiles.addFile("/a.nr", "let x")
+    changed("its text"): s.shownFiles.addFile("/a.nr", "let y")
+    changed("its path"): s.shownFiles.addFile("/b.nr", "let x")
+    changed("a second text of it"):
+      s.shownFiles.addFile("/a.nr", "let x")
+      s.shownFiles.addFile("/a.nr", "let y")
+    changed("a shown class's bundle that is not read"): s.shownFiles.unread = true
     changed("the patterns"): s.privatePaths.digest = "another"
 
   test "the order in which a set or a map was filled is not, and no two lists read alike":
@@ -169,6 +178,10 @@ suite "subjectDigest (what a kept verdict was reached from)":
     s.withheld = toHashSet(["0x0e", "0x0d"])
     check subjectDigest(s) == subjectDigest(subject())
     var (one, two) = (subject(), subject())
+    for (path, text) in {"/a": "x", "/a": "y", "/b": "x"}: one.shownFiles.addFile(path, text)
+    for (path, text) in {"/b": "x", "/a": "y", "/a": "x"}: two.shownFiles.addFile(path, text)
+    check subjectDigest(one) == subjectDigest(two)
+    (one, two) = (subject(), subject())
     one.references.paths = @["/a.nr\n- 1 b"]
     two.references.paths = @["/a.nr", "b"]
     check subjectDigest(one) != subjectDigest(two)
@@ -247,3 +260,144 @@ suite "replayExcuseWhyNot (the served facts an excuse rests on)":
     p["contractClassId"] = %e.contractClassId.toUpperAscii
     check replayExcuseWhyNot(replay(%*[p], %*[]), "f", [e]).len > 0
     check replayExcuseWhyNot(nil, "f", [e]).len > 0
+
+suite "withheldDebugFindings over a file no step stands in":
+  # A recording of two classes: `Shown` at 0xa1 runs steps 0 and 1 in `src/main.nr`,
+  # `Withheld` at 0xb2 runs steps 2 and 3 in the recorder's own listing. The path table
+  # also names `src/inlined.nr`, where no step stands: a recorder interns such a file to
+  # name an inlined call. The facts are written here, field by field, because the rule is
+  # about combinations no committed recording holds; `tests/tmixedscan.nim` runs the rule
+  # over a real one, through both of its users.
+  const Tx = "0x01"
+  const Own = "/aztec/0x01.avm"
+  const Inlined = "fn helper() {\n  1\n}\n"
+  proc bundle(files: openArray[(string, string)]): JsonNode =
+    result = %*{"sources": {}}
+    for (path, text) in files: result["sources"][path] = %*{"content": text}
+  proc recording(): ContainerFacts =
+    result.functions = @["Shown::main", "context2"]
+    result.paths = @[Own, "src/main.nr", "src/inlined.nr"]
+    result.pathRecords = result.paths        # bare records: the path and nothing else
+    result.stepPath = @[1, 1, 0, 0]
+    result.calls = @[
+      ContainerCall(function: "Shown::main", entryStep: 0, exitStep: 1, depth: 1, address: "0xa1"),
+      ContainerCall(function: "context2", entryStep: 2, exitStep: 3, depth: 1, address: "0xb2")]
+  proc judgedBy(shown: JsonNode, withheld: openArray[string]): ScanSubject =
+    ## The subject as both users fill it: the published bundle of the shown class, and
+    ## the bytes of every bundle known of the withheld one, through `addSourceBundle`.
+    result = ScanSubject(txHash: Tx, recorderId: "aztec-avm", privatePaths: patterns,
+      classOfAddress: {"0xa1": "Shown", "0xb2": "Withheld"}.toTable,
+      shown: toHashSet(["Shown"]), withheld: toHashSet(["Withheld"]))
+    result.shownFiles.addBundleFiles(shown)
+    var lines = initHashSet[string]()
+    for data in withheld: discard result.references.addSourceBundle(lines, data)
+  proc judgedBy(shown: JsonNode): ScanSubject = judgedBy(shown, newSeq[string]())
+  proc judgedBy(shown, withheld: JsonNode): ScanSubject = judgedBy(shown, [$withheld])
+  let both = bundle({"src/main.nr": "fn main() {}\n", "src/inlined.nr": Inlined})
+  proc members(f: ContainerFacts, s: ScanSubject): seq[string] =
+    for x in withheldDebugFindings(f, s): result.add x.member
+
+  test "in the shown class's published bundle, and named only: it passes":
+    check members(recording(), judgedBy(both)).len == 0
+
+  test "in no published bundle: refused, as before":
+    check members(recording(), judgedBy(bundle({"src/main.nr": "fn main() {}\n"}))) == @["paths"]
+
+  proc stored(record: string): ContainerFacts =
+    ## The recording with this stored record for the file, as a table or a count makes it.
+    result = recording()
+    result.pathRecords[2] = record
+    result.lineTablePaths = @[2]
+
+  test "with the line table, or the line count, of the published text: it passes":
+    for record in publishedPathRecords("src/inlined.nr", Inlined):
+      check members(stored(record), judgedBy(both)).len == 0
+
+  test "a source view of the file: refused, even with the published text":
+    # A view also carries a name and a source map, which can hold other files.
+    var f = recording()
+    f.sourceViewPaths = @[2]
+    f.sourceViewTexts = @[(2, Inlined)]
+    check members(f, judgedBy(both)) == @["paths", "source-views"]
+
+  test "a line table or a line count of another text: refused":
+    # One line more; one column more in the last line.
+    for other in [Inlined & "x\n", Inlined & " "]:
+      check members(stored(publishedPathRecords("src/inlined.nr", other)[3]), judgedBy(both)) ==
+        @["paths", "line-lengths"]
+    check members(stored(publishedPathRecords("src/inlined.nr", Inlined & "x\n")[1]),
+                  judgedBy(both)) == @["paths", "line-lengths"]
+
+  test "any byte more in the file's stored record: refused":
+    for record in publishedPathRecords("src/inlined.nr", Inlined):
+      check members(stored(record & "\n  let hidden = 1;"), judgedBy(both)) == @["paths", "line-lengths"]
+    # Nor does a record this check could not take from the member count as a plain one.
+    var f = recording()
+    f.pathRecords.setLen 0
+    check members(f, judgedBy(both)) == @["paths"]
+
+  test "a file of the withheld class only: refused":
+    check members(recording(), judgedBy(bundle({"src/main.nr": "fn main() {}\n"}),
+                                        bundle({"src/inlined.nr": Inlined}))) == @["paths"]
+
+  test "in a bundle of each class: it passes with one text and is refused with two":
+    check members(recording(), judgedBy(both, bundle({"src/inlined.nr": Inlined}))).len == 0
+    check members(recording(), judgedBy(both, bundle({"src/inlined.nr": Inlined & " "}))) == @["paths"]
+
+  test "a bundle that cannot be read, of either class: refused":
+    for unreadable in [newJNull(), %*{}, %*{"sources": []},
+                       %*{"sources": {"src/other.nr": {"bytes": 3}}}]:
+      check members(recording(), judgedBy(both, unreadable)) == @["paths"]
+      var s = judgedBy(both)
+      s.shownFiles.addBundleFiles(unreadable)
+      check members(recording(), s) == @["paths"]
+
+  test "a bundle of the withheld class that is refused by its name: no such file passes":
+    # The first three give the file the published text, as far as they can be read.
+    let whole = $bundle({"src/inlined.nr": Inlined})
+    check members(recording(), judgedBy(both, [whole])).len == 0
+    let twice = """{"sources": {"src/inlined.nr": {"content": "another text"}, """ &
+      whole["{\"sources\":{".len .. ^1]
+    check parseJson(twice) == parseJson(whole)
+    for refused in [twice, "/* another text */" & whole, whole & "\0another text", whole[0 .. ^3],
+                    """{"sources": {}}""", """{"sources": {"src/other.nr": {"content": " \n"}}}"""]:
+      var refs: ValueReferences
+      var lines = initHashSet[string]()
+      check refs.addSourceBundle(lines, refused).len > 0
+      check refs.files.unread
+      check members(recording(), judgedBy(both, [refused])) == @["paths"]
+      # One that is whole, before it or after it, does not speak for it.
+      check members(recording(), judgedBy(both, [whole, refused])) == @["paths"]
+      check members(recording(), judgedBy(both, [refused, whole])) == @["paths"]
+
+  test "a step of the withheld class in the file: refused, whatever the bundles hold":
+    var f = recording()
+    f.stepPath = @[1, 1, 2, 0]
+    check members(f, judgedBy(both, bundle({"src/inlined.nr": Inlined}))) == @["steps", "paths"]
+
+  test "the step map, events and values are judged as before":
+    var f = recording()
+    f.stepMapPaths = @[2]
+    check members(f, judgedBy(both)) == @["step-map"]
+    f = recording()
+    f.events = @["see src/inlined.nr"]
+    check members(f, judgedBy(both)) == @["events"]
+    f = recording()
+    f.valueTexts = @[ValueText(record: 2, call: -1, at: "record 2", text: "src/inlined.nr")]
+    check members(f, judgedBy(both)) == @["values"]
+
+  test "the records are the library's bytes: UTF-16 units, one more per line, the last line":
+    # "ab", a clef (two UTF-16 units) and the empty text after the last newline: columns
+    # 3, 3 and 1, stored as the changes 3, 0 and -2 in zigzag, which are 6, 0 and 3.
+    check publishedPathRecords("a", "ab\n\xF0\x9D\x84\x9E\n") ==
+      @["a", "\x01a\x03", "\x01a\x00", "\x01a\x03\x06\x00\x03"]
+
+  test "the records of a path table cover the member's bytes from end to end, or there are none":
+    proc u64s(xs: openArray[int]): seq[byte] =
+      for x in xs:
+        for k in 0 ..< 8: result.add byte((x shr (8 * k)) and 0xff)
+    let dat = bytesOf("/a/b")
+    check pathRecordsOf(dat, u64s([0, 2, 4]), 2) == @["/a", "/b"]
+    for off in [[0, 2, 3], [1, 2, 4], [0, 5, 4], [0, 3, 2]]:
+      check pathRecordsOf(dat, u64s(off), 2).len == 0
+    check pathRecordsOf(dat, u64s([0, 4]), 2).len == 0

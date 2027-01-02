@@ -50,6 +50,12 @@ proc addSourceBundle*(refs: var ValueReferences, lines: var HashSet[string],
   ## `lines`: the keys of its `sources`, and the lines of each `content` (`sourceLinesOf`).
   ## Returns why the object is not a bundle with sources, or "". What it does carry is added
   ## either way. The words never quote the object.
+  ##
+  ## This is the one reader of a withheld class's bundles, so it also collects their files whole
+  ## (`refs.files`), which `shownWithoutStep` holds a shown file against. After an object that is
+  ## refused here they stay `unread`, and no such file passes.
+  let unreadBefore = refs.files.unread
+  refs.files.unread = true        # until every question below is answered
   var b: JsonNode
   try: b = parseJson(data)
   except CatchableError: return "is not JSON"
@@ -65,6 +71,7 @@ proc addSourceBundle*(refs: var ValueReferences, lines: var HashSet[string],
       inc textless
       continue
     if content.getStr.strip.len > 0: someText = true
+    refs.files.addFile(path, content.getStr)
     for l in sourceLinesOf(content.getStr): lines.incl l
   # Members are taken as they parse: the last of two with one name, and nothing of a comment
   # or behind a zero byte. A bundle that holds more than that does not say all it holds.
@@ -72,6 +79,7 @@ proc addSourceBundle*(refs: var ValueReferences, lines: var HashSet[string],
   if hidden.len > 0: return "holds " & hidden
   if textless > 0: return "carries no text for " & $textless & " file(s) of its `sources`"
   if not someText: return "carries no text in its `sources`"
+  refs.files.unread = unreadBefore
 
 const UnlistableBundles* = "this folder of a withheld class's source bundles cannot be listed"
   ## The finding about a folder that does not say which bundles it holds.

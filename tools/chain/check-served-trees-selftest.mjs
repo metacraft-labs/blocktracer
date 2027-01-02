@@ -3569,7 +3569,7 @@ console.log('the decoder\'s, the loader\'s and the key derivation\'s own contrac
     `-o:${join(WORK, 'tservedtrees')}`, join(REPO, 'tests', 'tservedtrees.nim')], { encoding: 'utf8', maxBuffer: 1 << 26 });
   if (r.status !== 0) console.log(r.stdout, r.stderr);
   const oks = (r.stdout.match(/\[OK\]/g) ?? []).length;
-  ok(r.status === 0 && oks === 24 && !/\[FAILED\]/.test(r.stdout), `tests/tservedtrees.nim: all ${oks} of 24 cases pass`);
+  ok(r.status === 0 && oks === 38 && !/\[FAILED\]/.test(r.stdout), `tests/tservedtrees.nim: all ${oks} of 38 cases pass`);
 }
 
 console.log(`\nassertion count: ${n}`);

@@ -29,7 +29,9 @@
 ##   (`validator.checkPublishedPositionsAndFrames`): a call belongs to the class of
 ##   its own `contractAddress`, a step to the class of the deepest call that spans
 ##   it (`source_display.stepClasses`), and anything no recorded address places is
-##   judged as shown only while no executed class is withheld.
+##   judged as shown only while no executed class is withheld. A source file no step
+##   stands in is a shown class's when the bundle published for that class holds it
+##   and the container carries nothing else of it (`shownWithoutStep`).
 ##
 ## Variables (Source-Resolution §4.4, "What the container check judges as debug
 ## data", SEC-962). The recorder's own registers (`isRecorderRegisterName`) are
@@ -134,6 +136,9 @@ type
       ## Per I/O event, its content and metadata as text.
     lineTablePaths*: seq[int]
       ## The path ids `paths.dat` records a per-line length table or a line count for.
+    pathRecords*: seq[string]
+      ## Per path id, the whole stored bytes of its record in `paths.dat`
+      ## (`pathRecordsOf`): the path, its line table where it has one, and anything else.
     sourceViewPaths*: seq[int]
       ## The path ids a source view (`srcviews.dat`) carries text for.
     stepMapPaths*: seq[int]
@@ -167,17 +172,30 @@ type
     references*: ValueReferences
       ## What the caller knows of the withheld classes from outside the container
       ## (their source bundles); the container's own unjustified paths, function
-      ## names and source-view lines are added to it when values are judged.
+      ## names and source-view lines are added to it when values are judged. Its
+      ## `files` are what a shown file is held against (`shownWithoutStep`).
+    shownFiles*: BundleFiles
+      ## The files of the bundles published for the SHOWN classes this transaction
+      ## ran: for each, the bundle its pointer names (`Admission.bundle`).
     privatePaths*: PrivatePathPatterns
       ## The private-path patterns every value text is matched against
       ## (`privatePathShape`); with none loaded, no text is private-path-shaped, so
       ## the caller refuses to scan without them.
+
+  BundleFiles* = object
+    ## The files of one or more source bundles: a shown class's as `addBundleFiles` reads them,
+    ## a withheld class's as `served_facts_rules.addSourceBundle` does.
+    texts*: Table[string, seq[string]]  ## path -> each distinct text a bundle gives it
+    unread*: bool
+      ## Whether a bundle, or a file of one, could not be read. Then nothing is known
+      ## to be shown by it, and nothing is known not to be a withheld class's.
 
   ValueReferences* = object
     ## A withheld class's debug data, as variable values are matched against it.
     paths*: seq[string]        ## matched as a substring of a value's text
     names*: seq[string]        ## matched as a whole token (`containsToken`)
     sourceLines*: seq[string]  ## matched as a whole line, whitespace-stripped
+    files*: BundleFiles        ## the same bundles' files, whole
 
   ScanFinding* = object
     ## One piece of a withheld class's debug data, by the member that carries it.
@@ -359,6 +377,19 @@ proc pathTextRangesOf*(dat, off: openArray[byte], paths: openArray[string]):
        equalAt(dat, first + pos, s):
       result[i] = (first + pos, first + pos + s.len)
 
+proc pathRecordsOf*(dat, off: openArray[byte], count: int): seq[string] =
+  ## The `count` records of `paths.dat`, each whole, by the little-endian u64 offsets of
+  ## `paths.off`. Offsets that do not cover the member's bytes exactly, in order and from
+  ## end to end, give no record at all, so no byte of the member goes unaccounted for.
+  if off.len != 8 * (count + 1): return
+  var at = newSeq[uint64](count + 1)
+  for i in 0 .. count:
+    for k in 0 ..< 8: at[i] = at[i] or (uint64(off[8 * i + k]) shl (8 * k))
+  if at[0] != 0 or at[count] != uint64(dat.len): return
+  for i in 0 ..< count:
+    if at[i + 1] < at[i] or at[i + 1] > uint64(dat.len): return @[]
+    result.add text(dat.toOpenArray(int(at[i]), int(at[i + 1]) - 1))
+
 proc rawRunsAt*(payload: openArray[byte], minLen = MinRawStringLen):
     seq[tuple[offset: int, text: string]] =
   ## Every run of printable ASCII (space to `~`) at least `minLen` bytes long in a
@@ -510,6 +541,7 @@ proc decodeContainerFacts*(raw: string): Result[ContainerFacts, string] =
     if m.name == "paths.dat": dat = m.payload
     elif m.name == "paths.off": off = m.payload
   facts.pathTextRanges = pathTextRangesOf(dat, off, facts.paths)
+  facts.pathRecords = pathRecordsOf(dat, off, facts.paths.len)
   if "step-map.ns" in facts.members:
     var m = ? openStepMapIn(data)
     let idx = ? m.loadAll()
@@ -537,6 +569,8 @@ proc addPart(h: var string, name, value: string) =
 
 proc keyPart(x: string): string = x
 
+proc keyPart(x: bool): string = $x
+
 proc keyPart(x: seq[string]): string =
   for v in x: result.addPart("-", v)
 
@@ -548,7 +582,16 @@ proc keyPart(x: Table[string, string]): string =
     result.addPart("key", k)
     result.addPart("value", x[k])
 
+proc keyPart(x: Table[string, seq[string]]): string =
+  ## The order of the texts under one key is not in it: it says only which was read first.
+  for k in sorted(toSeq(x.keys)):
+    result.addPart("key", k)
+    result.addPart("values", keyPart(sorted(x[k])))
+
 proc keyPart(x: PrivatePathPatterns): string = x.digest
+
+proc keyPart(x: BundleFiles): string =
+  for name, value in x.fieldPairs: result.addPart(name, keyPart(value))
 
 proc keyPart(x: ValueReferences): string =
   for name, value in x.fieldPairs: result.addPart(name, keyPart(value))
@@ -725,6 +768,80 @@ proc privatePathFindings*(f: ContainerFacts, patterns: PrivatePathPatterns,
         "private-path-shaped text (" & shape & ")", excuse: excuse,
         excuseGroups: groups)
 
+proc addFile*(b: var BundleFiles, path, text: string) =
+  ## One file of a bundle, each distinct text of a path once.
+  if text notin b.texts.getOrDefault(path): b.texts.mgetOrPut(path, @[]).add text
+
+proc addBundleFiles*(b: var BundleFiles, bundle: JsonNode) =
+  ## The files of the bundle published for a SHOWN class (`sources`: path -> `{content}`), added
+  ## to `b`. Anything that is not such a bundle, or a file without a text, is `unread`.
+  let srcs = (if bundle != nil and bundle.kind == JObject: bundle{"sources"} else: nil)
+  if srcs == nil or srcs.kind != JObject:
+    b.unread = true
+    return
+  for path, entry in srcs:
+    let content = (if entry.kind == JObject: entry{"content"} else: nil)
+    if content == nil or content.kind != JString:
+      b.unread = true
+      continue
+    b.addFile(path, content.getStr)
+
+proc addFiles*(b: var BundleFiles, other: BundleFiles) =
+  ## Everything `other` holds, added to `b`; `unread` stays once it is set.
+  if other.unread: b.unread = true
+  for path, texts in other.texts:
+    for t in texts: b.addFile(path, t)
+
+proc publishedPathRecords*(path, text: string): seq[string] =
+  ## Every record `paths.dat` may hold for the file `path` with this text, byte for byte, in
+  ## the library's layouts (`new_trace_reader`, "paths.dat Layout A"): the bare path; the path
+  ## and its line count; the path and the conventional table, which states nothing of the
+  ## file; the path and its per-line length table. A line's length is its length in UTF-16
+  ## code units plus one, because the position past a line's end is one too, and the text
+  ## after the last newline is a line (aztec-avm-runtime `ct-host/src/source_map.ts`
+  ## `lineLengths`).
+  proc varint(v: uint64): string =
+    var b: seq[byte]
+    encodeVarint(v, b)
+    for x in b: result.add char(x)
+  let lines = text.split('\n')
+  let head = varint(uint64(path.len)) & path
+  let count = varint(uint64(lines.len))
+  var table = ""
+  var before = 0'i64
+  for line in lines:
+    let columns = int64(utf16Length(line) + 1)
+    let change = columns - before      # zigzag: 0, -1, 1, -2, … as 0, 1, 2, 3, …
+    table.add varint(if change >= 0: uint64(change) * 2 else: uint64(-change) * 2 - 1)
+    before = columns
+  @[path, head & count, head & varint(0), head & count & table]
+
+proc shownWithoutStep*(f: ContainerFacts, s: ScanSubject, p: int): bool =
+  ## Whether path `p`, in which no step stands, is a file the page may show: a file of
+  ## the bundle published for a shown class this transaction ran, and nothing beside it. A
+  ## recorder interns such a file to name an inlined call, and nothing in the container
+  ## says for which class it did, so the published bundles decide. EVERY DOUBT KEEPS IT
+  ## REFUSED:
+  ##
+  ## * a bundle of a class this transaction ran could not be read (`unread`);
+  ## * the path's whole stored record is not one a published text of it gives
+  ##   (`publishedPathRecords`): another line table, another count, or any byte more;
+  ## * it has a source view. The view's text could be compared, but a view also carries a
+  ##   name and a source map, which can hold other files; no recorder the rule judges
+  ##   writes one;
+  ## * a bundle of a withheld class that holds the path gives it another text.
+  ##
+  ## Only the path and its line table are judged by this. A step, a call, an event, a
+  ## value and the step map are not.
+  if s.shownFiles.unread or s.references.files.unread: return false
+  if p < 0 or p >= f.paths.len or p >= f.pathRecords.len or p in f.sourceViewPaths: return false
+  let path = f.paths[p]
+  if path.len == 0: return false
+  for text in s.shownFiles.texts.getOrDefault(path):
+    if f.pathRecords[p] notin publishedPathRecords(path, text): continue
+    if s.references.files.texts.getOrDefault(path).allIt(it == text): return true
+  false
+
 proc withheldDebugFindings*(f: ContainerFacts, s: ScanSubject): seq[ScanFinding] =
   ## Every piece of debug data the container carries for a class the current
   ## decision withholds, by member. Empty when some executed class is shown and none
@@ -766,10 +883,12 @@ proc withheldDebugFindings*(f: ContainerFacts, s: ScanSubject): seq[ScanFinding]
         name & "', and no call of a shown class uses it")
   let stepClass = stepClasses(spans, f.stepPath.len, s.classOfAddress)
   var justified = initHashSet[int]()
+  var stepped = initHashSet[int]()
   var badSteps = 0
   var firstBad = -1
   for i, p in f.stepPath:
     if p < 0: continue
+    stepped.incl p
     if classShown(stepClass[i]): justified.incl p
     elif not isOwn(f.paths[p]):
       inc badSteps
@@ -778,12 +897,18 @@ proc withheldDebugFindings*(f: ContainerFacts, s: ScanSubject): seq[ScanFinding]
     result.add ScanFinding(member: "steps", what: $badSteps & " step(s) of a class " &
       "shown at the bytecode level are positioned in a source file, first step " &
       $firstBad & " in '" & f.paths[f.stepPath[firstBad]] & "'")
+  # A FILE NO STEP STANDS IN may still be a shown class's (`shownWithoutStep`). It is
+  # not `justified`: it stays among the references values and events are matched against,
+  # and the step map may still list no line of it.
+  var published = initHashSet[int]()
+  for p in 0 ..< f.paths.len:
+    if p notin stepped and f.shownWithoutStep(s, p): published.incl p
   for p, path in f.paths:
-    if isOwn(path) or p in justified: continue
+    if isOwn(path) or p in justified or p in published: continue
     result.add ScanFinding(member: "paths", what: "the path table names '" & path &
       "', and no step of a shown class runs in it")
   for p in f.lineTablePaths:
-    if p < f.paths.len and not isOwn(f.paths[p]) and p notin justified:
+    if p < f.paths.len and not isOwn(f.paths[p]) and p notin justified and p notin published:
       result.add ScanFinding(member: "line-lengths", what: "'" & f.paths[p] &
         "' carries a per-line length table, and no step of a shown class runs in it")
   for p in f.sourceViewPaths:

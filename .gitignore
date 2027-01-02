@@ -48,6 +48,7 @@ nimcache/
 /tests/tdebugpanes
 /tests/tidentifierencoding
 /tests/tepochshards
+/tests/tmixedscan
 /tests/tchainprofile
 /tests/trehearse
 /tests/tverifypublished
